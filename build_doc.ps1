@@ -19,6 +19,7 @@ $R  = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships'
 $BLUE1  = '1F3864'   # dark navy  – H1
 $BLUE2  = '2E75B6'   # mid blue   – H2
 $TEAL   = '00A896'   # teal       – accents
+$GOLD   = 'B8860B'   # brand gold – Complex To Easy branding
 $ORANGE = 'C55A11'   # orange     – warnings/notes
 $DGRAY  = '404040'   # dark gray  – body text
 $LGRAY  = 'F2F2F2'   # light gray – code bg / table header bg
@@ -251,6 +252,9 @@ $body += "<w:p><w:pPr><w:spacing w:before='2880' w:after='240'/><w:jc w:val='cen
 $body += (Run -Text 'SecureVault Backup Tool' -Bold $true -Color $BLUE1 -Size 52 -Font 'Calibri')
 $body += "</w:p>"
 
+$body += "<w:p><w:pPr><w:spacing w:before='0' w:after='200'/><w:jc w:val='center'/></w:pPr>"
+$body += (Run -Text 'Complex To Easy' -Bold $true -Color $GOLD -Size 30 -Font 'Calibri')
+$body += "</w:p>"
 $body += "<w:p><w:pPr><w:spacing w:before='0' w:after='240'/><w:jc w:val='center'/></w:pPr>"
 $body += (Run -Text 'Complete Developer Documentation' -Bold $false -Color $BLUE2 -Size 32 -Font 'Calibri')
 $body += "</w:p>"
@@ -895,7 +899,7 @@ $footerXml = @'
       <w:jc w:val="center"/>
       <w:spacing w:before="0" w:after="0"/>
     </w:pPr>
-    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">SecureVault Backup Tool — Developer Documentation    |    Page </w:t></w:r>
+    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">SecureVault Backup Tool — Complex To Easy    |    Developer Documentation    |    Page </w:t></w:r>
     <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>
     <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
     <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>

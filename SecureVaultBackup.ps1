@@ -596,7 +596,7 @@ function Unlock-VaultBitLocker {
 
         # Build a small styled dialog
         $dlg = New-Object System.Windows.Forms.Form
-        $dlg.Text            = "🔐 Vault Password Required"
+        $dlg.Text            = "Vault Password Required"
         $dlg.Size            = New-Object System.Drawing.Size(420, 210)
         $dlg.StartPosition   = "CenterScreen"
         $dlg.BackColor       = [System.Drawing.Color]::FromArgb(25, 29, 45)
@@ -1170,7 +1170,7 @@ function Change-VaultPassword {
         $lblStrength = New-Object System.Windows.Forms.Label; $lblStrength.Location=New-Object System.Drawing.Point(16,126);$lblStrength.Size=New-Object System.Drawing.Size(374,16);$lblStrength.Font=New-Object System.Drawing.Font("Segoe UI",7.5);$lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$dlg.Controls.Add($lblStrength)
         $txtNew.Add_TextChanged({
             $iss = Test-PasswordStrength $txtNew.Text
-            if ($iss.Count -eq 0) { $lblStrength.Text="✔ Strong password"; $lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(0,210,120) }
+            if ($iss.Count -eq 0) { $lblStrength.Text="Strong password"; $lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(0,210,120) }
             else { $lblStrength.Text="Needs: "+($iss[0]); $lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(255,165,0) }
         })
 
@@ -1238,7 +1238,7 @@ function Show-RestoreDialog {
     $versionsDir = "${VaultDrive}:\Backup_Versions"
 
     if (Test-Path $currentDir) {
-        $snapList.Add([PSCustomObject]@{ Label = "⭐ Latest (Backup_Current)"; Path = $currentDir })
+        $snapList.Add([PSCustomObject]@{ Label = "Latest (Backup_Current)"; Path = $currentDir })
     }
     if (Test-Path $versionsDir) {
         @(Get-ChildItem $versionsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending) |
@@ -1710,8 +1710,8 @@ function Update-ScheduleList {
 # ═══════════════════════════════════════════════════════════════════════════════
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text            = "🔐 SecureVault Backup Tool"
-$form.Size            = New-Object System.Drawing.Size(820, 750)
+$form.Text            = "SecureVault Backup Tool — Complex To Easy"
+$form.ClientSize      = New-Object System.Drawing.Size(820, 756)
 $form.StartPosition   = "CenterScreen"
 $form.BackColor       = [System.Drawing.Color]::FromArgb(15, 17, 26)
 $form.ForeColor       = [System.Drawing.Color]::FromArgb(220, 225, 240)
@@ -1723,14 +1723,15 @@ $form.Icon            = [System.Drawing.SystemIcons]::Shield
 # ─── Colors ───────────────────────────────────────────────────────────────────
 $clrBg      = [System.Drawing.Color]::FromArgb(15, 17, 26)
 $clrPanel   = [System.Drawing.Color]::FromArgb(25, 29, 45)
-$clrBorder  = [System.Drawing.Color]::FromArgb(45, 52, 80)
+$clrBorder  = [System.Drawing.Color]::FromArgb(52, 60, 92)
 $clrAccent  = [System.Drawing.Color]::FromArgb(0, 200, 160)
 $clrAccent2 = [System.Drawing.Color]::FromArgb(255, 80, 100)
 $clrText    = [System.Drawing.Color]::FromArgb(220, 225, 240)
-$clrMuted   = [System.Drawing.Color]::FromArgb(110, 120, 155)
+$clrMuted   = [System.Drawing.Color]::FromArgb(139, 149, 184)
 $clrInput   = [System.Drawing.Color]::FromArgb(30, 35, 55)
 $clrGreen   = [System.Drawing.Color]::FromArgb(0, 210, 120)
 $clrOrange  = [System.Drawing.Color]::FromArgb(255, 165, 0)
+$clrBrand   = [System.Drawing.Color]::FromArgb(245, 197, 81)
 
 # ─── Helper: styled label ─────────────────────────────────────────────────────
 function New-Label {
@@ -1792,35 +1793,102 @@ function New-Check {
     return $c
 }
 
+# ─── Helper: dark owner-drawn combo box (consistent with the dark theme) ─────
+function Enable-DarkCombo {
+    param([System.Windows.Forms.ComboBox]$Combo)
+    $Combo.DrawMode = "OwnerDrawFixed"
+    $Combo.Add_DrawItem({
+        param($sender, $e)
+        if ($e.Index -lt 0) { return }
+        $isSel = ($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0
+        $bg = if ($isSel) { $clrBorder } else { $clrInput }
+        $brush = New-Object System.Drawing.SolidBrush($bg)
+        $e.Graphics.FillRectangle($brush, $e.Bounds)
+        $brush.Dispose()
+        $label = [string]$sender.Items[$e.Index]
+        $txtBrush = New-Object System.Drawing.SolidBrush($clrText)
+        $sf = New-Object System.Drawing.StringFormat
+        $sf.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $sf.FormatFlags   = [System.Drawing.StringFormatFlags]::NoWrap
+        $e.Graphics.DrawString([string]("  " + $label), [System.Drawing.Font]$sender.Font, [System.Drawing.Brush]$txtBrush, [System.Drawing.RectangleF]$e.Bounds, [System.Drawing.StringFormat]$sf)
+        $sf.Dispose()
+        $txtBrush.Dispose()
+    })
+}
+
+# ─── Helper: subtle 1px card outline ──────────────────────────────────────────
+function Add-CardBorder {
+    param([System.Windows.Forms.Control]$Panel)
+    $Panel.Add_Paint({
+        param($s, $e)
+        $pen = New-Object System.Drawing.Pen($clrBorder, 1)
+        $e.Graphics.DrawRectangle($pen, 0, 0, $s.Width - 1, $s.Height - 1)
+        $pen.Dispose()
+    })
+}
+
 # ─── Header ───────────────────────────────────────────────────────────────────
 $pnlHeader = New-Object System.Windows.Forms.Panel
 $pnlHeader.Location  = New-Object System.Drawing.Point(0, 0)
-$pnlHeader.Size      = New-Object System.Drawing.Size(820, 88)
+$pnlHeader.Size      = New-Object System.Drawing.Size(820, 92)
 $pnlHeader.BackColor = $clrPanel
 $form.Controls.Add($pnlHeader)
 
 # ─── Scrollable content area (below header) ───────────────────────────────────
 $scrollPanel = New-Object System.Windows.Forms.Panel
-$scrollPanel.Location  = New-Object System.Drawing.Point(0, 88)
-$scrollPanel.Size      = New-Object System.Drawing.Size(820, 640)
+$scrollPanel.Location  = New-Object System.Drawing.Point(0, 92)
+$scrollPanel.Size      = New-Object System.Drawing.Size(820, 638)
 $scrollPanel.AutoScroll = $true
 $scrollPanel.BackColor = $clrBg
 $form.Controls.Add($scrollPanel)
 
-$lblTitle = New-Label "🔐  SECUREVAULT BACKUP" 20 6 500 30 $clrAccent 16 Bold
+# Logo mark — clean vector shield with keyhole (no emoji font dependency)
+$logo = New-Object System.Windows.Forms.Panel
+$logo.Location  = New-Object System.Drawing.Point(20, 16)
+$logo.Size      = New-Object System.Drawing.Size(36, 38)
+$logo.BackColor = [System.Drawing.Color]::Transparent
+$logo.Add_Paint({
+    param($s, $e)
+    $g = $e.Graphics
+    $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+    $shield = [System.Drawing.Point[]]@(
+        (New-Object System.Drawing.Point(18, 1)),
+        (New-Object System.Drawing.Point(32, 6)),
+        (New-Object System.Drawing.Point(31, 19)),
+        (New-Object System.Drawing.Point(28, 27)),
+        (New-Object System.Drawing.Point(18, 36)),
+        (New-Object System.Drawing.Point(8, 27)),
+        (New-Object System.Drawing.Point(5, 19)),
+        (New-Object System.Drawing.Point(4, 6))
+    )
+    $fill = New-Object System.Drawing.SolidBrush($clrAccent)
+    $g.FillPolygon($fill, $shield)
+    $fill.Dispose()
+    $dark = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(15, 17, 26), 2)
+    $g.DrawEllipse($dark, 14.5, 10, 7, 7)
+    $g.DrawLine($dark, 18, 16, 18, 27)
+    $dark.Dispose()
+})
+$pnlHeader.Controls.Add($logo)
+
+$lblTitle = New-Label "SECUREVAULT BACKUP" 68 8 260 30 $clrAccent 16 Bold
 $pnlHeader.Controls.Add($lblTitle)
-$lblSub = New-Label "Encrypted Offline Vault · 5-Layer Anti-Ransomware · Windows VHD + BitLocker" 22 36 560 16 $clrMuted 8
+$lblBrandBy = New-Label "by" 322 18 20 16 $clrMuted 8
+$pnlHeader.Controls.Add($lblBrandBy)
+$lblBrand = New-Label "Complex To Easy" 341 13 200 24 $clrBrand 10.5 Bold
+$pnlHeader.Controls.Add($lblBrand)
+$lblSub = New-Label "Encrypted Offline Vault · 5-Layer Anti-Ransomware · Windows VHD + BitLocker" 68 40 520 16 $clrMuted 8
 $pnlHeader.Controls.Add($lblSub)
 
 # Dashboard line
-$script:lblDashboard = New-Label "Vault: Not configured" 22 56 680 18 $clrOrange 7.5
+$script:lblDashboard = New-Label "Vault: Not configured" 22 64 680 18 $clrOrange 7.5
 $pnlHeader.Controls.Add($script:lblDashboard)
 
 # Profile selector
-$pnlHeader.Controls.Add((New-Label "Profile:" 620 10 50 16 $clrMuted 7.5))
+$pnlHeader.Controls.Add((New-Label "Profile:" 612 11 50 16 $clrMuted 7.5))
 $script:cmbProfile = New-Object System.Windows.Forms.ComboBox
-$script:cmbProfile.Location      = New-Object System.Drawing.Point(668, 8)
-$script:cmbProfile.Size          = New-Object System.Drawing.Size(140, 22)
+$script:cmbProfile.Location      = New-Object System.Drawing.Point(664, 8)
+$script:cmbProfile.Size          = New-Object System.Drawing.Size(110, 22)
 $script:cmbProfile.BackColor     = $clrInput
 $script:cmbProfile.ForeColor     = $clrText
 $script:cmbProfile.FlatStyle     = "Flat"
@@ -1828,20 +1896,22 @@ $script:cmbProfile.DropDownStyle = "DropDownList"
 $script:cmbProfile.Font          = New-Object System.Drawing.Font("Segoe UI", 8)
 foreach ($p in (Get-Profiles)) { $script:cmbProfile.Items.Add($p) | Out-Null }
 if ($script:cmbProfile.Items.Count -eq 0) { $script:cmbProfile.Items.Add("Default") | Out-Null }
+Enable-DarkCombo $script:cmbProfile
 $script:cmbProfile.SelectedIndex = 0
 $pnlHeader.Controls.Add($script:cmbProfile)
 
-$btnNewProfile = New-Btn "+" 812 6 24 22 $clrBorder $clrAccent
+$btnNewProfile = New-Btn "+" 780 8 24 22 $clrBorder $clrAccent
 $pnlHeader.Controls.Add($btnNewProfile)
 
-$lblAdmin = New-Label "" 620 36 200 18 $clrOrange 7.5
+$lblAdmin = New-Label "" 580 36 224 18 $clrOrange 7.5
+$lblAdmin.TextAlign = "MiddleRight"
 $pnlHeader.Controls.Add($lblAdmin)
 if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)) {
-    $lblAdmin.Text      = "✔ Running as Administrator"
+    $lblAdmin.Text      = "Running as Administrator"
     $lblAdmin.ForeColor = $clrGreen
 } else {
-    $lblAdmin.Text      = "⚠ NOT Administrator — restart elevated!"
+    $lblAdmin.Text      = "NOT Administrator — restart elevated!"
     $lblAdmin.ForeColor = $clrAccent2
 }
 
@@ -1856,7 +1926,7 @@ $pnlVault.Controls.Add((New-Label "① VAULT SETTINGS" 12 6 300 22 $clrAccent 10
 
 # ── Mode selector ─────────────────────────────────────────────────────────────
 $script:rdoNew = New-Object System.Windows.Forms.RadioButton
-$script:rdoNew.Text      = "🆕  Create New Vault"
+$script:rdoNew.Text      = "Create New Vault"
 $script:rdoNew.Location  = New-Object System.Drawing.Point(12, 32)
 $script:rdoNew.Size      = New-Object System.Drawing.Size(175, 20)
 $script:rdoNew.ForeColor = $clrAccent
@@ -1866,7 +1936,7 @@ $script:rdoNew.Font      = New-Object System.Drawing.Font("Segoe UI", 9, [System
 $pnlVault.Controls.Add($script:rdoNew)
 
 $script:rdoExist = New-Object System.Windows.Forms.RadioButton
-$script:rdoExist.Text      = "📂  Attach Existing Vault"
+$script:rdoExist.Text      = "Attach Existing Vault"
 $script:rdoExist.Location  = New-Object System.Drawing.Point(205, 32)
 $script:rdoExist.Size      = New-Object System.Drawing.Size(195, 20)
 $script:rdoExist.ForeColor = $clrMuted
@@ -1878,7 +1948,7 @@ $pnlVault.Controls.Add($script:rdoExist)
 $pnlVault.Controls.Add((New-Label "Vault File (.vhd):" 12 60 140 20))
 $script:txtVhdPath = New-Input "C:\SecureVault\MyVault.vhd" 155 57 430 26
 $pnlVault.Controls.Add($script:txtVhdPath)
-$btnBrowseVhd = New-Btn "📁 Browse" 595 57 100 26 $clrBorder $clrText
+$btnBrowseVhd = New-Btn "Browse..." 595 57 100 26 $clrBorder $clrText
 $pnlVault.Controls.Add($btnBrowseVhd)
 
 # Size (Create New only)
@@ -1888,6 +1958,10 @@ $script:lblSizeHint = New-Label "(e.g. 5120 = 5 GB)" 285 96 200 20
 $pnlVault.Controls.Add($script:lblSizeL)
 $pnlVault.Controls.Add($script:txtSize)
 $pnlVault.Controls.Add($script:lblSizeHint)
+
+# Suggest size lives with the Vault Size field it fills in
+$btnSuggestSize = New-Btn "Suggest Vault Size" 500 92 172 24 $clrBorder $clrAccent
+$pnlVault.Controls.Add($btnSuggestSize)
 
 # Drive Letter
 $pnlVault.Controls.Add((New-Label "Mount Letter:" 12 132 140 20))
@@ -1899,6 +1973,7 @@ $script:cmbLetter.ForeColor     = $clrText
 $script:cmbLetter.FlatStyle     = "Flat"
 $script:cmbLetter.DropDownStyle = "DropDownList"
 "V","W","X","Y","Z","B","Q" | ForEach-Object { $script:cmbLetter.Items.Add($_) | Out-Null }
+Enable-DarkCombo $script:cmbLetter
 $script:cmbLetter.SelectedIndex = 0
 $pnlVault.Controls.Add($script:cmbLetter)
 $pnlVault.Controls.Add((New-Label "(temporary drive letter while vault is open)" 235 132 350 20))
@@ -1997,9 +2072,9 @@ $script:lstSources.BorderStyle = "FixedSingle"
 $script:lstSources.Font        = New-Object System.Drawing.Font("Consolas", 8.5)
 $pnlSrc.Controls.Add($script:lstSources)
 
-$btnAddFolder = New-Btn "➕ Add Folder" 585 35  140 32 $clrBorder $clrAccent
-$btnAddFile   = New-Btn "➕ Add File"   585 75  140 32 $clrBorder $clrAccent
-$btnRemoveSrc = New-Btn "✖ Remove"      585 115 140 32 $clrBorder $clrAccent2
+$btnAddFolder = New-Btn "+ Add Folder" 585 35  140 32 $clrBorder $clrAccent
+$btnAddFile   = New-Btn "+ Add File"   585 75  140 32 $clrBorder $clrAccent
+$btnRemoveSrc = New-Btn "Remove"       585 115 140 32 $clrBorder $clrAccent2
 $pnlSrc.Controls.Add($btnAddFolder)
 $pnlSrc.Controls.Add($btnAddFile)
 $pnlSrc.Controls.Add($btnRemoveSrc)
@@ -2038,9 +2113,6 @@ $script:lstSources.Add_DragDrop({
 # Incremental mode + exclude patterns row
 $script:chkIncremental = New-Check "Keep version history  (save changed/deleted files before overwriting — enables point-in-time restore)" 12 155 700 $true
 $pnlSrc.Controls.Add($script:chkIncremental)
-
-$btnSuggestSize = New-Btn "Suggest Vault Size" 608 150 172 22 $clrBorder $clrAccent
-$pnlSrc.Controls.Add($btnSuggestSize)
 
 $pnlSrc.Controls.Add((New-Label "Exclude patterns  (one per line, e.g. *.tmp  *.log  node_modules):" 12 180 450 16 $clrMuted 7.5))
 $script:txtExclude = New-Object System.Windows.Forms.TextBox
@@ -2087,30 +2159,30 @@ $script:chkReadOnly = New-Check "Set vault file READ-ONLY after locking  (auto-r
 $pnlProtect.Controls.Add($script:chkReadOnly)
 
 # Layer 3 — Shadow Copies
-$script:chkVSS = New-Check "Create Shadow Copy (VSS) after each lock  — right-click vault file > Previous Versions to restore" 12 62 530
+$script:chkVSS = New-Check "Create Shadow Copy (VSS) on lock — right-click vault file > Previous Versions to restore" 12 62 548
 $pnlProtect.Controls.Add($script:chkVSS)
-$btnVSSNow = New-Btn "Configure VSS Now" 548 58 200 24 $clrBorder $clrMuted
+$btnVSSNow = New-Btn "Configure VSS Now" 568 58 210 24 $clrBorder $clrText
 $pnlProtect.Controls.Add($btnVSSNow)
 
 # Layer 4 — Controlled Folder Access
-$script:chkCFA = New-Check "Enable Controlled Folder Access  (Windows Defender blocks ransomware writes to vault folder)" 12 90 530
+$script:chkCFA = New-Check "Enable Controlled Folder Access  (blocks ransomware writing to the vault folder)" 12 90 548
 $pnlProtect.Controls.Add($script:chkCFA)
-$btnCFANow = New-Btn "Enable CFA Now" 548 86 200 24 $clrBorder $clrMuted
+$btnCFANow = New-Btn "Enable CFA Now" 568 86 210 24 $clrBorder $clrText
 $pnlProtect.Controls.Add($btnCFANow)
 
 # Layer 5 — Secondary copy
 $pnlProtect.Controls.Add((New-Label "Secondary Copy:" 12 122 115 20))
 $script:txtSecondary = New-Input "" 130 119 478 26
 $pnlProtect.Controls.Add($script:txtSecondary)
-$btnBrowseSec = New-Btn "📁" 616 119 50 26 $clrBorder $clrText
+$btnBrowseSec = New-Btn "..." 616 119 50 26 $clrBorder $clrText
 $pnlProtect.Controls.Add($btnBrowseSec)
 $pnlProtect.Controls.Add((New-Label "Copies locked .vhd here after every lock  (USB drive, NAS, cloud-sync folder)" 12 147 600 14 $clrMuted 7.5))
 
 # WORM mode + Change Password
-$script:chkWorm = New-Check "WORM mode — deny-delete on backup folders  (past backups cannot be deleted, even by ransomware with admin rights)" 12 165 680 $false
+$script:chkWorm = New-Check "WORM mode — deny-delete on backup folders  (even admins cannot delete old backups)" 12 165 548 $false
 $pnlProtect.Controls.Add($script:chkWorm)
 
-$btnChangePwd = New-Btn "🔑 Change Password" 580 160 190 24 $clrBorder $clrAccent
+$btnChangePwd = New-Btn "Change Password" 568 160 210 24 $clrBorder $clrAccent
 $pnlProtect.Controls.Add($btnChangePwd)
 
 $btnChangePwd.Add_Click({
@@ -2168,13 +2240,13 @@ $pnlSched.Controls.Add((New-Label "Each schedule opens the vault, backs up, and 
 $script:lvSchedules = New-Object System.Windows.Forms.ListView
 $script:lvSchedules.Location    = New-Object System.Drawing.Point(12, 46)
 $script:lvSchedules.Size        = New-Object System.Drawing.Size(766, 80)
-$script:lvSchedules.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
+$script:lvSchedules.BackColor   = $clrInput
 $script:lvSchedules.ForeColor   = $clrText
 $script:lvSchedules.Font        = New-Object System.Drawing.Font("Consolas", 8)
 $script:lvSchedules.BorderStyle = "FixedSingle"
 $script:lvSchedules.View        = "Details"
 $script:lvSchedules.FullRowSelect = $true
-$script:lvSchedules.GridLines   = $true
+$script:lvSchedules.GridLines   = $false
 $script:lvSchedules.HeaderStyle = "Nonclickable"
 foreach ($col in @(@("Interval",110),@("Time",60),@("Next Run",110),@("Last Run",110),@("State",90))) {
     $c = New-Object System.Windows.Forms.ColumnHeader
@@ -2184,10 +2256,10 @@ foreach ($col in @(@("Interval",110),@("Time",60),@("Next Run",110),@("Last Run"
 $pnlSched.Controls.Add($script:lvSchedules)
 
 # Buttons row
-$btnAddSched    = New-Btn "⊕ Add Schedule"    12  132 148 26 $clrAccent  $clrBg
-$btnRemoveSched = New-Btn "✖ Remove Selected" 168 132 148 26 $clrBorder  $clrAccent2
-$btnRunNow      = New-Btn "▶ Run Now"         324 132 110 26 $clrBorder  $clrText
-$btnRefreshSched= New-Btn "↺ Refresh"         442 132  90 26 $clrBorder  $clrMuted
+$btnAddSched    = New-Btn "+ Add Schedule"    12  132 148 26 $clrAccent  $clrBg
+$btnRemoveSched = New-Btn "Remove Selected"   168 132 148 26 $clrBorder  $clrAccent2
+$btnRunNow      = New-Btn "Run Now"           324 132 110 26 $clrBorder  $clrText
+$btnRefreshSched= New-Btn "Refresh"           442 132  90 26 $clrBorder  $clrText
 $pnlSched.Controls.Add($btnAddSched)
 $pnlSched.Controls.Add($btnRemoveSched)
 $pnlSched.Controls.Add($btnRunNow)
@@ -2280,7 +2352,7 @@ $btnAddSched.Add_Click({
         Update-ScheduleList
         Show-MessageBox (
             "Schedule added!`n`nInterval: $($cmbInt.SelectedItem)  at $timeStr`n`nThe vault will open silently, back up, then lock — no action needed.",
-            "⏰ Schedule Added") | Out-Null
+            "Schedule Added") | Out-Null
     } catch {
         Show-MessageBox ("Could not create schedule:`n$_", "Error") | Out-Null
     }
@@ -2334,13 +2406,13 @@ $pnlScripts.Controls.Add((New-Label "Before backup:" 12 36 100 18))
 $script:txtPreScript = New-Input "" 115 33 300 22
 $script:txtPreScript.Font = New-Object System.Drawing.Font("Consolas", 8)
 $pnlScripts.Controls.Add($script:txtPreScript)
-$btnBrowsePre = New-Btn "📁" 422 33 28 22 $clrBorder $clrText
+$btnBrowsePre = New-Btn "..." 422 33 28 22 $clrBorder $clrText
 $pnlScripts.Controls.Add($btnBrowsePre)
 $pnlScripts.Controls.Add((New-Label "After backup:" 460 36 96 18))
 $script:txtPostScript = New-Input "" 560 33 180 22
 $script:txtPostScript.Font = New-Object System.Drawing.Font("Consolas", 8)
 $pnlScripts.Controls.Add($script:txtPostScript)
-$btnBrowsePost = New-Btn "📁" 746 33 28 22 $clrBorder $clrText
+$btnBrowsePost = New-Btn "..." 746 33 28 22 $clrBorder $clrText
 $pnlScripts.Controls.Add($btnBrowsePost)
 $pnlScripts.Controls.Add((New-Label "Path to a .bat or .ps1 file. The pre-script runs before files are copied; post-script runs after." 12 58 760 16 $clrMuted 7.5))
 $btnBrowsePre.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter="Scripts (*.bat;*.ps1)|*.bat;*.ps1";if($d.ShowDialog()-eq"OK"){$script:txtPreScript.Text=$d.FileName} })
@@ -2352,7 +2424,7 @@ $pnl321.Location  = New-Object System.Drawing.Point(10, 1082)
 $pnl321.Size      = New-Object System.Drawing.Size(790, 90)
 $pnl321.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnl321)
-$pnl321.Controls.Add((New-Label "⑥ 3-2-1 BACKUP STATUS" 12 8 400 22 $clrAccent 10 Bold))
+$pnl321.Controls.Add((New-Label "⑦ 3-2-1 BACKUP STATUS" 12 8 400 22 $clrAccent 10 Bold))
 $script:lbl321_1 = New-Label "" 12 32 760 18 $clrGreen 8.5
 $script:lbl321_2 = New-Label "" 12 52 760 18 $clrMuted 8.5
 $script:lbl321_3 = New-Label "" 12 70 760 18 $clrOrange 8.5
@@ -2365,12 +2437,12 @@ function Update-321Status {
     if (-not $script:lbl321_1 -or -not $script:chkEncrypt) { return }
     try {
         $encrypted = $script:chkEncrypt.Checked
-        $script:lbl321_1.Text      = "Copy 1 — Vault VHD  (BitLocker AES-256)  |  $(if($encrypted){'✅ Encrypted'}else{'⚠ No BitLocker — enable in Section ②'})"
+        $script:lbl321_1.Text      = "Copy 1 — Vault VHD (BitLocker AES-256)  |  $(if($encrypted){'Encrypted'}else{'No BitLocker — enable in Section ②'})"
         $script:lbl321_1.ForeColor = if ($encrypted) { $clrGreen } else { $clrAccent2 }
         $sec = $script:txtSecondary.Text.Trim()
-        $script:lbl321_2.Text      = "Copy 2 — Secondary copy  |  $(if($sec){"✅ $sec"}else{'⚠ NOT CONFIGURED — add a USB/NAS path in Section ④'})"
+        $script:lbl321_2.Text      = "Copy 2 — Secondary copy  |  $(if($sec){"$sec"}else{'NOT CONFIGURED — add a USB/NAS path in Section ④'})"
         $script:lbl321_2.ForeColor = if ($sec) { $clrGreen } else { $clrAccent2 }
-        $script:lbl321_3.Text      = "Copy 3 — Offsite/offline  |  ⚠ Store this vault on a USB kept UNPLUGGED when not backing up (manual)"
+        $script:lbl321_3.Text      = "Copy 3 — Offsite/offline  |  Store this vault on a USB kept UNPLUGGED when not backing up (manual)"
     } catch { }
 }
 $script:txtSecondary.Add_TextChanged({ Update-321Status })
@@ -2383,12 +2455,12 @@ $pnlActions.BackColor = $clrBg
 $scrollPanel.Controls.Add($pnlActions)
 
 $pnlActions.Size = New-Object System.Drawing.Size(790, 78)
-$btnCreate    = New-Btn "🆕 CREATE VAULT"   10  4 150 34 $clrAccent  $clrBg
-$btnOpenBack  = New-Btn "▶ OPEN+BACKUP"   168  4 150 34 $clrGreen   $clrBg
-$btnLock      = New-Btn "🔒 LOCK VAULT"    326  4 140 34 $clrOrange  $clrBg
-$btnOpenOnly  = New-Btn "🔓 OPEN VAULT"    474  4 130 34 $clrBorder  $clrText
-$btnExportKey = New-Btn "🗝 Key"           612  4  66 34 $clrBorder  $clrMuted
-$btnRestore   = New-Btn "♻ RESTORE"        686  4  96 34 $clrBorder  $clrAccent
+$btnCreate    = New-Btn "CREATE VAULT"   10  4 150 34 $clrAccent  $clrBg
+$btnOpenBack  = New-Btn "OPEN + BACKUP"  168  4 150 34 $clrGreen   $clrBg
+$btnLock      = New-Btn "LOCK VAULT"     326  4 140 34 $clrOrange  $clrBg
+$btnOpenOnly  = New-Btn "OPEN VAULT"     474  4 130 34 $clrBorder  $clrText
+$btnExportKey = New-Btn "Key"            612  4  66 34 $clrBorder  $clrText
+$btnRestore   = New-Btn "RESTORE"        686  4  96 34 $clrBorder  $clrAccent
 
 $pnlActions.Controls.Add($btnCreate)
 $pnlActions.Controls.Add($btnOpenBack)
@@ -2398,19 +2470,19 @@ $pnlActions.Controls.Add($btnExportKey)
 $pnlActions.Controls.Add($btnRestore)
 
 # Second row: Report + Secure Delete
-$btnReport   = New-Btn "📄 HTML Report"    10 42 150 30 $clrBorder $clrMuted
-$btnSecDel   = New-Btn "🔥 Secure Delete" 168 42 150 30 $clrBorder $clrAccent2
+$btnReport   = New-Btn "HTML Report"    10 42 150 30 $clrBorder $clrText
+$btnSecDel   = New-Btn "Secure Delete" 168 42 150 30 $clrBorder $clrAccent2
 $pnlActions.Controls.Add($btnReport)
 $pnlActions.Controls.Add($btnSecDel)
 
 # ─── Section 9: Progress Bar ──────────────────────────────────────────────────
-$script:lblProgress = New-Label "Backing up..." 10 1192 300 18 $clrAccent 8
+$script:lblProgress = New-Label "Backing up..." 10 1274 400 18 $clrAccent 8
 $script:lblProgress.Visible = $false
 $scrollPanel.Controls.Add($script:lblProgress)
 
 $script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
-$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1285)
-$script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 18)
+$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1296)
+$script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 16)
 $script:ProgressBar.Style     = "Continuous"
 $script:ProgressBar.ForeColor = $clrAccent
 $script:ProgressBar.BackColor = $clrInput
@@ -2418,11 +2490,11 @@ $script:ProgressBar.Visible   = $false
 $scrollPanel.Controls.Add($script:ProgressBar)
 
 # ─── Section 10: Activity Log ─────────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1234 200 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1322 200 18 $clrMuted 8 Bold))
 
 $script:LogBox = New-Object System.Windows.Forms.RichTextBox
-$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1327)
-$script:LogBox.Size        = New-Object System.Drawing.Size(786, 100)
+$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1342)
+$script:LogBox.Size        = New-Object System.Drawing.Size(786, 110)
 $script:LogBox.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
 $script:LogBox.ForeColor   = $clrAccent
 $script:LogBox.Font        = New-Object System.Drawing.Font("Consolas", 8)
@@ -2432,18 +2504,18 @@ $script:LogBox.ScrollBars  = "Vertical"
 $scrollPanel.Controls.Add($script:LogBox)
 
 # ─── Section 11: Backup History ───────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1358 400 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1464 400 18 $clrMuted 8 Bold))
 
 $script:lvHistory = New-Object System.Windows.Forms.ListView
-$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1451)
+$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1484)
 $script:lvHistory.Size          = New-Object System.Drawing.Size(786, 160)
-$script:lvHistory.BackColor     = [System.Drawing.Color]::FromArgb(10, 12, 20)
+$script:lvHistory.BackColor     = $clrInput
 $script:lvHistory.ForeColor     = $clrText
 $script:lvHistory.Font          = New-Object System.Drawing.Font("Consolas", 8)
 $script:lvHistory.BorderStyle   = "FixedSingle"
 $script:lvHistory.View          = "Details"
 $script:lvHistory.FullRowSelect = $true
-$script:lvHistory.GridLines     = $true
+$script:lvHistory.GridLines     = $false
 $script:lvHistory.HeaderStyle   = "Nonclickable"
 foreach ($col in @(
     @("Date",     160),
@@ -2480,11 +2552,24 @@ function Update-HistoryList {
 # ─── Status bar ───────────────────────────────────────────────────────────────
 $statusBar = New-Object System.Windows.Forms.StatusStrip
 $statusBar.BackColor = $clrPanel
+$statusBar.SizingGrip = $false
 $script:lblStatus = New-Object System.Windows.Forms.ToolStripStatusLabel
 $script:lblStatus.Text      = "Ready — vault is OFFLINE (safe)"
 $script:lblStatus.ForeColor = $clrGreen
+$script:lblStatus.Spring    = $true
+$script:lblStatus.TextAlign = "MiddleLeft"
 $statusBar.Items.Add($script:lblStatus) | Out-Null
+$lblStatusBrand = New-Object System.Windows.Forms.ToolStripStatusLabel
+$lblStatusBrand.Text      = "Complex To Easy"
+$lblStatusBrand.ForeColor = $clrBrand
+$lblStatusBrand.Font      = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5, [System.Drawing.FontStyle]::Bold)
+$statusBar.Items.Add($lblStatusBrand) | Out-Null
 $form.Controls.Add($statusBar)
+
+# Subtle card outlines for a cleaner, structured layout
+foreach ($cardPanel in @($pnlVault, $pnlEnc, $pnlSrc, $pnlProtect, $pnlSched, $pnlScripts, $pnl321)) {
+    Add-CardBorder $cardPanel
+}
 
 # ═══ BUTTON ACTIONS ══════════════════════════════════════════════════════════
 
@@ -2590,7 +2675,7 @@ $btnCreate.Add_Click({
         $script:lblStatus.ForeColor = $clrOrange
         Show-MessageBox (
             "Vault created successfully!`n`nDrive ${letter}:\ is now open.`nRun OPEN+BACKUP to copy files, then LOCK VAULT when done.",
-            "✔ Vault Created") | Out-Null
+            "Vault Created") | Out-Null
     }
     catch {
         Write-Log "ERROR: $_" "ERR"
@@ -2728,7 +2813,7 @@ $btnOpenBack.Add_Click({
         $script:lblStatus.ForeColor = $clrOrange
         Show-MessageBox (
             "Backup complete!`nFiles copied to: $dest`n`n⚠ Click LOCK VAULT to protect your backup now.",
-            "✔ Backup Complete") | Out-Null
+            "Backup Complete") | Out-Null
     }
     catch {
         Write-Log "ERROR: $_" "ERR"
@@ -2783,13 +2868,13 @@ $btnLock.Add_Click({
             } catch { }
         }
 
-        $script:lblStatus.Text      = "🔒 Vault LOCKED and OFFLINE — all protection layers active"
+        $script:lblStatus.Text      = "Vault LOCKED and OFFLINE — all protection layers active"
         $script:lblStatus.ForeColor = $clrGreen
         Update-Dashboard
         Show-BalloonTip "Vault Locked" "Your vault is offline and protected." "Info"
         Show-MessageBox (
             "Vault locked!`n`nThe VHD is now OFFLINE.`nNo running process, malware, or ransomware can access it.",
-            "🔒 Vault Locked") | Out-Null
+            "Vault Locked") | Out-Null
     }
     catch {
         Write-Log "ERROR: $_" "ERR"
@@ -2959,7 +3044,7 @@ Update-321Status
 Update-HistoryList
 Update-Dashboard
 Register-UsbWatcher
-Write-Log "SecureVault Backup Tool started."
+Write-Log "SecureVault Backup Tool started. (Complex To Easy)"
 Write-Log "Workflow: CREATE VAULT → OPEN+BACKUP → LOCK VAULT"
 Write-Log "Locked vault (.vhd file) is invisible to all running processes including ransomware."
 Write-Log "Active protections: BitLocker AES-256 | Read-Only | Shadow Copies | CFA | Secondary Copy"
@@ -3090,12 +3175,12 @@ if ($AutoBackup) {
 
         Write-Log "AUTO-BACKUP finished successfully." "OK"
         Write-EventNotification "SecureVault AUTO-BACKUP completed successfully.`nVault: $vhdPath`nDestination: $dest" "Information"
-        Send-WebhookAlert -Url $webhookUrl -Message "✅ SecureVault auto-backup completed: $dest"
+        Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup completed: $dest"
     } catch {
         Write-Log "AUTO-BACKUP ERROR: $_" "ERR"
         Add-BackupHistory -Status "ERR" -Dest "" -FileCount 0 -Duration "0s"
         Write-EventNotification "SecureVault AUTO-BACKUP FAILED: $_" "Error"
-        Send-WebhookAlert -Url $webhookUrl -Message "❌ SecureVault auto-backup FAILED: $_"
+        Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup FAILED: $_"
         exit 1
     }
     exit 0
@@ -3107,7 +3192,7 @@ $trayMenu.BackColor = $clrPanel
 $trayMenu.ForeColor = $clrText
 $trayMenu.RenderMode = "System"
 
-$menuShow = New-Object System.Windows.Forms.ToolStripMenuItem("Show SecureVault")
+$menuShow = New-Object System.Windows.Forms.ToolStripMenuItem("Show SecureVault Backup")
 $menuShow.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9, [System.Drawing.FontStyle]::Bold)
 $menuShow.Add_Click({ $form.Show(); $form.WindowState = "Normal"; $form.BringToFront() })
 $trayMenu.Items.Add($menuShow) | Out-Null
@@ -3124,7 +3209,7 @@ $trayMenu.Items.Add($menuExit) | Out-Null
 
 $script:trayIcon = New-Object System.Windows.Forms.NotifyIcon
 $script:trayIcon.Icon             = [System.Drawing.SystemIcons]::Shield
-$script:trayIcon.Text             = "SecureVault Backup Tool"
+$script:trayIcon.Text             = "SecureVault Backup Tool - Complex To Easy"
 $script:trayIcon.ContextMenuStrip = $trayMenu
 $script:trayIcon.Visible          = $true
 
@@ -3185,6 +3270,7 @@ $form.Add_FormClosing({
     }
 })
 
+$form.Add_Shown({ $form.ActiveControl = $null })
 [System.Windows.Forms.Application]::Run($form)
 
 

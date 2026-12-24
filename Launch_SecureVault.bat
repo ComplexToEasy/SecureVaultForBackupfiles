@@ -1,10 +1,11 @@
 @echo off
-:: SecureVault Backup Tool - Launcher
+:: SecureVault Backup Tool - Launcher  (Complex To Easy)
 :: This batch file launches the PowerShell GUI as Administrator
 
 echo.
 echo  =============================================
-echo   SecureVault Backup Tool - Launching...
+echo   SecureVault Backup Tool - Complex To Easy
+echo   Launching...
 echo  =============================================
 echo.
 

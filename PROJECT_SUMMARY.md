@@ -1,6 +1,8 @@
 # SecureVault Backup Tool — Project Summary
 
-_Last updated: 2026-12-24_
+**Brand:** Complex To Easy
+
+_Last updated: 2026-12-24 (UI polish + branding)_
 
 ## What it is
 
@@ -13,8 +15,8 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~163 KB, 3,147 lines, parses clean)
-├── Launch_SecureVault.bat         # Launcher — elevates to Admin, starts the GUI
+├── SecureVaultBackup.ps1          # Main application (~166 KB, 3,280 lines, parses clean)
+├── Launch_SecureVault.bat         # Launcher — elevates to Admin, starts the GUI (branded banner)
 ├── README.md                      # End-user guide
 ├── SecureVault_Documentation.docx # Generated reference document
 ├── build_doc.ps1                  # Generator script for the .docx (Office Open XML)
@@ -67,15 +69,36 @@ D:\Projects\SecureVaultForBackupfiles\
 - `profiles.json` — named configuration profiles
 - Scheduled task name: `SecureVaultAutoBackup`
 
+## UI design, colours and branding
+
+- **Branding:** `Complex To Easy` appears in the window title bar
+  (`SecureVault Backup Tool — Complex To Easy`), the header lockup (gold, beside the
+  `SECUREVAULT BACKUP` wordmark), the status bar (right side), the tray icon tooltip
+  and context menu, the startup activity log, the launcher banner, the README and
+  the generated Word documentation (cover + footer).
+- **Palette:** dark navy canvas `#0F111A`, panel `#191D2D`, input `#1E2337`, border
+  `#343C5C`, teal accent `#00C8A0`, green `#00D278`, danger `#FF5064`, orange
+  `#FFA500`, primary text `#DCE1F0`, muted text `#8B95B8`, brand gold `#F5C551`.
+- **Layout:** 820×756 fixed window; 92 px header with a vector shield/keyhole logo,
+  16 pt teal wordmark, gold brand line, subtitle, live vault-status line, profile
+  selector and admin-status indicator; scrollable card-based content area with
+  1 px outlines around each numbered section (①–⑦); two-row action bar; activity
+  log; 25-run backup history; status bar with brand.
+- **Polish:** emoji glyphs (which rendered as missing-glyph boxes on some Windows
+  systems) replaced with text labels and a painted vector logo; dark owner-drawn
+  combo boxes; secondary buttons use readable `#DCE1F0` text; long protection
+  labels shortened so the action buttons no longer overlap or clip; list views use
+  the dark input colour with grid lines removed.
+
 ## Notes / known issues
 
 - `build_doc.ps1` now writes `SecureVault_Documentation.docx` next to itself via
   `$PSScriptRoot` (previously hard-coded to the old `Downloads` folder) and carries a
-  UTF-8 BOM so Windows PowerShell 5.1 reads its Unicode text correctly. Regenerated
-  output: 21.3 KB, 12 sections, 9 tables.
+  UTF-8 BOM so Windows PowerShell 5.1 reads its Unicode text correctly.
 - `README.md` has been rewritten to cover both the basic workflow and the advanced
   features (scheduling, WORM mode, canary files, webhook alerts, 3-2-1 tracking,
   pre/post scripts, profiles, integrity checks).
-- The directory is not a Git repository.
+- Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
+  recovery-key fix `59325e3`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and
   duplicate script variants; it can be deleted once no longer needed.
