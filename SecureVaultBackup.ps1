@@ -754,7 +754,13 @@ function Save-Config {
 
 function Load-Config {
     try {
-        if (-not (Test-Path $script:ConfigPath)) { return }
+        if (-not (Test-Path $script:ConfigPath)) {
+            # Missing config (new profile or deleted file) → clean defaults, never
+            # leave the previous profile's values showing under the new context.
+            Reset-ProfileFields
+            Write-Log "No saved config yet for profile '$($script:CurrentProfile)' — starting with clean defaults." "INFO"
+            return
+        }
         # Try DPAPI decrypt; fall back to plain JSON (migration from older versions)
         $cfg = $null
         try {
@@ -849,7 +855,8 @@ function Load-Config {
             Update-VaultMode
         }
     } catch {
-        Write-Log "Could not load config: $_" "WARN"
+        Reset-ProfileFields
+        Write-Log "Could not load config — reset to clean defaults: $_" "WARN"
     }
 }
 
