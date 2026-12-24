@@ -1,0 +1,207 @@
+# 🔐 SecureVault Backup Tool — User Guide
+
+**Anti-ransomware encrypted offline vault for Windows**
+
+SecureVault creates an **encrypted virtual drive** (a `.vhd` file), copies your
+important files into it, then **locks and dismounts** the drive so it disappears
+from the operating system — and from any malware or ransomware running on it.
+
+> **The security logic:** while LOCKED, the vault is just an encrypted `.vhd` file.
+> There is no drive letter, no file system and no open handle for ransomware to
+> attack. Only someone with the vault password can mount it again.
+
+---
+
+## Requirements
+
+| Requirement | Details |
+|---|---|
+| OS | Windows 10 / 11 |
+| PowerShell | 5.1+ (built into Windows) |
+| Privileges | Must run as **Administrator** |
+| BitLocker | Windows 10/11 Pro or Enterprise for encryption |
+| Robocopy | Built into Windows |
+| Disk space | Enough free space for the `.vhd` (plus source sizes for copying) |
+
+> **Windows Home users:** BitLocker may not be available. The vault still works
+> with offline dismount protection, read-only hardening and the other layers
+> below — just without full-disk encryption.
+
+---
+
+## Quick Start
+
+### 1. Launch
+Double-click **`Launch_SecureVault.bat`**. It requests Administrator privileges
+automatically and opens the SecureVault window.
+
+### 2. Configure Vault Settings
+| Field | What to enter |
+|---|---|
+| Vault File (.vhd) | Where to save the vault, e.g. `D:\Backups\MyVault.vhd` |
+| Vault Size (MB) | Size of the virtual disk — `5120` = 5 GB, `20480` = 20 GB. **Suggest Vault Size** calculates a value from your sources |
+| Mount Letter | Temporary drive letter used only while the vault is open (V, X, Z, etc.) |
+| Vault Label | Friendly name shown in Explorer |
+| Profile | Settings can be saved per named profile (use **+** to add one) |
+
+### 3. Set Encryption
+- Leave **Enable BitLocker Encryption** checked (recommended).
+- Enter and confirm a strong password (8+ characters).
+- ⚠ **Write the password down and store it safely** — without it the vault cannot be opened.
+- You can also **export the recovery key** after creation (see below).
+
+### 4. Add Backup Sources
+- **Add Folder** — whole directories (Documents, Desktop, project folders, …)
+- **Add File** — individual files
+- **Remove** — drop the selected source
+- Optional: **exclude patterns** (one per line, e.g. `*.tmp`, `*.log`, `node_modules`)
+- Optional: **Keep version history** — saves changed/deleted files before they are overwritten, enabling point-in-time restore
+
+### 5. Create the Vault
+Click **CREATE VAULT**. SecureVault creates the `.vhd`, mounts it temporarily on
+the chosen letter, and enables BitLocker if selected.
+
+### 6. Run a Backup
+Click **OPEN+BACKUP**. The vault is mounted (unlocked if needed), every source is
+copied in with Robocopy into a timestamped folder (e.g. `Backup_20250601_143022`),
+and the run is recorded in the history log.
+
+### 7. Lock the Vault ← most important step
+Click **LOCK VAULT**. The vault is flushed, dismounted, and the configured
+protection layers are applied. The vault is now offline and protected.
+
+> **Daily routine:** open the tool → **OPEN+BACKUP** → **LOCK VAULT**. Keep the
+> vault locked except while actively backing up or restoring.
+
+---
+
+## Main Controls
+
+| Button | What it does |
+|---|---|
+| **CREATE VAULT** | Creates and formats the `.vhd`, mounts it, enables BitLocker |
+| **OPEN+BACKUP** | Mounts/unlocks the vault, runs a backup of all sources, updates history |
+| **LOCK VAULT** | Dismounts the vault and applies protection layers |
+| **OPEN VAULT** | Mounts the vault and opens it in Explorer (for manual restore) |
+| **Key** | Exports the BitLocker recovery key |
+| **RESTORE** | Opens the restore dialog to copy a backup point back to a chosen location |
+| **Change Password** | Changes the vault password (with strength meter and optional update of the saved password) |
+| **HTML Report** | Generates a backup report |
+| **Secure Delete** | Securely removes files |
+
+---
+
+## Protection Layers (applied on LOCK)
+
+Selectable in the **Protection Layers** section:
+
+1. **BitLocker AES-256 encryption** — the vault contents are unreadable without the password.
+2. **Read-only file attribute** — set on the `.vhd` after locking (removed before opening). Most ransomware skips read-only files.
+3. **Shadow Copies (VSS)** — a snapshot after each lock, so the `.vhd` can be rolled back via *Previous Versions*. **Configure VSS Now** sets it up immediately.
+4. **Controlled Folder Access (Windows Defender)** — blocks unauthorized writes to the vault folder. **Enable CFA Now** turns it on.
+5. **Secondary copy** — copies the locked `.vhd` to a second path after every lock (USB drive, NAS, or cloud-sync folder).
+
+Additional options:
+
+- **WORM mode** — deny-delete on backup folders, so past backups cannot be deleted even by ransomware with admin rights.
+- **Canary files** — decoy files inside the vault used to detect tampering.
+- **VHD integrity hash** — a baseline hash of the locked `.vhd`; if it doesn't match on the next open, SecureVault warns you before proceeding.
+- **Backup anomaly check** — flags suspicious changes in backup size/count between runs.
+- **Network isolation warning** — alerts you if a network connection is active when opening the vault.
+- **3-2-1 status panel** — tracks whether you have 3 copies, on 2 media, with 1 off-site/secondary.
+
+---
+
+## Scheduled Auto-Backup
+
+The **Scheduled Auto-Backup** section registers a Windows Task Scheduler task
+(`SecureVaultAutoBackup`) that runs `SecureVaultBackup.ps1 -AutoBackup` silently.
+
+- Multiple independent schedules are supported (**Add Schedule** / **Remove Selected**).
+- Each run opens the vault, performs the backup and locks it again automatically.
+- **Run Now** executes a schedule immediately; **Refresh** reloads the list.
+- **Keep last N backup copies** — older copies inside the vault are pruned automatically.
+- Add your backup sources before creating a schedule.
+- **Alert webhook URL** — optional Slack/Teams/Discord webhook that receives notifications.
+- Logs from scheduled runs are written to `AutoBackup_*.log` in the log folder.
+
+---
+
+## Pre / Post Backup Scripts
+
+Optional `.bat` or `.ps1` scripts can run **before** files are copied and **after**
+the backup finishes — useful for stopping services or flushing databases.
+
+---
+
+## Restoring Files
+
+**From the app:** click **RESTORE**, pick the backup point, choose a destination
+(or tick *Restore to original location*), and click **Restore Selected**.
+
+**Manually:** click **OPEN VAULT**, copy files out of the mounted drive
+(e.g. `V:\Backup_20250601_143022\`), then click **LOCK VAULT** when done.
+
+---
+
+## Recovery Key
+
+After creating an encrypted vault, click **Key** to export the BitLocker recovery
+key. Store it offline — on a USB drive kept unplugged, printed paper, or a password
+manager. **If you forget the password, the recovery key is the only way in.**
+
+There is no backdoor and no password recovery built into the tool.
+
+---
+
+## Where Settings Are Stored
+
+Everything lives in `%APPDATA%\SecureVaultTool\`:
+
+| File | Contents |
+|---|---|
+| `config.json` | Vault path, mount letter, sources, options |
+| `vaultpwd.dat` | Optional saved password, protected with Windows DPAPI |
+| `backup_history.json` | Backup run history |
+| `vault_hash.dat` | Integrity baseline for the `.vhd` |
+| `profiles.json` | Named configuration profiles |
+
+---
+
+## Tips for Maximum Protection
+
+1. Keep the vault **locked** whenever you are not backing up or restoring.
+2. Place the `.vhd` on a **different drive** than `C:` when possible.
+3. **Export the recovery key** and keep it offline.
+4. Add a **secondary copy** destination (external drive/NAS) for the 3-2-1 rule.
+5. Run backups on a **schedule before you shut down** for the night.
+6. Periodically copy the locked `.vhd` to an external drive kept offline.
+
+---
+
+## Troubleshooting
+
+| Problem | Solution |
+|---|---|
+| "Not Administrator" warning | Right-click `Launch_SecureVault.bat` → Run as administrator |
+| Drive letter already in use | Change the mount letter to X, Z, Q, etc. |
+| BitLocker not available | Windows Home edition — vault still works offline without encryption |
+| diskpart fails | Ensure no other diskpart session is running; close Disk Management |
+| Can't open vault after reboot | Use **OPEN VAULT** — it remounts the `.vhd` |
+| VHD integrity alert on open | The `.vhd` changed while locked; investigate before continuing (a shadow copy may help roll back) |
+| Scheduled backup didn't run | Check the `AutoBackup_*.log` files and the `SecureVaultAutoBackup` entry in Task Scheduler |
+
+---
+
+## Documentation
+
+- `README.md` — this guide
+- `SecureVault_Documentation.docx` — detailed reference document
+- `PROJECT_SUMMARY.md` — technical overview of the codebase
+
+To regenerate the Word documentation, run `build_doc.ps1`; it writes
+`SecureVault_Documentation.docx` next to itself.
+
+---
+
+*SecureVault Backup Tool — built for Windows using VHD + BitLocker + Robocopy.*

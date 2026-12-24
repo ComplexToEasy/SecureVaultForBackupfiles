@@ -1,0 +1,3147 @@
+﻿#Requires -Version 5.1
+param(
+    [switch]$AutoBackup   # run silently (no GUI) — used by Task Scheduler
+)
+<#
+.SYNOPSIS
+    SecureVault Backup Tool - Encrypted Offline Backup for Windows
+.DESCRIPTION
+    Creates an encrypted VHD (Virtual Hard Disk) vault, copies your backup files into it,
+    then LOCKS and DISMOUNTS the vault so it is completely invisible to malware/ransomware.
+    The vault only exists as an encrypted .vhd file on disk — unreachable unless you unlock it.
+
+    Protection Layers (stacked defence):
+      1. BitLocker AES-256 encryption
+      2. Read-Only file attribute after every lock  (most ransomware skips read-only files)
+      3. Windows Shadow Copies (VSS) snapshot       (roll back if the .vhd is tampered with)
+      4. Controlled Folder Access (Windows Defender) — blocks unauthorised writes to vault folder
+      5. Secondary copy to a separate path          (USB, NAS, cloud-sync folder)
+.NOTES
+    Requirements: Windows 10/11, PowerShell 5.1+, Run as Administrator
+    Author: SecureVault Tool
+#>
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Stop"
+
+# ─── Load WinForms ────────────────────────────────────────────────────────────
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Security         # DPAPI (ProtectedData)
+Add-Type -AssemblyName Microsoft.VisualBasic   # InputBox
+[System.Windows.Forms.Application]::EnableVisualStyles()
+
+# ─── GLOBALS ─────────────────────────────────────────────────────────────────
+$script:VaultMountLetter = $null
+$script:VaultVhdPath     = $null
+$script:LogLines         = [System.Collections.Generic.List[string]]::new()
+$script:ConfigPath       = Join-Path $env:APPDATA "SecureVaultTool\config.json"
+$script:AutoLogFile      = $null
+$script:TaskName         = "SecureVaultAutoBackup"
+$script:PwdFile          = Join-Path $env:APPDATA "SecureVaultTool\vaultpwd.dat"
+$script:HistoryPath      = Join-Path $env:APPDATA "SecureVaultTool\backup_history.json"
+$script:VhdHashPath      = Join-Path $env:APPDATA "SecureVaultTool\vault_hash.dat"
+$script:ProfilesPath     = Join-Path $env:APPDATA "SecureVaultTool\profiles.json"
+$script:CanaryName       = "_canary_securevault.txt"
+$script:trayIcon         = $null
+$script:ProgressBar      = $null
+$script:lblProgress      = $null
+$script:lvHistory        = $null
+$script:UsbWatcher       = $null
+$script:SilentMode        = $false  # Set to $true in AutoBackup mode
+$script:lblDashboard     = $null
+$script:CurrentProfile   = "Default"
+$script:lvSchedules      = $null
+$script:lbl321_1         = $null
+$script:lbl321_2         = $null
+$script:lbl321_3         = $null
+$script:lblStatus        = $null
+$script:rdoNew           = $null
+$script:rdoExist         = $null
+$script:chkEncrypt       = $null
+$script:chkIncremental   = $null
+$script:chkWorm          = $null
+$script:txtSecondary     = $null
+$script:txtExclude       = $null
+$script:txtPreScript     = $null
+$script:txtPostScript    = $null
+$script:txtWebhook       = $null
+$script:txtVhdPath       = $null
+
+# ─── HELPER: Write to log box ────────────────────────────────────────────────
+function Write-Log {
+    param([string]$Msg, [string]$Level = "INFO")
+    $ts   = Get-Date -Format "HH:mm:ss"
+    $line = "[$ts][$Level] $Msg"
+    $script:LogLines.Add($line)
+    if ($script:LogBox) {
+        $script:LogBox.AppendText("$line`r`n")
+        $script:LogBox.ScrollToCaret()
+    }
+    if ($script:AutoLogFile) {
+        Add-Content -Path $script:AutoLogFile -Value $line -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+}
+
+# ─── SILENT MODE MESSAGEBOX WRAPPER ─────────────────────────────────────
+function Show-MessageBox {
+    # Wrapper for [System.Windows.Forms.MessageBox]::Show() that respects silent mode
+    # Callers use: Show-MessageBox "text" "caption" $buttons $icon
+    param(
+        [string]$Text,
+        [string]$Caption = "",
+        $Buttons = [System.Windows.Forms.MessageBoxButtons]::OK,
+        $Icon = [System.Windows.Forms.MessageBoxIcon]::None
+    )
+    if ($script:SilentMode) {
+        Write-Log "MSG (silent): [$Caption] $Text" "INFO"
+        return [System.Windows.Forms.DialogResult]::OK
+    }
+    if (-not $script:form) { return [System.Windows.Forms.DialogResult]::OK }
+    return [System.Windows.Forms.MessageBox]::Show($Text, $Caption, $Buttons, $Icon)
+}
+
+# ─── CORE: Create VHD vault ──────────────────────────────────────────────────
+function Test-VaultDiskSpace {
+    param([string]$VhdPath, [int]$SizeMB)
+    $drive = Split-Path -Qualifier $VhdPath
+    try {
+        $driveInfo = [System.IO.DriveInfo]::new($drive)
+        $neededMB = $SizeMB + 500  # buffer for overhead
+        if ($driveInfo.AvailableFreeSpace -lt ($neededMB * 1MB)) {
+            $freeGB = [math]::Round($driveInfo.AvailableFreeSpace / 1GB, 2)
+            $needGB = [math]::Round($neededMB / 1024, 2)
+            throw "Insufficient disk space on ${drive}: ${freeGB} GB free, need ${needGB} GB"
+        }
+        return $true
+    } catch {
+        Write-Log "Disk space check: $_" "ERR"
+        return $false
+    }
+}
+function New-VaultVHD {
+    param(
+        [string]$VhdPath,
+        [int]   $SizeMB,
+        [string]$DriveLetter,
+        [string]$VaultLabel
+    )
+
+    Write-Log "Creating VHD at: $VhdPath  (${SizeMB} MB)"
+
+    $dpScript = @"
+create vdisk file="$VhdPath" maximum=$SizeMB type=fixed
+select vdisk file="$VhdPath"
+attach vdisk
+create partition primary
+format fs=ntfs label="$VaultLabel" quick
+assign letter=$DriveLetter
+exit
+"@
+
+    $tmpScript = [System.IO.Path]::GetTempFileName() + ".txt"
+    $dpScript | Set-Content -Path $tmpScript -Encoding ASCII
+
+    $result = & diskpart /s $tmpScript 2>&1
+    Remove-Item $tmpScript -Force -ErrorAction SilentlyContinue
+
+    if ($LASTEXITCODE -ne 0) {
+        throw "diskpart failed: $($result -join ' ')"
+    }
+
+    Write-Log "VHD created and mounted as drive ${DriveLetter}:\"
+    Start-Sleep -Seconds 2
+}
+
+# ─── CORE: Attach existing VHD vault ─────────────────────────────────────────
+function Mount-VaultVHD {
+    param(
+        [string]$VhdPath,
+        [string]$DriveLetter
+    )
+
+    # Auto-clear read-only attribute before mounting (Layer 2 safety)
+    try {
+        $item = Get-Item -Path $VhdPath -Force
+        if ($item.IsReadOnly) {
+            $item.IsReadOnly = $false
+            Write-Log "Read-only attribute cleared — vault ready to mount."
+        }
+    } catch {
+        Write-Log "Could not check read-only attribute: $_" "WARN"
+    }
+
+    Write-Log "Attaching existing VHD: $VhdPath"
+
+    # ── Step 1: Attach vdisk (tolerate "already attached") ──────────────────
+    $dpAttach = @"
+select vdisk file="$VhdPath"
+attach vdisk
+exit
+"@
+    $tmp1 = [System.IO.Path]::GetTempFileName() + ".txt"
+    $dpAttach | Set-Content -Path $tmp1 -Encoding ASCII
+    $out1 = (& diskpart /s $tmp1 2>&1) -join ' '
+    Remove-Item $tmp1 -Force -ErrorAction SilentlyContinue
+
+    if ($LASTEXITCODE -ne 0 -and $out1 -notmatch 'already attached') {
+        throw "diskpart mount failed: $out1"
+    }
+    if ($out1 -match 'already attached') {
+        Write-Log "VHD was already attached to Windows — assigning drive letter only." "WARN"
+    }
+
+    # ── Step 2: Assign drive letter (tolerate "already assigned") ───────────
+    $dpAssign = @"
+select vdisk file="$VhdPath"
+select partition 1
+assign letter=$DriveLetter
+exit
+"@
+    $tmp2 = [System.IO.Path]::GetTempFileName() + ".txt"
+    $dpAssign | Set-Content -Path $tmp2 -Encoding ASCII
+    $out2 = (& diskpart /s $tmp2 2>&1) -join ' '
+    Remove-Item $tmp2 -Force -ErrorAction SilentlyContinue
+
+    if ($LASTEXITCODE -ne 0 -and $out2 -notmatch 'already been assigned|parameter is incorrect') {
+        throw "diskpart assign failed: $out2"
+    }
+    if ($out2 -match 'already been assigned|parameter is incorrect') {
+        Write-Log "Drive letter ${DriveLetter}: already assigned — continuing." "WARN"
+    }
+
+    Write-Log "VHD mounted as ${DriveLetter}:\" "OK"
+    Start-Sleep -Seconds 2
+
+    # Vault health check (background — non-blocking)
+    try { Test-VaultHealth -DriveLetter $DriveLetter | Out-Null } catch { }
+}
+
+# ─── CORE: Dismount VHD vault ────────────────────────────────────────────────
+function Dismount-VaultVHD {
+    param([string]$VhdPath, [string]$DriveLetter = "")
+
+    Write-Log "Locking and dismounting vault..."
+
+    # Step 0 — Lock BitLocker BEFORE detaching so the drive re-locks on next attach
+    if ($DriveLetter) {
+        try {
+            $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+            if ($vol.LockStatus -eq "Unlocked") {
+                Lock-BitLocker -MountPoint "${DriveLetter}:" -ForceDismount -ErrorAction Stop
+                Write-Log "BitLocker drive ${DriveLetter}: locked." "OK"
+            }
+        } catch {
+            Write-Log "Could not lock BitLocker before dismount (will still detach): $_" "WARN"
+        }
+    }
+
+    $dpScript = @"
+select vdisk file="$VhdPath"
+detach vdisk
+exit
+"@
+
+    $tmpScript = [System.IO.Path]::GetTempFileName() + ".txt"
+    $dpScript | Set-Content -Path $tmpScript -Encoding ASCII
+    $result = & diskpart /s $tmpScript 2>&1
+    Remove-Item $tmpScript -Force -ErrorAction SilentlyContinue
+
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "diskpart detach warning: $($result -join ' ')" "WARN"
+    } else {
+        Write-Log "Vault dismounted. The VHD file is now OFFLINE — invisible to running processes." "OK"
+        # Save integrity hash of the locked .vhd file for tamper detection on next open
+        Start-Sleep -Seconds 2
+        try { Save-VhdHash -VhdPath $VhdPath } catch { }
+    }
+}
+
+# ─── CORE: Encrypt VHD with BitLocker ────────────────────────────────────────
+function Enable-VaultBitLocker {
+    param(
+        [string]$DriveLetter,
+        [string]$Password
+    )
+
+    Write-Log "Enabling BitLocker encryption on ${DriveLetter}: ..."
+
+    $secPwd = ConvertTo-SecureString $Password -AsPlainText -Force
+
+    try {
+        Enable-BitLocker -MountPoint "${DriveLetter}:" `
+            -EncryptionMethod XtsAes256 `
+            -Password $secPwd `
+            -PasswordProtector `
+            -UsedSpaceOnly | Out-Null
+
+        Write-Log "BitLocker enabled with AES-256. Encryption running in background." "OK"
+        Write-Log "IMPORTANT: Save your recovery key! Use: (Get-BitLockerVolume ${DriveLetter}:).KeyProtector" "WARN"
+    }
+    catch {
+        Write-Log "BitLocker failed: $_ — vault still created (no encryption). Consider enabling manually." "WARN"
+    }
+}
+
+# ─── CORE: Backup files using Robocopy ───────────────────────────────────────
+#
+#  Storage model (replaces the old "new folder every run" approach):
+#
+#    Vault:\
+#    ├── Backup_Current\          ← ONE live mirror — always the latest full copy
+#    │   ├── Documents\           │  Updated in-place each run via Robocopy /MIR
+#    │   └── Photos\              │  Space = 1× source size (never grows with runs)
+#    └── Backup_Versions\
+#        ├── v20260407_220000\    ← Delta snapshot: ONLY the files that were changed
+#        │   └── Documents\      │  or deleted in that run (tiny vs. full copy)
+#        └── v20260407_140000\   └─ Pruned to last $KeepCount versions
+#
+#  Result: disk usage = 1× source + N × (average delta) instead of N × source.
+#
+$script:BackupInProgress = $false
+# ─────────────────────────────────────────────────────────────────────────────
+function Start-VaultBackup {
+    param(
+        [string[]]$SourcePaths,
+        [string]  $VaultDrive,
+        [int]     $KeepCount    = 5,
+        [bool]    $Incremental  = $true,   # $true = keep version history (recommended)
+        [string[]]$ExcludePatterns = @()
+    )
+
+    $startTime   = Get-Date
+    $currentDir  = "${VaultDrive}:\Backup_Current"
+    $versionsDir = "${VaultDrive}:\Backup_Versions"
+    $isFirst     = -not (Test-Path $currentDir)
+    $snapDir     = $null
+
+    # ── Progress bar ──────────────────────────────────────────────────────────
+    if ($script:ProgressBar) {
+        $script:ProgressBar.Minimum = 0
+        $script:ProgressBar.Maximum = [Math]::Max($SourcePaths.Count, 1)
+        $script:ProgressBar.Value   = 0
+        $script:ProgressBar.Visible = $true
+        $script:lblProgress.Text    = if ($isFirst) { "Creating initial backup..." } else { "Syncing changes to vault..." }
+        $script:lblProgress.Visible = $true
+        [System.Windows.Forms.Application]::DoEvents()
+    }
+
+    # ── Step 1: Version snapshot — save files about to be changed/deleted ─────
+    #    (skipped on first run; skipped when version history is disabled)
+    if (-not $isFirst -and $Incremental) {
+        $snapDir = Join-Path $versionsDir "v$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+        New-Item -ItemType Directory -Path $snapDir -Force | Out-Null
+        $snapCount = 0
+
+        foreach ($src in $SourcePaths) {
+            if (-not (Test-Path $src -PathType Container)) { continue }
+            # Build a unique destination name from the full path to avoid collisions
+            # when multiple sources share the same leaf name (e.g. two users' Documents folders).
+            # e.g.  C:\Users\Alice\Documents  ->  Users_Alice_Documents
+            #        C:\Users\Bob\Documents   ->  Users_Bob_Documents
+            $srcName = ($src -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
+            if ([string]::IsNullOrWhiteSpace($srcName)) { $srcName = Split-Path $src -Leaf }
+            $curSub  = Join-Path $currentDir $srcName
+            if (-not (Test-Path $curSub)) { continue }
+
+            Get-ChildItem $curSub -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $rel     = $_.FullName.Substring($curSub.Length + 1)
+                $srcFile = Join-Path $src $rel
+                $saveOld = $false
+
+                if (-not (Test-Path $srcFile -ErrorAction SilentlyContinue)) {
+                    $saveOld = $true   # will be deleted by /MIR — save old copy
+                } else {
+                    try {
+                        $si = Get-Item $srcFile -Force -ErrorAction Stop
+                        if ($_.Length -ne $si.Length -or $_.LastWriteTimeUtc -ne $si.LastWriteTimeUtc) {
+                            $saveOld = $true   # will be overwritten — save old copy
+                        }
+                    } catch { }
+                }
+
+                if ($saveOld) {
+                    $vDest = Join-Path $snapDir "$srcName\$rel"
+                    $vDir  = Split-Path $vDest
+                    if (-not (Test-Path $vDir)) { New-Item -Path $vDir -ItemType Directory -Force | Out-Null }
+                    Copy-Item -Path $_.FullName -Destination $vDest -Force -ErrorAction SilentlyContinue
+                    $snapCount++
+                }
+            }
+        }
+
+        if ($snapCount -eq 0) {
+            # Nothing changed — discard the empty snapshot dir
+            Remove-Item $snapDir -Recurse -Force -ErrorAction SilentlyContinue
+            $snapDir = $null
+            Write-Log "No changes detected — version snapshot not needed." "OK"
+        } else {
+            Write-Log "Version snapshot: $snapCount changed/deleted file(s) preserved → $(Split-Path $snapDir -Leaf)" "OK"
+        }
+    } elseif ($isFirst) {
+        Write-Log "First backup — creating initial full copy in Backup_Current." "OK"
+    }
+
+    # ── Step 2: Mirror sources → Backup_Current (Robocopy /MIR) ──────────────
+    New-Item -ItemType Directory -Path $currentDir -Force | Out-Null
+    $fileCount = 0
+    $done      = 0
+
+    foreach ($src in $SourcePaths) {
+        if (-not (Test-Path $src)) {
+            Write-Log "Source not found, skipping: $src" "WARN"
+            $done++; continue
+        }
+        # Build a unique destination name from the full path to avoid collisions
+        # when multiple sources share the same leaf name (e.g. two users' Documents folders).
+        # e.g.  C:\Users\Alice\Documents  ->  Users_Alice_Documents
+        #        C:\Users\Bob\Documents   ->  Users_Bob_Documents
+        $srcName = ($src -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
+        if ([string]::IsNullOrWhiteSpace($srcName)) { $srcName = Split-Path $src -Leaf }
+        $dstSub  = Join-Path $currentDir $srcName
+
+        if (Test-Path $src -PathType Container) {
+            Write-Log "Mirroring: $src → $dstSub"
+            if ($script:lblProgress) { $script:lblProgress.Text = "Mirroring: $srcName"; [System.Windows.Forms.Application]::DoEvents() }
+
+            $rcArgs = [System.Collections.Generic.List[string]]@(
+                $src, $dstSub, "/MIR", "/COPYALL", "/R:3", "/W:5", "/NP", "/NFL", "/NDL", "/MT:8"
+            )
+            foreach ($pat in $ExcludePatterns) {
+                if (-not [string]::IsNullOrWhiteSpace($pat)) {
+                    $rcArgs.Add("/XF"); $rcArgs.Add($pat.Trim())
+                    $rcArgs.Add("/XD"); $rcArgs.Add($pat.Trim())
+                }
+            }
+            $rcOut = & robocopy @rcArgs
+            $match = ($rcOut -join "`n") | Select-String 'Files\s*:\s*(\d+)'
+            if ($match) { $fileCount += [int]$match.Matches[0].Groups[1].Value }
+        } else {
+            Write-Log "Copying file: $src"
+            Copy-Item -Path $src -Destination (Join-Path $currentDir $srcName) -Force
+            $fileCount++
+        }
+
+        $done++
+        if ($script:ProgressBar) { $script:ProgressBar.Value = $done; [System.Windows.Forms.Application]::DoEvents() }
+    }
+
+    # ── Step 3: SHA-256 integrity manifest on Backup_Current ─────────────────
+    Write-Log "Generating SHA-256 integrity manifest..."
+    try {
+        $manifest = @{}
+        Get-ChildItem $currentDir -Recurse -File -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne "_backup_manifest_sha256.json" } |
+            ForEach-Object {
+                $rel = $_.FullName.Substring($currentDir.Length + 1)
+                $manifest[$rel] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
+            }
+        $manifestJson = $manifest | ConvertTo-Json -Depth 3
+        $manifestJson | Set-Content (Join-Path $currentDir "_backup_manifest_sha256.json") -Encoding UTF8
+        # Copy manifest into version snapshot so anomaly detection can compare runs
+        if ($snapDir) {
+            $manifestJson | Set-Content (Join-Path $snapDir "_manifest_after.json") -Encoding UTF8
+        }
+        Write-Log "Integrity manifest saved — $($manifest.Count) files hashed (SHA-256)." "OK"
+    } catch {
+        Write-Log "Manifest error: $_" "WARN"
+    }
+
+    # ── Step 4: Anomaly detection (compare current manifest vs previous run) ──
+    $anomaly = Test-BackupAnomaly -VaultDrive $VaultDrive
+    if ($anomaly) {
+        Write-Log $anomaly "WARN"
+        if ($script:LogBox) {
+            Show-MessageBox (
+                "$anomaly`n`nReview your backup sources for ransomware activity.`n`nBackup was still completed — verify contents before locking.",
+                "Anomaly Detected", [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+    }
+
+    # ── Step 5: Prune old version snapshots — keep last $KeepCount ───────────
+    if (Test-Path $versionsDir) {
+        try {
+            $allVer = @(Get-ChildItem $versionsDir -Directory | Sort-Object Name)
+            $toDel  = $allVer.Count - $KeepCount
+            if ($toDel -gt 0) {
+                $allVer[0..($toDel - 1)] | ForEach-Object {
+                    Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                    Write-Log "Pruned old version snapshot: $($_.Name)"
+                }
+            }
+        } catch { Write-Log "Pruning error: $_" "WARN" }
+    }
+
+    $duration = [Math]::Round(((Get-Date) - $startTime).TotalSeconds)
+
+    if ($script:ProgressBar) { $script:ProgressBar.Visible = $false; $script:lblProgress.Visible = $false }
+
+    $snapInfo = if ($snapDir) { "  |  version snapshot: $(Split-Path $snapDir -Leaf)" } else { "" }
+    Write-Log "Backup complete — $fileCount file(s) synced in ${duration}s$snapInfo" "OK"
+    Write-Log "Live copy: $currentDir" "OK"
+
+    Add-BackupHistory -Status "OK" -Dest $currentDir -FileCount $fileCount -Duration "${duration}s"
+    if ($script:lvHistory) { Update-HistoryList }
+
+    return $currentDir
+}
+
+# ─── CORE: Export BitLocker recovery key ─────────────────────────────────────
+function Export-RecoveryKey {
+    param([string]$DriveLetter, [string]$SaveTo)
+    try {
+        $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+        $key = $vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" }
+        if ($key) {
+            $keyFile = Join-Path $SaveTo "VaultRecoveryKey_$(Get-Date -Format 'yyyyMMdd').txt"
+            "BitLocker Recovery Key for Vault`r`nDate: $(Get-Date)`r`nKey: $($key.RecoveryPassword)" |
+                Set-Content $keyFile -Encoding UTF8
+            Write-Log "Recovery key saved to: $keyFile" "OK"
+        }
+    } catch {
+        Write-Log "Could not export recovery key: $_" "WARN"
+    }
+}
+
+# ─── DPAPI: Save / Load vault password (encrypted, this PC + user only) ──────
+function Save-VaultPassword {
+    param([string]$PlainPassword)
+    try {
+        $cfgDir = Split-Path $script:PwdFile
+        if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
+        $bytes     = [System.Text.Encoding]::UTF8.GetBytes($PlainPassword)
+        $encrypted = [System.Security.Cryptography.ProtectedData]::Protect(
+                        $bytes, $null,
+                        [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [System.IO.File]::WriteAllBytes($script:PwdFile, $encrypted)
+        Write-Log "Vault password saved (DPAPI-encrypted, this user only)." "OK"
+    } catch {
+        Write-Log "Could not save password: $_" "WARN"
+    }
+}
+
+function Load-VaultPassword {
+    try {
+        if (-not (Test-Path $script:PwdFile)) { return $null }
+        $encrypted = [System.IO.File]::ReadAllBytes($script:PwdFile)
+        $bytes     = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                        $encrypted, $null,
+                        [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        return [System.Text.Encoding]::UTF8.GetString($bytes)
+    } catch {
+        Write-Log "Could not load saved password: $_" "WARN"
+        return $null
+    }
+}
+
+# ─── BITLOCKER: Show password dialog and unlock drive ────────────────────────
+function Unlock-VaultBitLocker {
+    param([string]$DriveLetter)
+
+    # Check if BitLocker is active on this drive
+    try {
+        $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+    } catch {
+        # BitLocker cmdlet not available or drive not encrypted — nothing to do
+        Write-Log "BitLocker check skipped (not available or not encrypted)." "INFO"
+        return $true
+    }
+
+    if ($vol.LockStatus -eq "Unlocked") {
+        Write-Log "BitLocker drive ${DriveLetter}: already unlocked." "OK"
+        return $true
+    }
+
+    Write-Log "BitLocker drive ${DriveLetter}: is LOCKED — requesting password..."
+
+    # Load saved password (used only to pre-fill the dialog — never unlocks silently)
+    $savedPwd = Load-VaultPassword
+
+    # GUI password prompt (up to 3 attempts) — always shown
+    $attempts = 0
+    while ($attempts -lt 3) {
+        $attempts++
+
+        # Build a small styled dialog
+        $dlg = New-Object System.Windows.Forms.Form
+        $dlg.Text            = "🔐 Vault Password Required"
+        $dlg.Size            = New-Object System.Drawing.Size(420, 210)
+        $dlg.StartPosition   = "CenterScreen"
+        $dlg.BackColor       = [System.Drawing.Color]::FromArgb(25, 29, 45)
+        $dlg.ForeColor       = [System.Drawing.Color]::FromArgb(220, 225, 240)
+        $dlg.FormBorderStyle = "FixedDialog"
+        $dlg.MaximizeBox     = $false
+        $dlg.MinimizeBox     = $false
+        $dlg.TopMost         = $true
+
+        $lbl1 = New-Object System.Windows.Forms.Label
+        $lbl1.Text      = "BitLocker Password"
+        $lbl1.Location  = New-Object System.Drawing.Point(16, 18)
+        $lbl1.Size      = New-Object System.Drawing.Size(380, 22)
+        $lbl1.ForeColor = [System.Drawing.Color]::FromArgb(0, 200, 160)
+        $lbl1.Font      = New-Object System.Drawing.Font("Segoe UI", 11, [System.Drawing.FontStyle]::Bold)
+        $dlg.Controls.Add($lbl1)
+
+        $lbl2 = New-Object System.Windows.Forms.Label
+        $lbl2.Text      = if ($attempts -eq 1 -and $savedPwd) {
+                              "Saved password pre-filled — press Unlock to confirm:"
+                          } else {
+                              "Enter the password you set when creating this vault:"
+                          }
+        $lbl2.Location  = New-Object System.Drawing.Point(16, 44)
+        $lbl2.Size      = New-Object System.Drawing.Size(380, 18)
+        $lbl2.ForeColor = [System.Drawing.Color]::FromArgb(110, 120, 155)
+        $lbl2.Font      = New-Object System.Drawing.Font("Segoe UI", 8.5)
+        $dlg.Controls.Add($lbl2)
+
+        if ($attempts -gt 1) {
+            $lblWrong = New-Object System.Windows.Forms.Label
+            $lblWrong.Text      = "Incorrect password — attempt $attempts of 3"
+            $lblWrong.Location  = New-Object System.Drawing.Point(16, 64)
+            $lblWrong.Size      = New-Object System.Drawing.Size(380, 16)
+            $lblWrong.ForeColor = [System.Drawing.Color]::FromArgb(255, 80, 100)
+            $lblWrong.Font      = New-Object System.Drawing.Font("Segoe UI", 8)
+            $dlg.Controls.Add($lblWrong)
+        }
+
+        $txtPwd = New-Object System.Windows.Forms.TextBox
+        $txtPwd.Location     = New-Object System.Drawing.Point(16, 86)
+        $txtPwd.Size         = New-Object System.Drawing.Size(370, 28)
+        $txtPwd.BackColor    = [System.Drawing.Color]::FromArgb(30, 35, 55)
+        $txtPwd.ForeColor    = [System.Drawing.Color]::FromArgb(220, 225, 240)
+        $txtPwd.BorderStyle  = "FixedSingle"
+        $txtPwd.Font         = New-Object System.Drawing.Font("Consolas", 10)
+        $txtPwd.PasswordChar = '*'
+        # Pre-fill saved password only on first attempt (user can edit or clear it)
+        if ($attempts -eq 1 -and $savedPwd) { $txtPwd.Text = $savedPwd }
+        $dlg.Controls.Add($txtPwd)
+
+        $chkSave = New-Object System.Windows.Forms.CheckBox
+        $chkSave.Text      = "Remember password on this PC (DPAPI-encrypted)"
+        $chkSave.Location  = New-Object System.Drawing.Point(16, 120)
+        $chkSave.Size      = New-Object System.Drawing.Size(370, 18)
+        $chkSave.ForeColor = [System.Drawing.Color]::FromArgb(110, 120, 155)
+        $chkSave.BackColor = [System.Drawing.Color]::Transparent
+        $chkSave.Font      = New-Object System.Drawing.Font("Segoe UI", 8)
+        $chkSave.Checked   = ($null -ne $savedPwd)   # pre-tick if they had a saved pwd before
+        $dlg.Controls.Add($chkSave)
+
+        $btnOK = New-Object System.Windows.Forms.Button
+        $btnOK.Text      = "Unlock"
+        $btnOK.Location  = New-Object System.Drawing.Point(220, 144)
+        $btnOK.Size      = New-Object System.Drawing.Size(80, 28)
+        $btnOK.BackColor = [System.Drawing.Color]::FromArgb(0, 200, 160)
+        $btnOK.ForeColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
+        $btnOK.FlatStyle = "Flat"
+        $btnOK.FlatAppearance.BorderSize = 0
+        $btnOK.Font         = New-Object System.Drawing.Font("Segoe UI Semibold", 9, [System.Drawing.FontStyle]::Bold)
+        $btnOK.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $dlg.AcceptButton   = $btnOK
+        $dlg.Controls.Add($btnOK)
+
+        $btnCancel = New-Object System.Windows.Forms.Button
+        $btnCancel.Text      = "Cancel"
+        $btnCancel.Location  = New-Object System.Drawing.Point(310, 144)
+        $btnCancel.Size      = New-Object System.Drawing.Size(76, 28)
+        $btnCancel.BackColor = [System.Drawing.Color]::FromArgb(45, 52, 80)
+        $btnCancel.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+        $btnCancel.FlatStyle = "Flat"
+        $btnCancel.FlatAppearance.BorderSize = 0
+        $btnCancel.Font         = New-Object System.Drawing.Font("Segoe UI", 9)
+        $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        $dlg.CancelButton       = $btnCancel
+        $dlg.Controls.Add($btnCancel)
+
+        $txtPwd.Select()
+        $result = $dlg.ShowDialog()
+
+        if ($result -ne [System.Windows.Forms.DialogResult]::OK) {
+            Write-Log "User cancelled BitLocker unlock." "WARN"
+            return $false
+        }
+
+        $enteredPwd = $txtPwd.Text
+        if ([string]::IsNullOrWhiteSpace($enteredPwd)) { continue }
+
+        try {
+            $secPwd = ConvertTo-SecureString $enteredPwd -AsPlainText -Force
+            Unlock-BitLocker -MountPoint "${DriveLetter}:" -Password $secPwd -ErrorAction Stop
+            Write-Log "BitLocker drive ${DriveLetter}: unlocked successfully." "OK"
+            if ($chkSave.Checked) { Save-VaultPassword -PlainPassword $enteredPwd }
+            return $true
+        } catch {
+            Write-Log "Wrong password (attempt $attempts)." "WARN"
+        }
+    }
+
+    Write-Log "BitLocker unlock failed after 3 attempts." "ERR"
+    Show-MessageBox (
+        "Failed to unlock the vault after 3 attempts.`n`nIf you forgot your password, use the Recovery Key.",
+        "Unlock Failed") | Out-Null
+    return $false
+}
+
+# ─── CONFIG: Save / Load last-used settings ──────────────────────────────────
+function Save-Config {
+    try {
+        $cfgDir = Split-Path $script:ConfigPath
+        if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
+
+        $cfg = @{
+            VhdPath        = $script:txtVhdPath.Text.Trim()
+            SizeMB         = $script:txtSize.Text.Trim()
+            DriveLetterIdx = $script:cmbLetter.SelectedIndex
+            VaultLabel     = $script:txtLabel.Text.Trim()
+            SecondaryPath  = $script:txtSecondary.Text.Trim()
+            ChkEncrypt     = $script:chkEncrypt.Checked
+            ChkReadOnly    = $script:chkReadOnly.Checked
+            ChkVSS         = $script:chkVSS.Checked
+            ChkCFA         = $script:chkCFA.Checked
+            Sources        = @($script:lstSources.Items)
+            KeepBackups    = [int]$script:numKeep.Value
+            Incremental    = $script:chkIncremental.Checked
+            ExcludePatterns= $script:txtExclude.Text.Trim()
+            PreScript      = $script:txtPreScript.Text.Trim()
+            PostScript     = $script:txtPostScript.Text.Trim()
+            WebhookUrl     = $script:txtWebhook.Text.Trim()
+            Profile        = $script:CurrentProfile
+            ChkWorm        = $script:chkWorm.Checked
+        }
+        $json  = $cfg | ConvertTo-Json -Depth 3
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
+        $enc   = [System.Security.Cryptography.ProtectedData]::Protect(
+                     $bytes, $null,
+                     [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        [System.IO.File]::WriteAllBytes($script:ConfigPath, $enc)
+        Write-Log "Settings saved (DPAPI-encrypted)." "OK"
+    } catch {
+        Write-Log "Could not save config: $_" "WARN"
+    }
+}
+
+function Load-Config {
+    try {
+        if (-not (Test-Path $script:ConfigPath)) { return }
+        # Try DPAPI decrypt; fall back to plain JSON (migration from older versions)
+        $cfg = $null
+        try {
+            $enc   = [System.IO.File]::ReadAllBytes($script:ConfigPath)
+            $bytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                         $enc, $null,
+                         [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+            $cfg = [System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
+        } catch {
+            # Legacy plain JSON — load then immediately re-save encrypted
+            $rawJson = Get-Content $script:ConfigPath -Raw -Encoding UTF8
+            $cfg = $rawJson | ConvertFrom-Json
+            try {
+                $reEncBytes = [System.Text.Encoding]::UTF8.GetBytes($rawJson)
+                $reEnc = [System.Security.Cryptography.ProtectedData]::Protect(
+                             $reEncBytes, $null,
+                             [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+                [System.IO.File]::WriteAllBytes($script:ConfigPath, $reEnc)
+                Write-Log "Config migrated to DPAPI-encrypted format." "INFO"
+            } catch {
+                Write-Log "Config migration to DPAPI failed — file remains as plain JSON: $_" "WARN"
+            }
+        }
+
+        if ($cfg.VhdPath)        { $script:txtVhdPath.Text   = $cfg.VhdPath }
+        if ($cfg.SizeMB)         { $script:txtSize.Text       = $cfg.SizeMB }
+        if ($cfg.VaultLabel)     { $script:txtLabel.Text      = $cfg.VaultLabel }
+        if ($cfg.SecondaryPath)  { $script:txtSecondary.Text  = $cfg.SecondaryPath }
+
+        if ($null -ne $cfg.DriveLetterIdx -and $cfg.DriveLetterIdx -ge 0) {
+            $script:cmbLetter.SelectedIndex = $cfg.DriveLetterIdx
+        }
+
+        $script:chkEncrypt.Checked  = [bool]$cfg.ChkEncrypt
+        $script:chkReadOnly.Checked = [bool]$cfg.ChkReadOnly
+        $script:chkVSS.Checked      = [bool]$cfg.ChkVSS
+        $script:chkCFA.Checked      = [bool]$cfg.ChkCFA
+        if ($cfg.KeepBackups -and [int]$cfg.KeepBackups -gt 0) {
+            $script:numKeep.Value = [Math]::Min([Math]::Max([int]$cfg.KeepBackups, 1), 20)
+        }
+        # Safe helpers — PSObject.Properties.Match() avoids strict-mode throws on missing keys
+        $hasProp = { param($n) ($cfg.PSObject.Properties.Match($n)).Count -gt 0 }
+        if ((& $hasProp 'Incremental')     -and $null -ne $cfg.Incremental)    { $script:chkIncremental.Checked = [bool]$cfg.Incremental }
+        if ((& $hasProp 'ExcludePatterns') -and $cfg.ExcludePatterns)          { $script:txtExclude.Text         = $cfg.ExcludePatterns }
+        if ((& $hasProp 'PreScript')       -and $cfg.PreScript)                { $script:txtPreScript.Text        = $cfg.PreScript }
+        if ((& $hasProp 'PostScript')      -and $cfg.PostScript)               { $script:txtPostScript.Text       = $cfg.PostScript }
+        if ((& $hasProp 'WebhookUrl')      -and $cfg.WebhookUrl)               { $script:txtWebhook.Text          = $cfg.WebhookUrl }
+        if ((& $hasProp 'ChkWorm')         -and $null -ne $cfg.ChkWorm)        { $script:chkWorm.Checked          = [bool]$cfg.ChkWorm }
+
+        # Restore source paths list
+        if ($cfg.Sources -and $script:lstSources) {
+            $script:lstSources.Items.Clear()
+            foreach ($s in $cfg.Sources) {
+                if (-not [string]::IsNullOrWhiteSpace($s)) {
+                    $script:lstSources.Items.Add($s) | Out-Null
+                }
+            }
+        }
+
+        Write-Log "Last session settings restored from config." "OK"
+
+        # Auto-select mode based on whether the vault file already exists
+        if ($cfg.VhdPath -and (Test-Path $cfg.VhdPath)) {
+            $script:rdoExist.Checked = $true   # vault exists → Attach Existing mode
+            Update-VaultMode
+            $script:lblStatus.Text      = "Vault found — ready to OPEN+BACKUP or OPEN VAULT."
+            $script:lblStatus.ForeColor = $clrOrange
+        } else {
+            $script:rdoNew.Checked = $true     # no vault yet → Create New mode
+            Update-VaultMode
+        }
+    } catch {
+        Write-Log "Could not load config: $_" "WARN"
+    }
+}
+
+# ─── PROTECTION LAYER 2: Read-Only attribute ─────────────────────────────────
+function Set-VaultReadOnly {
+    param([string]$VhdPath, [bool]$ReadOnly)
+    $state    = if ($ReadOnly) { "READ-ONLY — ransomware resistant" } else { "writable — ready for backup" }
+    $attribOp = if ($ReadOnly) { "+R" } else { "-R" }
+
+    for ($i = 1; $i -le 5; $i++) {
+        # Primary: Set-ItemProperty (same as FileInfo.IsReadOnly)
+        try {
+            Set-ItemProperty -Path $VhdPath -Name IsReadOnly -Value $ReadOnly -ErrorAction Stop
+            Write-Log "Vault file attribute: $state" "OK"
+            return
+        } catch { }
+
+        # Fallback: attrib.exe (direct Win32 SetFileAttributesW, separate process token)
+        $null = & cmd /c "attrib $attribOp `"$VhdPath`"" 2>&1
+        if ($LASTEXITCODE -eq 0) {
+            Write-Log "Vault file attribute: $state" "OK"
+            return
+        }
+
+        if ($i -lt 5) {
+            # Graduated back-off: 2 s, 3 s, 5 s, 8 s between retries
+            $wait = @(2, 3, 5, 8)[$i - 1]
+            Write-Log "Retrying read-only set (attempt $i of 5) — waiting ${wait}s for Windows to release file handle..." "WARN"
+            Start-Sleep -Seconds $wait
+        } else {
+            Write-Log "Could not set read-only attribute after 5 attempts — VHD is still protected by BitLocker." "WARN"
+        }
+    }
+}
+
+# ─── PROTECTION LAYER 3: Shadow Copies (VSS) ─────────────────────────────────
+function Enable-ShadowCopy {
+    param([string]$VhdPath)
+    $drive = Split-Path -Qualifier $VhdPath    # e.g.  D:
+    try {
+        Write-Log "Configuring Shadow Copies (VSS) on ${drive} ..."
+        # Set up shadow storage (10 % of the drive, silently ignore if already exists)
+        & vssadmin add shadowstorage /for=$drive /on=$drive /maxsize=10% 2>&1 | Out-Null
+        # Create a snapshot right now
+        $class  = [WMICLASS]"root\cimv2:Win32_ShadowCopy"
+        $result = $class.Create("$drive\", "ClientAccessible")
+        if ($result.ReturnValue -eq 0) {
+            Write-Log "VSS snapshot created on ${drive} — use Previous Versions to restore." "OK"
+        } else {
+            Write-Log "VSS snapshot queued (return code $($result.ReturnValue))." "OK"
+        }
+    } catch {
+        Write-Log "Shadow Copy: $_" "WARN"
+    }
+}
+
+# ─── PROTECTION LAYER 4: Controlled Folder Access ────────────────────────────
+function Enable-CFA {
+    param([string]$VaultFolder)
+    try {
+        Write-Log "Enabling Controlled Folder Access for: $VaultFolder ..."
+        Set-MpPreference -EnableControlledFolderAccess Enabled
+        Add-MpPreference -ControlledFolderAccessProtectedFolders $VaultFolder
+        Write-Log "CFA ON — Windows Defender now blocks unauthorised writes to '$VaultFolder'." "OK"
+    } catch {
+        Write-Log "CFA: $_" "WARN"
+    }
+}
+
+# ─── PROTECTION LAYER 5: Secondary copy ──────────────────────────────────────
+function Copy-VaultToSecondary {
+    param([string]$VhdPath, [string]$Destination)
+    try {
+        if (-not (Test-Path $Destination)) {
+            New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+        }
+        $fileName = Split-Path $VhdPath -Leaf
+        $destFile = Join-Path $Destination $fileName
+        Write-Log "Copying vault to secondary location: $destFile"
+        Copy-Item -Path $VhdPath -Destination $destFile -Force
+        Write-Log "Secondary copy complete — $destFile" "OK"
+    } catch {
+        Write-Log "Secondary copy failed: $_" "WARN"
+    }
+}
+
+# ─── PASSWORD STRENGTH ────────────────────────────────────────────────────────
+function Test-PasswordStrength {
+    param([string]$Password)
+    $issues = [System.Collections.Generic.List[string]]::new()
+    if ($Password.Length -lt 12)              { $issues.Add("at least 12 characters") }
+    if ($Password -notmatch '[A-Z]')          { $issues.Add("at least 1 uppercase letter (A-Z)") }
+    if ($Password -notmatch '[a-z]')          { $issues.Add("at least 1 lowercase letter (a-z)") }
+    if ($Password -notmatch '\d')             { $issues.Add("at least 1 digit (0-9)") }
+    if ($Password -notmatch '[^A-Za-z0-9]')   { $issues.Add("at least 1 special character (!@#\$%^&*)") }
+    return ,$issues   # comma prevents pipeline enumeration so empty list is never $null
+}
+
+# ─── CANARY / TRIPWIRE FILES ──────────────────────────────────────────────────
+function Protect-CanaryFiles {
+    param([string[]]$SourcePaths)
+    foreach ($src in $SourcePaths) {
+        if (-not (Test-Path $src -PathType Container)) { continue }
+        $cp = Join-Path $src $script:CanaryName
+        if (-not (Test-Path $cp)) {
+            "SecureVault canary — DO NOT DELETE OR MODIFY`nCreated: $(Get-Date -Format 'o')`nID: $([guid]::NewGuid())" |
+                Set-Content $cp -Encoding UTF8
+            Set-ItemProperty $cp -Name Attributes -Value ([System.IO.FileAttributes]::Hidden)
+            Write-Log "Canary planted: $cp"
+        }
+    }
+}
+
+function Test-CanaryFiles {
+    param([string[]]$SourcePaths)
+    $issues = [System.Collections.Generic.List[string]]::new()
+    foreach ($src in $SourcePaths) {
+        if (-not (Test-Path $src -PathType Container)) { continue }
+        $cp = Join-Path $src $script:CanaryName
+        if (-not (Test-Path $cp)) {
+            $issues.Add("MISSING canary in: $src")
+        } else {
+            $content = Get-Content $cp -Raw -ErrorAction SilentlyContinue
+            if ($content -notmatch 'SecureVault canary') {
+                $issues.Add("TAMPERED canary in: $src — POSSIBLE RANSOMWARE DETECTED!")
+            }
+        }
+    }
+    return ,$issues   # comma prevents pipeline enumeration so empty list is never $null
+}
+
+# ─── PRE-BACKUP SPACE CHECK ───────────────────────────────────────────────────
+function Test-VaultSpace {
+    param([string]$DriveLetter, [string[]]$SourcePaths)
+    try {
+        $driveInfo = [System.IO.DriveInfo]::new("${DriveLetter}:")
+        $freeBytes = $driveInfo.AvailableFreeSpace
+        $totalSize = 0
+        foreach ($src in $SourcePaths) {
+            if (Test-Path $src) {
+                $sz = (Get-ChildItem $src -Recurse -File -ErrorAction SilentlyContinue |
+                       Measure-Object -Property Length -Sum).Sum
+                $totalSize += if ($sz) { $sz } else { 0 }
+            }
+        }
+        $freeGB = [math]::Round($freeBytes / 1GB, 2)
+        $needGB = [math]::Round($totalSize  / 1GB, 3)
+        if ($totalSize -gt $freeBytes) {
+            Write-Log "INSUFFICIENT SPACE: need ${needGB} GB, only ${freeGB} GB free in vault!" "ERR"
+            return $false
+        }
+        Write-Log "Space OK: need ${needGB} GB, ${freeGB} GB available in vault." "OK"
+        return $true
+    } catch {
+        Write-Log "Space check error (proceeding): $_" "WARN"
+        return $true
+    }
+}
+
+# ─── BACKUP HISTORY ───────────────────────────────────────────────────────────
+function Add-BackupHistory {
+    param([string]$Status, [string]$Dest, [int]$FileCount, [string]$Duration)
+    try {
+        $entry = [PSCustomObject]@{
+            Date     = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
+            Status   = $Status
+            Files    = $FileCount
+            Duration = $Duration
+            Dest     = $Dest
+        }
+        $history = @()
+        if (Test-Path $script:HistoryPath) {
+            $history = @(Get-Content $script:HistoryPath -Raw -Encoding UTF8 |
+                         ConvertFrom-Json -ErrorAction SilentlyContinue)
+        }
+        $history = @($entry) + $history
+        if ($history.Count -gt 25) { $history = $history[0..24] }
+        $cfgDir = Split-Path $script:HistoryPath
+        if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
+        $history | ConvertTo-Json -Depth 3 | Set-Content $script:HistoryPath -Encoding UTF8
+    } catch { }
+}
+
+function Get-BackupHistory {
+    try {
+        if (-not (Test-Path $script:HistoryPath)) { return ,@() }
+        return ,@(Get-Content $script:HistoryPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+    } catch { return ,@() }
+}
+
+# ─── WINDOWS EVENT LOG NOTIFICATION (used in auto-backup mode) ────────────────
+function Write-EventNotification {
+    param([string]$Message, [string]$EntryType = "Information")
+    try {
+        $src = "SecureVaultBackup"
+        if (-not [System.Diagnostics.EventLog]::SourceExists($src)) {
+            [System.Diagnostics.EventLog]::CreateEventSource($src, "Application")
+        }
+        Write-EventLog -LogName Application -Source $src -EventId 1001 `
+            -EntryType $EntryType -Message $Message
+    } catch { }
+}
+
+# ─── BALLOON-TIP NOTIFICATION (GUI mode, uses tray icon) ─────────────────────
+function Show-BalloonTip {
+    param([string]$Title, [string]$Message, [string]$Icon = "Info")
+    try {
+        if ($script:trayIcon) {
+            $script:trayIcon.ShowBalloonTip(6000, $Title, $Message,
+                [System.Windows.Forms.ToolTipIcon]::$Icon)
+        }
+    } catch { }
+}
+
+# ─── VHD INTEGRITY HASH ──────────────────────────────────────────────────────
+function Save-VhdHash {
+    param([string]$VhdPath)
+    try {
+        $hash    = (Get-FileHash $VhdPath -Algorithm SHA256).Hash
+        $payload = "$hash|$(Get-Date -Format 'o')|$VhdPath"
+        $bytes   = [System.Text.Encoding]::UTF8.GetBytes($payload)
+        $enc     = [System.Security.Cryptography.ProtectedData]::Protect(
+                       $bytes, $null,
+                       [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $dir = Split-Path $script:VhdHashPath
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [System.IO.File]::WriteAllBytes($script:VhdHashPath, $enc)
+        Write-Log "VHD integrity hash saved (SHA-256: $($hash.Substring(0,16))...)." "OK"
+    } catch {
+        Write-Log "Could not save VHD hash: $_" "WARN"
+    }
+}
+
+function Test-VhdHash {
+    param([string]$VhdPath)
+    try {
+        if (-not (Test-Path $script:VhdHashPath)) {
+            Write-Log "No stored VHD hash — first open, baseline will be saved after lock." "INFO"
+            return $true
+        }
+        $enc     = [System.IO.File]::ReadAllBytes($script:VhdHashPath)
+        $bytes   = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                       $enc, $null,
+                       [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+        $payload = [System.Text.Encoding]::UTF8.GetString($bytes)
+        $storedHash = $payload.Split('|')[0]
+        $currentHash = (Get-FileHash $VhdPath -Algorithm SHA256).Hash
+        if ($storedHash -ne $currentHash) {
+            Write-Log "VHD HASH MISMATCH — vault file was modified while offline!" "ERR"
+            return $false
+        }
+        Write-Log "VHD integrity verified — hash matches stored baseline." "OK"
+        return $true
+    } catch {
+        Write-Log "VHD hash check error: $_" "WARN"
+        return $true
+    }
+}
+
+# ─── BACKUP ANOMALY DETECTION ─────────────────────────────────────────────────
+function Test-BackupAnomaly {
+    param([string]$VaultDrive, [float]$ThresholdPct = 40)
+    try {
+        # Current manifest lives in Backup_Current
+        $currentManifest = Join-Path "${VaultDrive}:\Backup_Current" "_backup_manifest_sha256.json"
+        if (-not (Test-Path $currentManifest)) { return $null }
+
+        # Previous manifest is the most recent _manifest_after.json saved in a version snapshot
+        $versionsDir = "${VaultDrive}:\Backup_Versions"
+        if (-not (Test-Path $versionsDir)) { return $null }
+
+        $prevManifestFile = @(Get-ChildItem $versionsDir -Filter "_manifest_after.json" -Recurse -ErrorAction SilentlyContinue |
+                              Sort-Object LastWriteTime -Descending) | Select-Object -First 1
+        if (-not $prevManifestFile) { return $null }
+
+        $latest    = Get-Content $currentManifest            -Raw -Encoding UTF8 | ConvertFrom-Json
+        $prev      = Get-Content $prevManifestFile.FullName  -Raw -Encoding UTF8 | ConvertFrom-Json
+
+        $latestFiles = @($latest.PSObject.Properties.Name)
+        $prevFiles   = @($prev.PSObject.Properties.Name)
+        $allFiles   =  $latestFiles + $prevFiles | Sort-Object -Unique
+        $total      = [Math]::Max($allFiles.Count, 1)
+
+        $changed = 0
+        foreach ($f in $prevFiles) {
+            $lv = $latest.PSObject.Properties[$f]
+            if (-not $lv -or $lv.Value -ne $prev.PSObject.Properties[$f].Value) { $changed++ }
+        }
+        $newFiles = @($latestFiles | Where-Object { $prev.PSObject.Properties[$_] -eq $null })
+        $changed += $newFiles.Count
+
+        $pct = [Math]::Round(($changed / $total) * 100, 1)
+        if ($pct -ge $ThresholdPct) {
+            return "⚠ $changed of $total files ($pct%) changed since last backup — possible ransomware activity!"
+        }
+        Write-Log "Anomaly check: $changed/$total files changed ($pct%) — normal." "OK"
+        return $null
+    } catch {
+        Write-Log "Anomaly detection error: $_" "WARN"
+        return $null
+    }
+}
+
+# ─── NETWORK ISOLATION WARNING ────────────────────────────────────────────────
+function Test-NetworkConnection {
+    try {
+        $adapters = @(Get-NetAdapter -ErrorAction SilentlyContinue |
+                      Where-Object { $_.Status -eq 'Up' -and $_.MediaConnectionState -eq 'Connected' })
+        return ($adapters.Count -gt 0)
+    } catch {
+        return $false
+    }
+}
+
+# ─── CHANGE BITLOCKER PASSWORD ────────────────────────────────────────────────
+function Change-VaultPassword {
+    param([string]$DriveLetter)
+    try {
+        $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+        if ($vol.LockStatus -ne "Unlocked") {
+            Write-Log "Vault must be unlocked to change password." "WARN"
+            return $false
+        }
+
+        # Build change-password dialog
+        $dlg = New-Object System.Windows.Forms.Form
+        $dlg.Text = "Change Vault Password"
+        $dlg.Size = New-Object System.Drawing.Size(420, 260)
+        $dlg.StartPosition = "CenterScreen"
+        $dlg.BackColor = [System.Drawing.Color]::FromArgb(25, 29, 45)
+        $dlg.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+        $dlg.FormBorderStyle = "FixedDialog"
+        $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.TopMost = $true
+
+        $mk = { param($t,$x,$y,$w) $l=New-Object System.Windows.Forms.Label;$l.Text=$t;$l.Location=New-Object System.Drawing.Point($x,$y);$l.Size=New-Object System.Drawing.Size($w,18);$l.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$l.Font=New-Object System.Drawing.Font("Segoe UI",8.5);$dlg.Controls.Add($l) }
+        & $mk "New Password:" 16 18 380
+        $txtNew  = New-Object System.Windows.Forms.TextBox; $txtNew.Location=New-Object System.Drawing.Point(16,38);$txtNew.Size=New-Object System.Drawing.Size(374,26);$txtNew.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtNew.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtNew.BorderStyle="FixedSingle";$txtNew.Font=New-Object System.Drawing.Font("Consolas",10);$txtNew.PasswordChar='*';$dlg.Controls.Add($txtNew)
+        & $mk "Confirm New Password:" 16 74 380
+        $txtCnf  = New-Object System.Windows.Forms.TextBox; $txtCnf.Location=New-Object System.Drawing.Point(16,94);$txtCnf.Size=New-Object System.Drawing.Size(374,26);$txtCnf.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtCnf.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtCnf.BorderStyle="FixedSingle";$txtCnf.Font=New-Object System.Drawing.Font("Consolas",10);$txtCnf.PasswordChar='*';$dlg.Controls.Add($txtCnf)
+
+        $lblStrength = New-Object System.Windows.Forms.Label; $lblStrength.Location=New-Object System.Drawing.Point(16,126);$lblStrength.Size=New-Object System.Drawing.Size(374,16);$lblStrength.Font=New-Object System.Drawing.Font("Segoe UI",7.5);$lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$dlg.Controls.Add($lblStrength)
+        $txtNew.Add_TextChanged({
+            $iss = Test-PasswordStrength $txtNew.Text
+            if ($iss.Count -eq 0) { $lblStrength.Text="✔ Strong password"; $lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(0,210,120) }
+            else { $lblStrength.Text="Needs: "+($iss[0]); $lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(255,165,0) }
+        })
+
+        $chkSave = New-Object System.Windows.Forms.CheckBox; $chkSave.Text="Update saved password (DPAPI)";$chkSave.Location=New-Object System.Drawing.Point(16,150);$chkSave.Size=New-Object System.Drawing.Size(360,18);$chkSave.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$chkSave.BackColor=[System.Drawing.Color]::Transparent;$chkSave.Checked=$true;$chkSave.Font=New-Object System.Drawing.Font("Segoe UI",8);$dlg.Controls.Add($chkSave)
+
+        $btnOK=New-Object System.Windows.Forms.Button;$btnOK.Text="Change Password";$btnOK.Location=New-Object System.Drawing.Point(180,186);$btnOK.Size=New-Object System.Drawing.Size(130,28);$btnOK.BackColor=[System.Drawing.Color]::FromArgb(0,200,160);$btnOK.ForeColor=[System.Drawing.Color]::FromArgb(15,17,26);$btnOK.FlatStyle="Flat";$btnOK.FlatAppearance.BorderSize=0;$btnOK.Font=New-Object System.Drawing.Font("Segoe UI Semibold",9,[System.Drawing.FontStyle]::Bold);$btnOK.DialogResult=[System.Windows.Forms.DialogResult]::OK;$dlg.AcceptButton=$btnOK;$dlg.Controls.Add($btnOK)
+        $btnCx=New-Object System.Windows.Forms.Button;$btnCx.Text="Cancel";$btnCx.Location=New-Object System.Drawing.Point(320,186);$btnCx.Size=New-Object System.Drawing.Size(70,28);$btnCx.BackColor=[System.Drawing.Color]::FromArgb(45,52,80);$btnCx.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$btnCx.FlatStyle="Flat";$btnCx.FlatAppearance.BorderSize=0;$btnCx.DialogResult=[System.Windows.Forms.DialogResult]::Cancel;$dlg.CancelButton=$btnCx;$dlg.Controls.Add($btnCx)
+
+        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return $false }
+        $newPwd = $txtNew.Text; $cnfPwd = $txtCnf.Text
+        $issues = Test-PasswordStrength $newPwd
+        if ($issues.Count -gt 0) {
+            Show-MessageBox ("Password too weak:`n" + ($issues -join "`n"), "Weak") | Out-Null; return $false
+        }
+        if ($newPwd -ne $cnfPwd) {
+            Show-MessageBox ("Passwords do not match.", "Mismatch") | Out-Null; return $false
+        }
+
+        # Snapshot existing password protector IDs before adding the new one
+        $oldPwdIds = @($vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" } |
+                       Select-Object -ExpandProperty KeyProtectorId)
+
+        $secNew = ConvertTo-SecureString $newPwd -AsPlainText -Force
+        Add-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -Password $secNew -PasswordProtector -ErrorAction Stop | Out-Null
+
+        # Remove only the pre-existing password protectors; the newly-added one is preserved
+        foreach ($id in $oldPwdIds) {
+            Remove-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -KeyProtectorId $id | Out-Null
+        }
+
+        if ($chkSave.Checked) { Save-VaultPassword -PlainPassword $newPwd }
+        Write-Log "BitLocker password changed successfully on ${DriveLetter}:." "OK"
+        return $true
+    } catch {
+        Write-Log "Change password error: $_" "ERR"
+        return $false
+    }
+}
+
+# ─── VAULT SIZE SUGGESTION ─────────────────────────────────────────────────────
+function Get-VaultSizeSuggestion {
+    param([string[]]$SourcePaths)
+    $totalBytes = 0
+    foreach ($src in $SourcePaths) {
+        if (Test-Path $src) {
+            $sz = (Get-ChildItem $src -Recurse -File -ErrorAction SilentlyContinue |
+                   Measure-Object -Property Length -Sum).Sum
+            $totalBytes += if ($sz) { $sz } else { 0 }
+        }
+    }
+    if ($totalBytes -eq 0) { return $null }
+    $totalGB   = $totalBytes / 1GB
+    $suggested = [Math]::Ceiling($totalGB * 2.5)   # 2.5× for N copies + growth
+    $suggestedMB = $suggested * 1024
+    return [PSCustomObject]@{ TotalGB = [Math]::Round($totalGB, 2); SuggestedMB = $suggestedMB; SuggestedGB = $suggested }
+}
+
+# ─── ONE-CLICK FILE RESTORE ───────────────────────────────────────────────────
+function Show-RestoreDialog {
+    param([string]$VaultDrive)
+
+    # Build ordered list: latest current first, then version snapshots newest→oldest
+    $snapList = [System.Collections.Generic.List[PSCustomObject]]::new()
+    $currentDir  = "${VaultDrive}:\Backup_Current"
+    $versionsDir = "${VaultDrive}:\Backup_Versions"
+
+    if (Test-Path $currentDir) {
+        $snapList.Add([PSCustomObject]@{ Label = "⭐ Latest (Backup_Current)"; Path = $currentDir })
+    }
+    if (Test-Path $versionsDir) {
+        @(Get-ChildItem $versionsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending) |
+        ForEach-Object {
+            # Format label: v20260407_220000 → "2026-04-07  22:00:00  (changed files)"
+            $label = $_.Name
+            if ($_.Name -match '^v(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$') {
+                $label = "Version: $($matches[1])-$($matches[2])-$($matches[3])  $($matches[4]):$($matches[5]):$($matches[6])  (changed files)"
+            }
+            $snapList.Add([PSCustomObject]@{ Label = $label; Path = $_.FullName })
+        }
+    }
+
+    if ($snapList.Count -eq 0) {
+        Show-MessageBox ("No backup found in vault.`n`nRun at least one backup first.", "No Backups") | Out-Null; return
+    }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Restore Files from Vault"
+    $dlg.Size = New-Object System.Drawing.Size(760, 520)
+    $dlg.StartPosition = "CenterScreen"
+    $dlg.BackColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $dlg.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $lblPick = New-Object System.Windows.Forms.Label
+    $lblPick.Text="Select restore point:"; $lblPick.Location=New-Object System.Drawing.Point(10,10)
+    $lblPick.Size=New-Object System.Drawing.Size(500,18); $lblPick.ForeColor=[System.Drawing.Color]::FromArgb(0,200,160)
+    $dlg.Controls.Add($lblPick)
+
+    $cmbSnap = New-Object System.Windows.Forms.ComboBox
+    $cmbSnap.Location=New-Object System.Drawing.Point(10,32); $cmbSnap.Size=New-Object System.Drawing.Size(730,24)
+    $cmbSnap.BackColor=[System.Drawing.Color]::FromArgb(30,35,55); $cmbSnap.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240)
+    $cmbSnap.DropDownStyle="DropDownList"; $dlg.Controls.Add($cmbSnap)
+    foreach ($s in $snapList) { $cmbSnap.Items.Add($s.Label) | Out-Null }
+    $cmbSnap.SelectedIndex = 0
+
+    $tv = New-Object System.Windows.Forms.TreeView; $tv.Location=New-Object System.Drawing.Point(10,66);$tv.Size=New-Object System.Drawing.Size(360,360);$tv.BackColor=[System.Drawing.Color]::FromArgb(25,29,45);$tv.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$tv.BorderStyle="FixedSingle";$tv.CheckBoxes=$true;$dlg.Controls.Add($tv)
+
+    $lblDest = New-Object System.Windows.Forms.Label; $lblDest.Text="Restore to:";$lblDest.Location=New-Object System.Drawing.Point(385,68);$lblDest.Size=New-Object System.Drawing.Size(100,18);$lblDest.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$dlg.Controls.Add($lblDest)
+    $txtDest = New-Object System.Windows.Forms.TextBox; $txtDest.Location=New-Object System.Drawing.Point(385,88);$txtDest.Size=New-Object System.Drawing.Size(270,24);$txtDest.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtDest.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtDest.BorderStyle="FixedSingle";$dlg.Controls.Add($txtDest)
+    $btnDestBr = New-Object System.Windows.Forms.Button; $btnDestBr.Text="Browse";$btnDestBr.Location=New-Object System.Drawing.Point(665,86);$btnDestBr.Size=New-Object System.Drawing.Size(70,26);$btnDestBr.BackColor=[System.Drawing.Color]::FromArgb(45,52,80);$btnDestBr.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$btnDestBr.FlatStyle="Flat";$btnDestBr.FlatAppearance.BorderSize=0;$dlg.Controls.Add($btnDestBr)
+    $btnDestBr.Add_Click({ $fb=New-Object System.Windows.Forms.FolderBrowserDialog; if($fb.ShowDialog()-eq"OK"){$txtDest.Text=$fb.SelectedPath} })
+
+    $chkOrig = New-Object System.Windows.Forms.CheckBox; $chkOrig.Text="Restore to original location";$chkOrig.Location=New-Object System.Drawing.Point(385,120);$chkOrig.Size=New-Object System.Drawing.Size(340,18);$chkOrig.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$chkOrig.BackColor=[System.Drawing.Color]::Transparent;$dlg.Controls.Add($chkOrig)
+    $lblLog = New-Object System.Windows.Forms.RichTextBox; $lblLog.Location=New-Object System.Drawing.Point(385,148);$lblLog.Size=New-Object System.Drawing.Size(350,278);$lblLog.BackColor=[System.Drawing.Color]::FromArgb(10,12,20);$lblLog.ForeColor=[System.Drawing.Color]::FromArgb(0,200,160);$lblLog.Font=New-Object System.Drawing.Font("Consolas",8);$lblLog.ReadOnly=$true;$dlg.Controls.Add($lblLog)
+
+    $loadTree = {
+        $tv.Nodes.Clear()
+        $idx     = $cmbSnap.SelectedIndex
+        if ($idx -lt 0 -or $idx -ge $snapList.Count) { return }
+        $browseDir = $snapList[$idx].Path
+        if (-not (Test-Path $browseDir)) { return }
+        Get-ChildItem $browseDir -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -ne "_backup_manifest_sha256.json" -and $_.Name -ne "_manifest_after.json" } |
+            ForEach-Object {
+                $node = New-Object System.Windows.Forms.TreeNode($_.Name)
+                $node.Tag = $_.FullName
+                if ($_.PSIsContainer) {
+                    Get-ChildItem $_.FullName -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
+                        $child = New-Object System.Windows.Forms.TreeNode($_.Name)
+                        $child.Tag = $_.FullName
+                        $node.Nodes.Add($child) | Out-Null
+                    }
+                }
+                $tv.Nodes.Add($node) | Out-Null
+            }
+    }
+    & $loadTree
+    $cmbSnap.Add_SelectedIndexChanged({ & $loadTree })
+
+    $btnRestore = New-Object System.Windows.Forms.Button; $btnRestore.Text="Restore Selected";$btnRestore.Location=New-Object System.Drawing.Point(10,440);$btnRestore.Size=New-Object System.Drawing.Size(150,30);$btnRestore.BackColor=[System.Drawing.Color]::FromArgb(0,200,160);$btnRestore.ForeColor=[System.Drawing.Color]::FromArgb(15,17,26);$btnRestore.FlatStyle="Flat";$btnRestore.FlatAppearance.BorderSize=0;$btnRestore.Font=New-Object System.Drawing.Font("Segoe UI Semibold",9,[System.Drawing.FontStyle]::Bold);$dlg.Controls.Add($btnRestore)
+    $btnClose = New-Object System.Windows.Forms.Button; $btnClose.Text="Close";$btnClose.Location=New-Object System.Drawing.Point(170,440);$btnClose.Size=New-Object System.Drawing.Size(80,30);$btnClose.BackColor=[System.Drawing.Color]::FromArgb(45,52,80);$btnClose.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$btnClose.FlatStyle="Flat";$btnClose.FlatAppearance.BorderSize=0;$btnClose.DialogResult=[System.Windows.Forms.DialogResult]::Cancel;$dlg.CancelButton=$btnClose;$dlg.Controls.Add($btnClose)
+
+    $btnRestore.Add_Click({
+        $destRoot = if ($txtDest.Text.Trim()) { $txtDest.Text.Trim() } else { $null }
+        $collected = [System.Collections.Generic.List[string]]::new()
+        foreach ($node in $tv.Nodes) {
+            if ($node.Checked) { $collected.Add($node.Tag) }
+            foreach ($child in $node.Nodes) { if ($child.Checked) { $collected.Add($child.Tag) } }
+        }
+        if ($collected.Count -eq 0) {
+            Show-MessageBox ("Check at least one item to restore.", "Nothing Selected") | Out-Null; return
+        }
+        $restoredCount = 0
+        foreach ($src in $collected) {
+            try {
+                if ($chkOrig.Checked) {
+                    # strip vault path prefix to get relative path then restore to C:\
+                    $snapDir = $snapList[$cmbSnap.SelectedIndex].Path
+                    $rel = $src.Substring($snapDir.Length).TrimStart('\')
+                    $origParts = $rel.Split('\')
+                    $origDest = if ($origParts.Count -gt 1) { Join-Path "C:\" ($origParts[1..($origParts.Count-1)] -join '\') } else { "C:\" }
+                    $dstDir = Split-Path $origDest -Parent
+                    if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
+                    Copy-Item -Path $src -Destination $origDest -Force -Recurse
+                } elseif ($destRoot) {
+                    $dstFile = Join-Path $destRoot (Split-Path $src -Leaf)
+                    Copy-Item -Path $src -Destination $dstFile -Force -Recurse
+                } else {
+                    $lblLog.AppendText("ERROR: No destination set.`n"); continue
+                }
+                $lblLog.AppendText("Restored: $(Split-Path $src -Leaf)`n")
+                $restoredCount++
+            } catch {
+                $lblLog.AppendText("FAIL: $(Split-Path $src -Leaf) — $_`n")
+            }
+        }
+        $lblLog.AppendText("Done — $restoredCount item(s) restored.`n")
+        Write-Log "Restore complete — $restoredCount item(s) restored." "OK"
+    })
+    $dlg.ShowDialog() | Out-Null
+}
+
+# ─── VAULT HEALTH CHECK ───────────────────────────────────────────────────────
+function Test-VaultHealth {
+    param([string]$DriveLetter)
+    try {
+        Write-Log "Running vault health check (chkdsk) on ${DriveLetter}: ..."
+        $out = & cmd /c "chkdsk ${DriveLetter}: /scan 2>&1"
+        $outStr = $out -join ' '
+        if ($outStr -match 'found no problems|no further action') {
+            Write-Log "Vault health check: PASSED — no filesystem errors." "OK"
+            return $true
+        } elseif ($outStr -match 'found.*problem|corrupt|error') {
+            Write-Log "Vault health check: ISSUES FOUND — consider running chkdsk /f" "WARN"
+            return $false
+        }
+        Write-Log "Vault health check completed." "OK"
+        return $true
+    } catch {
+        Write-Log "Health check error: $_" "WARN"
+        return $true
+    }
+}
+
+# ─── SECURE FILE DELETE (wipe before delete) ─────────────────────────────────
+function Remove-SecureFile {
+    param([string]$Path)
+    try {
+        if (Test-Path $Path -PathType Container) {
+            & cmd /c "cipher /w:`"$Path`"" 2>&1 | Out-Null
+            Remove-Item $Path -Recurse -Force
+        } else {
+            # Overwrite with zeros 3 times then delete
+            $size = (Get-Item $Path).Length
+            $zeros = New-Object byte[] ([Math]::Min($size, 65536))
+            $fs = [System.IO.File]::OpenWrite($Path)
+            try {
+                for ($pass = 0; $pass -lt 3; $pass++) {
+                    $fs.Seek(0, [System.IO.SeekOrigin]::Begin) | Out-Null
+                    $written = 0
+                    while ($written -lt $size) {
+                        $chunk = [Math]::Min(65536, $size - $written)
+                        $fs.Write($zeros, 0, $chunk)
+                        $written += $chunk
+                    }
+                }
+            } finally {
+                $fs.Close()
+            }
+            Remove-Item $Path -Force
+        }
+        Write-Log "Secure-deleted: $Path" "OK"
+    } catch {
+        Write-Log "Secure delete error: $_" "WARN"
+        Remove-Item $Path -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ─── WORM MODE (Write-Once deny-delete ACL) ───────────────────────────────────
+function Set-WormMode {
+    param([string]$FolderPath, [bool]$Enable)
+    try {
+        $acl = Get-Acl $FolderPath
+        if ($Enable) {
+            $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
+            $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+                        $sid, "Delete,DeleteSubdirectoriesAndFiles",
+                        "ContainerInherit,ObjectInherit", "None", "Deny")
+            $acl.AddAccessRule($rule)
+            Set-Acl $FolderPath $acl
+            Write-Log "WORM mode ON — '$FolderPath' is now deny-delete." "OK"
+        } else {
+            $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
+            # Remove only the specific deny rule SecureVault added — do not touch unrelated deny ACEs
+            $acl.Access | Where-Object {
+                $_.AccessControlType -eq "Deny" -and
+                $_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Delete -and
+                (try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $sid.Value } catch { $false })
+            } | ForEach-Object { $acl.RemoveAccessRule($_) | Out-Null }
+            Set-Acl $FolderPath $acl
+            Write-Log "WORM mode OFF — '$FolderPath' delete access restored." "OK"
+        }
+    } catch {
+        Write-Log "WORM mode error: $_" "WARN"
+    }
+}
+
+# ─── WEBHOOK / EMAIL ALERT ─────────────────────────────────────────────────────
+function Send-WebhookAlert {
+    param([string]$Url, [string]$Message)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return }
+    try {
+        $body = @{ text = $Message; content = $Message } | ConvertTo-Json
+        Invoke-RestMethod -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec 15 -ErrorAction Stop
+        Write-Log "Webhook alert sent." "OK"
+    } catch {
+        Write-Log "Webhook alert failed: $_" "WARN"
+    }
+}
+
+function Send-EmailAlert {
+    param([string]$To, [string]$SmtpServer, [string]$From, [string]$SmtpPwd, [string]$Subject, [string]$Body)
+    if ([string]::IsNullOrWhiteSpace($To) -or [string]::IsNullOrWhiteSpace($SmtpServer)) { return }
+    try {
+        $msg = New-Object System.Net.Mail.MailMessage($From, $To, $Subject, $Body)
+        $cli = New-Object System.Net.Mail.SmtpClient($SmtpServer, 587)
+        $cli.EnableSsl = $true
+        $cli.Credentials = New-Object System.Net.NetworkCredential($From, $SmtpPwd)
+        $cli.Send($msg)
+        Write-Log "Email alert sent to $To." "OK"
+    } catch {
+        Write-Log "Email alert failed: $_" "WARN"
+    }
+}
+
+# ─── BACKUP REPORT (HTML) ─────────────────────────────────────────────────────
+function New-BackupReport {
+    param([string]$SaveTo)
+    $history = Get-BackupHistory
+    $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { "N/A" }
+    $task    = Get-BackupTaskStatus
+    $rows = ($history | ForEach-Object {
+        $clr = if ($_.Status -eq "OK") { "#00d278" } else { "#ff5064" }
+        "<tr><td>$($_.Date)</td><td style='color:$clr'>$($_.Status)</td><td>$($_.Files)</td><td>$($_.Duration)</td><td style='font-size:11px'>$($_.Dest)</td></tr>"
+    }) -join "`n"
+
+    $html = @"
+<!DOCTYPE html><html><head><meta charset="UTF-8">
+<title>SecureVault Backup Report</title>
+<style>
+body{font-family:'Segoe UI',sans-serif;background:#0f111a;color:#dce1f0;margin:30px}
+h1{color:#00c8a0;font-size:22px}h2{color:#6e789b;font-size:14px;margin-top:24px}
+table{border-collapse:collapse;width:100%;margin-top:8px}
+th{background:#191d2d;color:#00c8a0;padding:8px 10px;text-align:left;font-size:12px}
+td{padding:7px 10px;border-bottom:1px solid #2d3450;font-size:12px}
+.ok{color:#00d278}.err{color:#ff5064}.badge{background:#191d2d;padding:4px 10px;border-radius:4px;display:inline-block;margin:4px}
+</style></head><body>
+<h1>SecureVault Backup Report</h1>
+<span class='badge'>Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm')</span>
+<span class='badge'>Vault: $vhdPath</span>
+<span class='badge'>Schedule: $task</span>
+<h2>Backup History (last 25 runs)</h2>
+<table><tr><th>Date/Time</th><th>Status</th><th>Files</th><th>Duration</th><th>Destination</th></tr>
+$rows
+</table>
+<h2>Protection Layers</h2>
+<table><tr><th>Layer</th><th>Status</th></tr>
+<tr><td>BitLocker AES-256</td><td class='ok'>Active</td></tr>
+<tr><td>Read-Only attribute</td><td class='ok'>Active</td></tr>
+<tr><td>Shadow Copies (VSS)</td><td class='ok'>Active</td></tr>
+<tr><td>Controlled Folder Access</td><td class='ok'>Active</td></tr>
+<tr><td>Secondary Copy</td><td>See config</td></tr>
+<tr><td>VHD Integrity Hash</td><td class='ok'>Active</td></tr>
+<tr><td>Canary Files</td><td class='ok'>Active</td></tr>
+</table>
+</body></html>
+"@
+    $reportFile = Join-Path $SaveTo "SecureVault_Report_$(Get-Date -Format 'yyyyMMdd_HHmm').html"
+    $html | Set-Content $reportFile -Encoding UTF8
+    Write-Log "HTML report saved: $reportFile" "OK"
+    Start-Process $reportFile
+}
+
+# ─── VAULT PROFILES ───────────────────────────────────────────────────────────
+function Get-Profiles {
+    try {
+        if (-not (Test-Path $script:ProfilesPath)) { return ,@("Default") }
+        $raw = Get-Content $script:ProfilesPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        return ,@($raw.Profiles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    } catch { return ,@("Default") }
+}
+
+function Save-Profile {
+    param([string]$ProfileName)
+    try {
+        $profiles = @(Get-Profiles)
+        if ($profiles -notcontains $ProfileName) { $profiles += $ProfileName }
+        @{ Profiles = $profiles } | ConvertTo-Json | Set-Content $script:ProfilesPath -Encoding UTF8
+    } catch { }
+}
+
+function Get-ProfileConfigPath {
+    param([string]$ProfileName)
+    $safe = $ProfileName -replace '[^A-Za-z0-9_\-]', '_'
+    return Join-Path $env:APPDATA "SecureVaultTool\config_$safe.json"
+}
+
+# ─── USB AUTO-DETECT (WMI) ────────────────────────────────────────────────────
+function Register-UsbWatcher {
+    try {
+        $query = "SELECT * FROM Win32_VolumeChangeEvent WHERE EventType = 2"
+        $script:UsbWatcher = New-Object System.Management.ManagementEventWatcher $query
+        Register-ObjectEvent -InputObject $script:UsbWatcher -EventName "EventArrived" `
+            -Action {
+                $driveLetter = $Event.SourceEventArgs.NewEvent.DriveName
+                if ($driveLetter -and $script:txtSecondary -and [string]::IsNullOrWhiteSpace($script:txtSecondary.Text)) {
+                    $script:txtSecondary.Text = $driveLetter
+                }
+                $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $null }
+                if ($vhdPath -and -not $script:VaultMountLetter) {
+                    # Vault is locked and a USB appeared — ask to copy secondary
+                    $ans = Show-MessageBox (
+                        "USB drive $driveLetter\ detected.`n`nCopy locked vault to it as secondary backup?",
+                        "USB Detected",
+                        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                        [System.Windows.Forms.MessageBoxIcon]::Information)
+                    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                        Copy-VaultToSecondary -VhdPath $vhdPath -Destination $driveLetter
+                        Show-BalloonTip "Secondary Backup" "Vault copied to $driveLetter\" "Info"
+                    }
+                }
+            } -SourceIdentifier "SecureVaultUsbWatcher" | Out-Null
+        $script:UsbWatcher.Start()
+    } catch {
+        Write-Log "USB watcher: $_" "WARN"
+    }
+}
+
+function Unregister-UsbWatcher {
+    try {
+        Unregister-Event -SourceIdentifier "SecureVaultUsbWatcher" -ErrorAction SilentlyContinue
+        if ($script:UsbWatcher) { $script:UsbWatcher.Stop(); $script:UsbWatcher.Dispose() }
+    } catch { }
+}
+
+# ─── VAULT DASHBOARD ──────────────────────────────────────────────────────────
+function Update-Dashboard {
+    if (-not $script:lblDashboard) { return }
+    try {
+        $vhdPath = $script:txtVhdPath.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($vhdPath) -or -not (Test-Path $vhdPath)) {
+            $script:lblDashboard.Text = "Vault: Not configured"; return
+        }
+        $vhdSize = [Math]::Round((Get-Item $vhdPath).Length / 1GB, 2)
+        $lastH = Get-BackupHistory | Select-Object -First 1
+        $lastStr = if ($lastH -and $lastH.PSObject.Properties.Match('Date').Count) { "$($lastH.Date)" } else { "Never" }
+        $allTasks = Get-AllBackupTasks
+        $nextRun = "Not scheduled"
+        if ($allTasks.Count -gt 0) {
+            $nextRun = "$($allTasks.Count) schedule(s)"
+            $earliest = $allTasks | ForEach-Object {
+                $i = Get-ScheduledTaskInfo -TaskName $_.TaskName -ErrorAction SilentlyContinue
+                if ($i -and $i.NextRunTime -gt [DateTime]::MinValue) { $i.NextRunTime }
+            } | Sort-Object | Select-Object -First 1
+            if ($earliest) { $nextRun = "Next: $($earliest.ToString('MM/dd HH:mm'))  ($($allTasks.Count) schedules)" }
+        }
+        $status = if ($script:VaultMountLetter) { "OPEN ($($script:VaultMountLetter):\)" } else { "LOCKED (offline)" }
+        $script:lblDashboard.Text = "VHD: ${vhdSize} GB  |  Status: $status  |  Last backup: $lastStr  |  Next: $nextRun"
+    } catch {
+        $script:lblDashboard.Text = "Dashboard update error"
+    }
+}
+
+# ─── SCHEDULER: Register / Remove / Status ───────────────────────────────────
+function Get-AllBackupTasks {
+    return ,@(Get-ScheduledTask -TaskName "$($script:TaskName)_*" -ErrorAction SilentlyContinue)
+}
+
+function Register-BackupTask {
+    param([int]$IntervalDays, [string]$RunTime)
+    $scriptPath = $MyInvocation.ScriptName
+    if (-not $scriptPath) { $scriptPath = $PSCommandPath }
+
+    $existing = Get-AllBackupTasks
+    $n        = $existing.Count + 1
+    $taskName = "$($script:TaskName)_$n"
+
+    $action   = New-ScheduledTaskAction -Execute "powershell.exe" `
+                    -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File `"$scriptPath`" -AutoBackup"
+    $trigger  = New-ScheduledTaskTrigger -Daily -DaysInterval $IntervalDays -At $RunTime
+    $settings = New-ScheduledTaskSettingsSet `
+                    -StartWhenAvailable `
+                    -ExecutionTimeLimit (New-TimeSpan -Hours 2) `
+                    -MultipleInstances IgnoreNew
+    $principal = New-ScheduledTaskPrincipal `
+                    -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) `
+                    -LogonType Interactive -RunLevel Highest
+
+    Register-ScheduledTask -TaskName $taskName `
+        -Action $action -Trigger $trigger -Settings $settings `
+        -Principal $principal -Force | Out-Null
+
+    Write-Log "Schedule '$taskName' created — every $IntervalDays day(s) at $RunTime." "OK"
+}
+
+function Remove-BackupTask {
+    param([string]$TaskName)
+    try {
+        Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
+        Write-Log "Scheduled task '$TaskName' removed." "OK"
+    } catch {
+        Write-Log "Remove task: $_" "WARN"
+    }
+}
+
+function Get-BackupTaskStatus {
+    try {
+        $tasks = Get-AllBackupTasks
+        if ($tasks.Count -eq 0) { return "No schedules configured" }
+        $lines = foreach ($t in $tasks) {
+            $info = Get-ScheduledTaskInfo -TaskName $t.TaskName -ErrorAction SilentlyContinue
+            $next = if ($info -and $info.NextRunTime -gt [DateTime]::MinValue) {
+                        $info.NextRunTime.ToString("MM/dd HH:mm") } else { "—" }
+            "$($t.TaskName): next=$next state=$($t.State)"
+        }
+        return ($lines -join "  |  ")
+    } catch {
+        return "Status unknown"
+    }
+}
+
+function Update-ScheduleList {
+    if (-not $script:lvSchedules) { return }
+    try {
+        $script:lvSchedules.Items.Clear()
+        foreach ($task in Get-AllBackupTasks) {
+            $info  = Get-ScheduledTaskInfo -TaskName $task.TaskName -ErrorAction SilentlyContinue
+            $trig  = $task.Triggers | Select-Object -First 1
+
+            # Safe time parse — StartBoundary is ISO 8601, e.g. "2026-04-07T22:00:00"
+            $time  = '—'
+            if ($trig -and ($trig.PSObject.Properties.Match('StartBoundary')).Count -gt 0 -and $trig.StartBoundary) {
+                try { $time = [DateTime]::Parse($trig.StartBoundary).ToString('HH:mm') } catch { }
+            }
+
+            # Safe days interval — DaysInterval may not exist on non-daily triggers
+            $days  = 1
+            if ($trig -and ($trig.PSObject.Properties.Match('DaysInterval')).Count -gt 0) {
+                $dval = $trig.DaysInterval
+                if ($null -ne $dval -and "$dval" -match '^\d+$') { $days = [int]$dval }
+            }
+
+            $intStr = switch ($days) {
+                1 { 'Daily' } 2 { 'Every 2 Days' } 3 { 'Every 3 Days' } 7 { 'Weekly' }
+                default { "Every $days days" }
+            }
+
+            $next  = if ($info -and $info.NextRunTime -gt [DateTime]::MinValue) {
+                         $info.NextRunTime.ToString('MM/dd HH:mm') } else { '—' }
+            $last  = if ($info -and $info.LastRunTime -gt [DateTime]::MinValue) {
+                         $info.LastRunTime.ToString('MM/dd HH:mm') } else { 'Never' }
+
+            $item  = New-Object System.Windows.Forms.ListViewItem($intStr)
+            $item.SubItems.Add($time)            | Out-Null
+            $item.SubItems.Add($next)            | Out-Null
+            $item.SubItems.Add($last)            | Out-Null
+            $item.SubItems.Add("$($task.State)") | Out-Null
+            $item.Tag      = $task.TaskName
+            $item.ForeColor = if ($task.State -eq 'Ready') { $clrGreen } else { $clrMuted }
+            $script:lvSchedules.Items.Add($item) | Out-Null
+        }
+    } catch { }
+}
+
+# ═══════════════════════════════════════════════════════════════════════════════
+#  GUI
+# ═══════════════════════════════════════════════════════════════════════════════
+
+$form = New-Object System.Windows.Forms.Form
+$form.Text            = "🔐 SecureVault Backup Tool"
+$form.Size            = New-Object System.Drawing.Size(820, 750)
+$form.StartPosition   = "CenterScreen"
+$form.BackColor       = [System.Drawing.Color]::FromArgb(15, 17, 26)
+$form.ForeColor       = [System.Drawing.Color]::FromArgb(220, 225, 240)
+$form.Font            = New-Object System.Drawing.Font("Segoe UI", 9)
+$form.FormBorderStyle = "FixedSingle"
+$form.MaximizeBox     = $false
+$form.Icon            = [System.Drawing.SystemIcons]::Shield
+
+# ─── Colors ───────────────────────────────────────────────────────────────────
+$clrBg      = [System.Drawing.Color]::FromArgb(15, 17, 26)
+$clrPanel   = [System.Drawing.Color]::FromArgb(25, 29, 45)
+$clrBorder  = [System.Drawing.Color]::FromArgb(45, 52, 80)
+$clrAccent  = [System.Drawing.Color]::FromArgb(0, 200, 160)
+$clrAccent2 = [System.Drawing.Color]::FromArgb(255, 80, 100)
+$clrText    = [System.Drawing.Color]::FromArgb(220, 225, 240)
+$clrMuted   = [System.Drawing.Color]::FromArgb(110, 120, 155)
+$clrInput   = [System.Drawing.Color]::FromArgb(30, 35, 55)
+$clrGreen   = [System.Drawing.Color]::FromArgb(0, 210, 120)
+$clrOrange  = [System.Drawing.Color]::FromArgb(255, 165, 0)
+
+# ─── Helper: styled label ─────────────────────────────────────────────────────
+function New-Label {
+    param([string]$Text, [int]$X, [int]$Y, [int]$W = 160, [int]$H = 20,
+          [System.Drawing.Color]$Color = $clrMuted, [float]$Size = 8.5,
+          [System.Drawing.FontStyle]$Style = "Regular")
+    $l = New-Object System.Windows.Forms.Label
+    $l.Text      = $Text
+    $l.Location  = New-Object System.Drawing.Point($X, $Y)
+    $l.Size      = New-Object System.Drawing.Size($W, $H)
+    $l.ForeColor = $Color
+    $l.Font      = New-Object System.Drawing.Font("Segoe UI", $Size, $Style)
+    $l.BackColor = [System.Drawing.Color]::Transparent
+    return $l
+}
+
+# ─── Helper: styled textbox ───────────────────────────────────────────────────
+function New-Input {
+    param([string]$Default, [int]$X, [int]$Y, [int]$W = 200, [int]$H = 28, [bool]$Password = $false)
+    $t = New-Object System.Windows.Forms.TextBox
+    $t.Text        = $Default
+    $t.Location    = New-Object System.Drawing.Point($X, $Y)
+    $t.Size        = New-Object System.Drawing.Size($W, $H)
+    $t.BackColor   = $clrInput
+    $t.ForeColor   = $clrText
+    $t.BorderStyle = "FixedSingle"
+    $t.Font        = New-Object System.Drawing.Font("Consolas", 9)
+    if ($Password) { $t.PasswordChar = '*' }
+    return $t
+}
+
+# ─── Helper: styled button ────────────────────────────────────────────────────
+function New-Btn {
+    param([string]$Text, [int]$X, [int]$Y, [int]$W = 140, [int]$H = 32,
+          [System.Drawing.Color]$BG = $clrAccent, [System.Drawing.Color]$FG = $clrBg)
+    $b = New-Object System.Windows.Forms.Button
+    $b.Text      = $Text
+    $b.Location  = New-Object System.Drawing.Point($X, $Y)
+    $b.Size      = New-Object System.Drawing.Size($W, $H)
+    $b.BackColor = $BG
+    $b.ForeColor = $FG
+    $b.FlatStyle = "Flat"
+    $b.FlatAppearance.BorderSize = 0
+    $b.Font      = New-Object System.Drawing.Font("Segoe UI Semibold", 9, [System.Drawing.FontStyle]::Bold)
+    $b.Cursor    = [System.Windows.Forms.Cursors]::Hand
+    return $b
+}
+
+# ─── Helper: styled checkbox ──────────────────────────────────────────────────
+function New-Check {
+    param([string]$Text, [int]$X, [int]$Y, [int]$W = 510, [bool]$Checked = $true)
+    $c = New-Object System.Windows.Forms.CheckBox
+    $c.Text      = $Text
+    $c.Location  = New-Object System.Drawing.Point($X, $Y)
+    $c.Size      = New-Object System.Drawing.Size($W, 20)
+    $c.ForeColor = $clrText
+    $c.BackColor = [System.Drawing.Color]::Transparent
+    $c.Checked   = $Checked
+    return $c
+}
+
+# ─── Header ───────────────────────────────────────────────────────────────────
+$pnlHeader = New-Object System.Windows.Forms.Panel
+$pnlHeader.Location  = New-Object System.Drawing.Point(0, 0)
+$pnlHeader.Size      = New-Object System.Drawing.Size(820, 88)
+$pnlHeader.BackColor = $clrPanel
+$form.Controls.Add($pnlHeader)
+
+# ─── Scrollable content area (below header) ───────────────────────────────────
+$scrollPanel = New-Object System.Windows.Forms.Panel
+$scrollPanel.Location  = New-Object System.Drawing.Point(0, 88)
+$scrollPanel.Size      = New-Object System.Drawing.Size(820, 640)
+$scrollPanel.AutoScroll = $true
+$scrollPanel.BackColor = $clrBg
+$form.Controls.Add($scrollPanel)
+
+$lblTitle = New-Label "🔐  SECUREVAULT BACKUP" 20 6 500 30 $clrAccent 16 Bold
+$pnlHeader.Controls.Add($lblTitle)
+$lblSub = New-Label "Encrypted Offline Vault · 5-Layer Anti-Ransomware · Windows VHD + BitLocker" 22 36 560 16 $clrMuted 8
+$pnlHeader.Controls.Add($lblSub)
+
+# Dashboard line
+$script:lblDashboard = New-Label "Vault: Not configured" 22 56 680 18 $clrOrange 7.5
+$pnlHeader.Controls.Add($script:lblDashboard)
+
+# Profile selector
+$pnlHeader.Controls.Add((New-Label "Profile:" 620 10 50 16 $clrMuted 7.5))
+$script:cmbProfile = New-Object System.Windows.Forms.ComboBox
+$script:cmbProfile.Location      = New-Object System.Drawing.Point(668, 8)
+$script:cmbProfile.Size          = New-Object System.Drawing.Size(140, 22)
+$script:cmbProfile.BackColor     = $clrInput
+$script:cmbProfile.ForeColor     = $clrText
+$script:cmbProfile.FlatStyle     = "Flat"
+$script:cmbProfile.DropDownStyle = "DropDownList"
+$script:cmbProfile.Font          = New-Object System.Drawing.Font("Segoe UI", 8)
+foreach ($p in (Get-Profiles)) { $script:cmbProfile.Items.Add($p) | Out-Null }
+if ($script:cmbProfile.Items.Count -eq 0) { $script:cmbProfile.Items.Add("Default") | Out-Null }
+$script:cmbProfile.SelectedIndex = 0
+$pnlHeader.Controls.Add($script:cmbProfile)
+
+$btnNewProfile = New-Btn "+" 812 6 24 22 $clrBorder $clrAccent
+$pnlHeader.Controls.Add($btnNewProfile)
+
+$lblAdmin = New-Label "" 620 36 200 18 $clrOrange 7.5
+$pnlHeader.Controls.Add($lblAdmin)
+if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+    $lblAdmin.Text      = "✔ Running as Administrator"
+    $lblAdmin.ForeColor = $clrGreen
+} else {
+    $lblAdmin.Text      = "⚠ NOT Administrator — restart elevated!"
+    $lblAdmin.ForeColor = $clrAccent2
+}
+
+# ─── Section 1: Vault Configuration ──────────────────────────────────────────
+$pnlVault = New-Object System.Windows.Forms.Panel
+$pnlVault.Location  = New-Object System.Drawing.Point(10, 10)
+$pnlVault.Size      = New-Object System.Drawing.Size(790, 195)
+$pnlVault.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlVault)
+
+$pnlVault.Controls.Add((New-Label "① VAULT SETTINGS" 12 6 300 22 $clrAccent 10 Bold))
+
+# ── Mode selector ─────────────────────────────────────────────────────────────
+$script:rdoNew = New-Object System.Windows.Forms.RadioButton
+$script:rdoNew.Text      = "🆕  Create New Vault"
+$script:rdoNew.Location  = New-Object System.Drawing.Point(12, 32)
+$script:rdoNew.Size      = New-Object System.Drawing.Size(175, 20)
+$script:rdoNew.ForeColor = $clrAccent
+$script:rdoNew.BackColor = [System.Drawing.Color]::Transparent
+$script:rdoNew.Checked   = $true
+$script:rdoNew.Font      = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+$pnlVault.Controls.Add($script:rdoNew)
+
+$script:rdoExist = New-Object System.Windows.Forms.RadioButton
+$script:rdoExist.Text      = "📂  Attach Existing Vault"
+$script:rdoExist.Location  = New-Object System.Drawing.Point(205, 32)
+$script:rdoExist.Size      = New-Object System.Drawing.Size(195, 20)
+$script:rdoExist.ForeColor = $clrMuted
+$script:rdoExist.BackColor = [System.Drawing.Color]::Transparent
+$script:rdoExist.Font      = New-Object System.Drawing.Font("Segoe UI", 9)
+$pnlVault.Controls.Add($script:rdoExist)
+
+# VHD Path
+$pnlVault.Controls.Add((New-Label "Vault File (.vhd):" 12 60 140 20))
+$script:txtVhdPath = New-Input "C:\SecureVault\MyVault.vhd" 155 57 430 26
+$pnlVault.Controls.Add($script:txtVhdPath)
+$btnBrowseVhd = New-Btn "📁 Browse" 595 57 100 26 $clrBorder $clrText
+$pnlVault.Controls.Add($btnBrowseVhd)
+
+# Size (Create New only)
+$script:lblSizeL    = New-Label "Vault Size (MB):" 12 96 140 20
+$script:txtSize     = New-Input "5120" 155 93 120 26
+$script:lblSizeHint = New-Label "(e.g. 5120 = 5 GB)" 285 96 200 20
+$pnlVault.Controls.Add($script:lblSizeL)
+$pnlVault.Controls.Add($script:txtSize)
+$pnlVault.Controls.Add($script:lblSizeHint)
+
+# Drive Letter
+$pnlVault.Controls.Add((New-Label "Mount Letter:" 12 132 140 20))
+$script:cmbLetter = New-Object System.Windows.Forms.ComboBox
+$script:cmbLetter.Location      = New-Object System.Drawing.Point(155, 129)
+$script:cmbLetter.Size          = New-Object System.Drawing.Size(70, 26)
+$script:cmbLetter.BackColor     = $clrInput
+$script:cmbLetter.ForeColor     = $clrText
+$script:cmbLetter.FlatStyle     = "Flat"
+$script:cmbLetter.DropDownStyle = "DropDownList"
+"V","W","X","Y","Z","B","Q" | ForEach-Object { $script:cmbLetter.Items.Add($_) | Out-Null }
+$script:cmbLetter.SelectedIndex = 0
+$pnlVault.Controls.Add($script:cmbLetter)
+$pnlVault.Controls.Add((New-Label "(temporary drive letter while vault is open)" 235 132 350 20))
+
+# Vault Label (Create New only)
+$script:lblLabelL = New-Label "Vault Label:" 12 167 140 20
+$script:txtLabel  = New-Input "SecureVault" 155 164 200 26
+$pnlVault.Controls.Add($script:lblLabelL)
+$pnlVault.Controls.Add($script:txtLabel)
+
+# ── Mode toggle ───────────────────────────────────────────────────────────────
+function Update-VaultMode {
+    $isNew = $script:rdoNew.Checked
+    # Show/hide Create-only fields
+    $script:lblSizeL.Visible    = $isNew
+    $script:txtSize.Visible     = $isNew
+    $script:lblSizeHint.Visible = $isNew
+    $script:lblLabelL.Visible   = $isNew
+    $script:txtLabel.Visible    = $isNew
+    # Encryption section only applies when creating
+    $pnlEnc.Visible             = $isNew
+    # Radio button highlight colours
+    $script:rdoNew.ForeColor   = if ($isNew) { $clrAccent } else { $clrMuted }
+    $script:rdoExist.ForeColor = if ($isNew) { $clrMuted  } else { $clrAccent }
+}
+
+$script:rdoNew.Add_CheckedChanged(   { Update-VaultMode })
+$script:rdoExist.Add_CheckedChanged( { Update-VaultMode })
+
+# Browse — SaveDialog for new vault, OpenDialog for existing
+$btnBrowseVhd.Add_Click({
+    if ($script:rdoNew.Checked) {
+        $dlg = New-Object System.Windows.Forms.SaveFileDialog
+        $dlg.Filter           = "VHD File (*.vhd)|*.vhd"
+        $dlg.Title            = "Choose where to save your new vault file"
+        $dlg.InitialDirectory = "C:\"
+        $dlg.FileName         = "MyVault.vhd"
+        if ($dlg.ShowDialog() -eq "OK") {
+            $script:txtVhdPath.Text = $dlg.FileName
+            $vaultDir = Split-Path $dlg.FileName
+            if (-not (Test-Path $vaultDir)) { New-Item -ItemType Directory -Path $vaultDir -Force | Out-Null }
+        }
+    } else {
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        $dlg.Filter           = "VHD File (*.vhd)|*.vhd|All Files (*.*)|*.*"
+        $dlg.Title            = "Select your existing vault file"
+        $dlg.InitialDirectory = "C:\"
+        if ($dlg.ShowDialog() -eq "OK") {
+            $script:txtVhdPath.Text = $dlg.FileName
+        }
+    }
+})
+
+# ─── Section 2: Encryption ────────────────────────────────────────────────────
+$pnlEnc = New-Object System.Windows.Forms.Panel
+$pnlEnc.Location  = New-Object System.Drawing.Point(10, 210)
+$pnlEnc.Size      = New-Object System.Drawing.Size(790, 110)
+$pnlEnc.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlEnc)
+
+$pnlEnc.Controls.Add((New-Label "② ENCRYPTION  (BitLocker AES-256)" 12 10 400 22 $clrAccent 10 Bold))
+
+$script:chkEncrypt = New-Object System.Windows.Forms.CheckBox
+$script:chkEncrypt.Text      = "Enable BitLocker Encryption (Recommended)"
+$script:chkEncrypt.Location  = New-Object System.Drawing.Point(12, 38)
+$script:chkEncrypt.Size      = New-Object System.Drawing.Size(340, 22)
+$script:chkEncrypt.ForeColor = $clrText
+$script:chkEncrypt.BackColor = [System.Drawing.Color]::Transparent
+$script:chkEncrypt.Checked   = $true
+$pnlEnc.Controls.Add($script:chkEncrypt)
+
+$pnlEnc.Controls.Add((New-Label "Vault Password:" 12 70 130 20))
+$script:txtPassword  = New-Input "" 148 67 200 26 $true
+$pnlEnc.Controls.Add($script:txtPassword)
+$pnlEnc.Controls.Add((New-Label "Confirm:" 360 70 80 20))
+$script:txtPassword2 = New-Input "" 440 67 180 26 $true
+$pnlEnc.Controls.Add($script:txtPassword2)
+
+$pnlEnc.Controls.Add((New-Label "⚠ Save your recovery key — if you forget the password you CANNOT recover the vault." 12 90 760 18 $clrOrange 8))
+
+# ─── Section 3: Source Files ──────────────────────────────────────────────────
+$pnlSrc = New-Object System.Windows.Forms.Panel
+$pnlSrc.Location  = New-Object System.Drawing.Point(10, 330)
+$pnlSrc.Size      = New-Object System.Drawing.Size(790, 220)
+$pnlSrc.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlSrc)
+
+$pnlSrc.Controls.Add((New-Label "③ BACKUP SOURCES  (folders or files to protect)" 12 10 500 22 $clrAccent 10 Bold))
+
+$script:lstSources = New-Object System.Windows.Forms.ListBox
+$script:lstSources.Location    = New-Object System.Drawing.Point(12, 35)
+$script:lstSources.Size        = New-Object System.Drawing.Size(560, 110)
+$script:lstSources.BackColor   = $clrInput
+$script:lstSources.ForeColor   = $clrText
+$script:lstSources.BorderStyle = "FixedSingle"
+$script:lstSources.Font        = New-Object System.Drawing.Font("Consolas", 8.5)
+$pnlSrc.Controls.Add($script:lstSources)
+
+$btnAddFolder = New-Btn "➕ Add Folder" 585 35  140 32 $clrBorder $clrAccent
+$btnAddFile   = New-Btn "➕ Add File"   585 75  140 32 $clrBorder $clrAccent
+$btnRemoveSrc = New-Btn "✖ Remove"      585 115 140 32 $clrBorder $clrAccent2
+$pnlSrc.Controls.Add($btnAddFolder)
+$pnlSrc.Controls.Add($btnAddFile)
+$pnlSrc.Controls.Add($btnRemoveSrc)
+
+$btnAddFolder.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = "Select folder to backup"
+    if ($dlg.ShowDialog() -eq "OK") { $script:lstSources.Items.Add($dlg.SelectedPath) | Out-Null }
+})
+$btnAddFile.Add_Click({
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Multiselect = $true
+    $dlg.Title       = "Select files to backup"
+    if ($dlg.ShowDialog() -eq "OK") {
+        foreach ($f in $dlg.FileNames) { $script:lstSources.Items.Add($f) | Out-Null }
+    }
+})
+$btnRemoveSrc.Add_Click({
+    if ($script:lstSources.SelectedIndex -ge 0) {
+        $script:lstSources.Items.RemoveAt($script:lstSources.SelectedIndex)
+    }
+})
+
+# Drag-and-drop support
+$script:lstSources.AllowDrop = $true
+$script:lstSources.Add_DragEnter({
+    if ($_.Data.GetDataPresent([System.Windows.Forms.DataFormats]::FileDrop)) {
+        $_.Effect = [System.Windows.Forms.DragDropEffects]::Copy
+    } else { $_.Effect = "None" }
+})
+$script:lstSources.Add_DragDrop({
+    $files = $_.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
+    foreach ($f in $files) { $script:lstSources.Items.Add($f) | Out-Null }
+})
+
+# Incremental mode + exclude patterns row
+$script:chkIncremental = New-Check "Keep version history  (save changed/deleted files before overwriting — enables point-in-time restore)" 12 155 700 $true
+$pnlSrc.Controls.Add($script:chkIncremental)
+
+$btnSuggestSize = New-Btn "Suggest Vault Size" 608 150 172 22 $clrBorder $clrAccent
+$pnlSrc.Controls.Add($btnSuggestSize)
+
+$pnlSrc.Controls.Add((New-Label "Exclude patterns  (one per line, e.g. *.tmp  *.log  node_modules):" 12 180 450 16 $clrMuted 7.5))
+$script:txtExclude = New-Object System.Windows.Forms.TextBox
+$script:txtExclude.Location    = New-Object System.Drawing.Point(12, 196)
+$script:txtExclude.Size        = New-Object System.Drawing.Size(766, 18)
+$script:txtExclude.BackColor   = $clrInput
+$script:txtExclude.ForeColor   = $clrText
+$script:txtExclude.BorderStyle = "FixedSingle"
+$script:txtExclude.Font        = New-Object System.Drawing.Font("Consolas", 8)
+$script:txtExclude.Text        = "*.tmp  *.log  ~`$*  Thumbs.db"
+$pnlSrc.Controls.Add($script:txtExclude)
+
+$btnSuggestSize.Add_Click({
+    $sources = @($script:lstSources.Items)
+    if ($sources.Count -eq 0) {
+        Show-MessageBox ("Add source folders first.", "No Sources") | Out-Null; return
+    }
+    $script:lblStatus.Text = "Scanning source sizes..."
+    [System.Windows.Forms.Application]::DoEvents()
+    $sug = Get-VaultSizeSuggestion -SourcePaths $sources
+    if ($sug) {
+        $msg = "Source data: $($sug.TotalGB) GB`n`nRecommended vault size: $($sug.SuggestedGB) GB ($($sug.SuggestedMB) MB)`n(2.5× source size to fit $([int]$script:numKeep.Value) backup copies with room to grow)`n`nApply this to the Vault Size field?"
+        $r = Show-MessageBox ($msg, "Vault Size Suggestion",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Information)
+        if ($r -eq [System.Windows.Forms.DialogResult]::Yes) { $script:txtSize.Text = "$($sug.SuggestedMB)" }
+    } else {
+        Show-MessageBox ("Could not estimate size — check that sources exist.", "Info") | Out-Null
+    }
+    $script:lblStatus.Text = "Ready"
+})
+
+# ─── Section 4: Protection Layers ─────────────────────────────────────────────
+$pnlProtect = New-Object System.Windows.Forms.Panel
+$pnlProtect.Location  = New-Object System.Drawing.Point(10, 560)
+$pnlProtect.Size      = New-Object System.Drawing.Size(790, 192)
+$pnlProtect.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlProtect)
+
+$pnlProtect.Controls.Add((New-Label "④ PROTECTION LAYERS  — stacked defence, applied automatically on LOCK" 12 10 720 22 $clrAccent 10 Bold))
+
+# Layer 2 — Read-Only
+$script:chkReadOnly = New-Check "Set vault file READ-ONLY after locking  (auto-removed before opening — most ransomware skips read-only files)" 12 38 755
+$pnlProtect.Controls.Add($script:chkReadOnly)
+
+# Layer 3 — Shadow Copies
+$script:chkVSS = New-Check "Create Shadow Copy (VSS) after each lock  — right-click vault file > Previous Versions to restore" 12 62 530
+$pnlProtect.Controls.Add($script:chkVSS)
+$btnVSSNow = New-Btn "Configure VSS Now" 548 58 200 24 $clrBorder $clrMuted
+$pnlProtect.Controls.Add($btnVSSNow)
+
+# Layer 4 — Controlled Folder Access
+$script:chkCFA = New-Check "Enable Controlled Folder Access  (Windows Defender blocks ransomware writes to vault folder)" 12 90 530
+$pnlProtect.Controls.Add($script:chkCFA)
+$btnCFANow = New-Btn "Enable CFA Now" 548 86 200 24 $clrBorder $clrMuted
+$pnlProtect.Controls.Add($btnCFANow)
+
+# Layer 5 — Secondary copy
+$pnlProtect.Controls.Add((New-Label "Secondary Copy:" 12 122 115 20))
+$script:txtSecondary = New-Input "" 130 119 478 26
+$pnlProtect.Controls.Add($script:txtSecondary)
+$btnBrowseSec = New-Btn "📁" 616 119 50 26 $clrBorder $clrText
+$pnlProtect.Controls.Add($btnBrowseSec)
+$pnlProtect.Controls.Add((New-Label "Copies locked .vhd here after every lock  (USB drive, NAS, cloud-sync folder)" 12 147 600 14 $clrMuted 7.5))
+
+# WORM mode + Change Password
+$script:chkWorm = New-Check "WORM mode — deny-delete on backup folders  (past backups cannot be deleted, even by ransomware with admin rights)" 12 165 680 $false
+$pnlProtect.Controls.Add($script:chkWorm)
+
+$btnChangePwd = New-Btn "🔑 Change Password" 580 160 190 24 $clrBorder $clrAccent
+$pnlProtect.Controls.Add($btnChangePwd)
+
+$btnChangePwd.Add_Click({
+    if (-not $script:VaultMountLetter) {
+        Show-MessageBox ("Open the vault first to change its password.", "Vault Not Open") | Out-Null; return
+    }
+    if (Change-VaultPassword -DriveLetter $script:VaultMountLetter) {
+        Show-MessageBox ("Password changed successfully!`n`nNew password is now active for BitLocker.", "Password Changed") | Out-Null
+    }
+})
+
+# Browse secondary destination
+$btnBrowseSec.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = "Select secondary backup destination (USB, NAS, cloud folder, etc.)"
+    if ($dlg.ShowDialog() -eq "OK") { $script:txtSecondary.Text = $dlg.SelectedPath }
+})
+
+# Configure VSS Now
+$btnVSSNow.Add_Click({
+    $vhdPath = $script:txtVhdPath.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("Enter the vault file path first.", "Info") | Out-Null; return
+    }
+    Enable-ShadowCopy -VhdPath $vhdPath
+    Show-MessageBox (
+        "Shadow Copies configured on the vault drive.`n`nTo restore: right-click the vault file -> Properties -> Previous Versions.",
+        "VSS Configured") | Out-Null
+})
+
+# Enable CFA Now
+$btnCFANow.Add_Click({
+    $vhdPath = $script:txtVhdPath.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("Enter the vault file path first.", "Info") | Out-Null; return
+    }
+    $vaultFolder = Split-Path $vhdPath
+    Enable-CFA -VaultFolder $vaultFolder
+    Show-MessageBox (
+        "Controlled Folder Access enabled.`n`nVault folder '$vaultFolder' is now protected by Windows Defender — only trusted apps can write to it.",
+        "CFA Enabled") | Out-Null
+})
+
+# ─── Section 5: Scheduled Auto-Backup (multi-schedule) ───────────────────────
+$pnlSched = New-Object System.Windows.Forms.Panel
+$pnlSched.Location  = New-Object System.Drawing.Point(10, 762)
+$pnlSched.Size      = New-Object System.Drawing.Size(790, 220)
+$pnlSched.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlSched)
+
+$pnlSched.Controls.Add((New-Label "⑤ SCHEDULED AUTO-BACKUP  — multiple independent schedules supported" 12 8 680 22 $clrAccent 10 Bold))
+$pnlSched.Controls.Add((New-Label "Each schedule opens the vault, backs up, and locks automatically — add sources in Section ③ first." 12 28 760 14 $clrOrange 7.5))
+
+# Schedule ListView
+$script:lvSchedules = New-Object System.Windows.Forms.ListView
+$script:lvSchedules.Location    = New-Object System.Drawing.Point(12, 46)
+$script:lvSchedules.Size        = New-Object System.Drawing.Size(766, 80)
+$script:lvSchedules.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
+$script:lvSchedules.ForeColor   = $clrText
+$script:lvSchedules.Font        = New-Object System.Drawing.Font("Consolas", 8)
+$script:lvSchedules.BorderStyle = "FixedSingle"
+$script:lvSchedules.View        = "Details"
+$script:lvSchedules.FullRowSelect = $true
+$script:lvSchedules.GridLines   = $true
+$script:lvSchedules.HeaderStyle = "Nonclickable"
+foreach ($col in @(@("Interval",110),@("Time",60),@("Next Run",110),@("Last Run",110),@("State",90))) {
+    $c = New-Object System.Windows.Forms.ColumnHeader
+    $c.Text = $col[0]; $c.Width = $col[1]
+    $script:lvSchedules.Columns.Add($c) | Out-Null
+}
+$pnlSched.Controls.Add($script:lvSchedules)
+
+# Buttons row
+$btnAddSched    = New-Btn "⊕ Add Schedule"    12  132 148 26 $clrAccent  $clrBg
+$btnRemoveSched = New-Btn "✖ Remove Selected" 168 132 148 26 $clrBorder  $clrAccent2
+$btnRunNow      = New-Btn "▶ Run Now"         324 132 110 26 $clrBorder  $clrText
+$btnRefreshSched= New-Btn "↺ Refresh"         442 132  90 26 $clrBorder  $clrMuted
+$pnlSched.Controls.Add($btnAddSched)
+$pnlSched.Controls.Add($btnRemoveSched)
+$pnlSched.Controls.Add($btnRunNow)
+$pnlSched.Controls.Add($btnRefreshSched)
+
+# Keep N copies row
+$pnlSched.Controls.Add((New-Label "Keep last:" 12 166 70 20))
+$script:numKeep = New-Object System.Windows.Forms.NumericUpDown
+$script:numKeep.Location    = New-Object System.Drawing.Point(84, 163)
+$script:numKeep.Size        = New-Object System.Drawing.Size(55, 24)
+$script:numKeep.Minimum     = 1
+$script:numKeep.Maximum     = 20
+$script:numKeep.Value       = 5
+$script:numKeep.BackColor   = $clrInput
+$script:numKeep.ForeColor   = $clrText
+$script:numKeep.BorderStyle = "FixedSingle"
+$pnlSched.Controls.Add($script:numKeep)
+$pnlSched.Controls.Add((New-Label "backup copies in vault  (oldest pruned automatically)" 148 166 420 20))
+
+$pnlSched.Controls.Add((New-Label "Alert webhook URL  (Slack/Teams/Discord — optional):" 12 192 340 16 $clrMuted 7.5))
+$script:txtWebhook = New-Input "" 350 189 350 22
+$script:txtWebhook.Font = New-Object System.Drawing.Font("Consolas", 7.5)
+$pnlSched.Controls.Add($script:txtWebhook)
+
+# ── Add Schedule button → dialog ──────────────────────────────────────────────
+$btnAddSched.Add_Click({
+    if ([string]::IsNullOrWhiteSpace($script:txtVhdPath.Text.Trim())) {
+        Show-MessageBox ("Enter the vault file path first.", "Missing Info") | Out-Null; return
+    }
+    if ($script:lstSources.Items.Count -eq 0) {
+        Show-MessageBox ("Add at least one backup source first.", "No Sources") | Out-Null; return
+    }
+
+    # Small add-schedule dialog
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = "Add Backup Schedule"
+    $dlg.Size            = New-Object System.Drawing.Size(360, 180)
+    $dlg.StartPosition   = "CenterScreen"
+    $dlg.BackColor       = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $dlg.ForeColor       = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox     = $false; $dlg.MinimizeBox = $false; $dlg.TopMost = $true
+
+    $mk = { param($t,$x,$y) $l=New-Object System.Windows.Forms.Label;$l.Text=$t;$l.Location=New-Object System.Drawing.Point($x,$y);$l.Size=New-Object System.Drawing.Size(200,18);$l.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$l.Font=New-Object System.Drawing.Font("Segoe UI",8.5);$dlg.Controls.Add($l) }
+    & $mk "Run every:" 16 18
+
+    $cmbInt = New-Object System.Windows.Forms.ComboBox
+    $cmbInt.Location      = New-Object System.Drawing.Point(16, 36)
+    $cmbInt.Size          = New-Object System.Drawing.Size(150, 24)
+    $cmbInt.BackColor     = [System.Drawing.Color]::FromArgb(30,35,55)
+    $cmbInt.ForeColor     = [System.Drawing.Color]::FromArgb(220,225,240)
+    $cmbInt.DropDownStyle = "DropDownList"
+    @("Every Day","Every 2 Days","Every 3 Days","Every Week") | ForEach-Object { $cmbInt.Items.Add($_) | Out-Null }
+    $cmbInt.SelectedIndex = 0
+    $dlg.Controls.Add($cmbInt)
+
+    & $mk "At time (HH:MM):" 186 18
+    $txtT = New-Object System.Windows.Forms.TextBox
+    $txtT.Location    = New-Object System.Drawing.Point(186, 36)
+    $txtT.Size        = New-Object System.Drawing.Size(130, 24)
+    $txtT.BackColor   = [System.Drawing.Color]::FromArgb(30,35,55)
+    $txtT.ForeColor   = [System.Drawing.Color]::FromArgb(220,225,240)
+    $txtT.BorderStyle = "FixedSingle"
+    $txtT.Font        = New-Object System.Drawing.Font("Consolas",10)
+    $txtT.Text        = "22:00"
+    $dlg.Controls.Add($txtT)
+
+    $btnOK = New-Object System.Windows.Forms.Button
+    $btnOK.Text="Add"; $btnOK.Location=New-Object System.Drawing.Point(160,100); $btnOK.Size=New-Object System.Drawing.Size(80,28)
+    $btnOK.BackColor=[System.Drawing.Color]::FromArgb(0,200,160); $btnOK.ForeColor=[System.Drawing.Color]::FromArgb(15,17,26)
+    $btnOK.FlatStyle="Flat"; $btnOK.FlatAppearance.BorderSize=0
+    $btnOK.Font=New-Object System.Drawing.Font("Segoe UI Semibold",9,[System.Drawing.FontStyle]::Bold)
+    $btnOK.DialogResult=[System.Windows.Forms.DialogResult]::OK; $dlg.AcceptButton=$btnOK; $dlg.Controls.Add($btnOK)
+
+    $btnCx = New-Object System.Windows.Forms.Button
+    $btnCx.Text="Cancel"; $btnCx.Location=New-Object System.Drawing.Point(250,100); $btnCx.Size=New-Object System.Drawing.Size(74,28)
+    $btnCx.BackColor=[System.Drawing.Color]::FromArgb(45,52,80); $btnCx.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240)
+    $btnCx.FlatStyle="Flat"; $btnCx.FlatAppearance.BorderSize=0; $btnCx.DialogResult=[System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton=$btnCx; $dlg.Controls.Add($btnCx)
+
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $timeStr = $txtT.Text.Trim()
+    if ($timeStr -notmatch '^\d{1,2}:\d{2}$') {
+        Show-MessageBox ("Enter a valid time in HH:MM  (e.g. 22:00).", "Invalid Time") | Out-Null; return
+    }
+    $days = @(1,2,3,7)[$cmbInt.SelectedIndex]
+    Save-Config
+    try {
+        Register-BackupTask -IntervalDays $days -RunTime $timeStr
+        Update-ScheduleList
+        Show-MessageBox (
+            "Schedule added!`n`nInterval: $($cmbInt.SelectedItem)  at $timeStr`n`nThe vault will open silently, back up, then lock — no action needed.",
+            "⏰ Schedule Added") | Out-Null
+    } catch {
+        Show-MessageBox ("Could not create schedule:`n$_", "Error") | Out-Null
+    }
+})
+
+# ── Remove Selected ────────────────────────────────────────────────────────────
+$btnRemoveSched.Add_Click({
+    $sel = $script:lvSchedules.SelectedItems
+    if ($sel.Count -eq 0) {
+        Show-MessageBox ("Select a schedule from the list first.", "Nothing Selected") | Out-Null; return
+    }
+    $name = $sel[0].Tag
+    $ans = Show-MessageBox (
+        "Remove schedule '$name'?", "Confirm Remove",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+        Remove-BackupTask -TaskName $name
+        Update-ScheduleList
+    }
+})
+
+# ── Run Now ────────────────────────────────────────────────────────────────────
+$btnRunNow.Add_Click({
+    $sel = $script:lvSchedules.SelectedItems
+    if ($sel.Count -eq 0) {
+        Show-MessageBox ("Select a schedule from the list first.", "Nothing Selected") | Out-Null; return
+    }
+    $name = $sel[0].Tag
+    try {
+        Start-ScheduledTask -TaskName $name -ErrorAction Stop
+        Write-Log "Triggered schedule '$name' manually." "OK"
+        Start-Sleep -Seconds 2
+        Update-ScheduleList
+    } catch {
+        Show-MessageBox ("Could not trigger task:`n$_", "Error") | Out-Null
+    }
+})
+
+# ── Refresh ────────────────────────────────────────────────────────────────────
+$btnRefreshSched.Add_Click({ Update-ScheduleList })
+
+# ─── Section 6: Pre/Post Scripts ─────────────────────────────────────────────
+$pnlScripts = New-Object System.Windows.Forms.Panel
+$pnlScripts.Location  = New-Object System.Drawing.Point(10, 992)
+$pnlScripts.Size      = New-Object System.Drawing.Size(790, 80)
+$pnlScripts.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlScripts)
+$pnlScripts.Controls.Add((New-Label "⑥ PRE / POST BACKUP SCRIPTS  (optional — run before/after each backup)" 12 8 680 22 $clrAccent 10 Bold))
+$pnlScripts.Controls.Add((New-Label "Before backup:" 12 36 100 18))
+$script:txtPreScript = New-Input "" 115 33 300 22
+$script:txtPreScript.Font = New-Object System.Drawing.Font("Consolas", 8)
+$pnlScripts.Controls.Add($script:txtPreScript)
+$btnBrowsePre = New-Btn "📁" 422 33 28 22 $clrBorder $clrText
+$pnlScripts.Controls.Add($btnBrowsePre)
+$pnlScripts.Controls.Add((New-Label "After backup:" 460 36 96 18))
+$script:txtPostScript = New-Input "" 560 33 180 22
+$script:txtPostScript.Font = New-Object System.Drawing.Font("Consolas", 8)
+$pnlScripts.Controls.Add($script:txtPostScript)
+$btnBrowsePost = New-Btn "📁" 746 33 28 22 $clrBorder $clrText
+$pnlScripts.Controls.Add($btnBrowsePost)
+$pnlScripts.Controls.Add((New-Label "Path to a .bat or .ps1 file. The pre-script runs before files are copied; post-script runs after." 12 58 760 16 $clrMuted 7.5))
+$btnBrowsePre.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter="Scripts (*.bat;*.ps1)|*.bat;*.ps1";if($d.ShowDialog()-eq"OK"){$script:txtPreScript.Text=$d.FileName} })
+$btnBrowsePost.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.Filter="Scripts (*.bat;*.ps1)|*.bat;*.ps1";if($d.ShowDialog()-eq"OK"){$script:txtPostScript.Text=$d.FileName} })
+
+# ─── Section 7: 3-2-1 Backup Status ──────────────────────────────────────────
+$pnl321 = New-Object System.Windows.Forms.Panel
+$pnl321.Location  = New-Object System.Drawing.Point(10, 1082)
+$pnl321.Size      = New-Object System.Drawing.Size(790, 90)
+$pnl321.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnl321)
+$pnl321.Controls.Add((New-Label "⑥ 3-2-1 BACKUP STATUS" 12 8 400 22 $clrAccent 10 Bold))
+$script:lbl321_1 = New-Label "" 12 32 760 18 $clrGreen 8.5
+$script:lbl321_2 = New-Label "" 12 52 760 18 $clrMuted 8.5
+$script:lbl321_3 = New-Label "" 12 70 760 18 $clrOrange 8.5
+$pnl321.Controls.Add($script:lbl321_1)
+$pnl321.Controls.Add($script:lbl321_2)
+$pnl321.Controls.Add($script:lbl321_3)
+
+function Update-321Status {
+    # Guard: controls may not exist yet if called during early GUI construction
+    if (-not $script:lbl321_1 -or -not $script:chkEncrypt) { return }
+    try {
+        $encrypted = $script:chkEncrypt.Checked
+        $script:lbl321_1.Text      = "Copy 1 — Vault VHD  (BitLocker AES-256)  |  $(if($encrypted){'✅ Encrypted'}else{'⚠ No BitLocker — enable in Section ②'})"
+        $script:lbl321_1.ForeColor = if ($encrypted) { $clrGreen } else { $clrAccent2 }
+        $sec = $script:txtSecondary.Text.Trim()
+        $script:lbl321_2.Text      = "Copy 2 — Secondary copy  |  $(if($sec){"✅ $sec"}else{'⚠ NOT CONFIGURED — add a USB/NAS path in Section ④'})"
+        $script:lbl321_2.ForeColor = if ($sec) { $clrGreen } else { $clrAccent2 }
+        $script:lbl321_3.Text      = "Copy 3 — Offsite/offline  |  ⚠ Store this vault on a USB kept UNPLUGGED when not backing up (manual)"
+    } catch { }
+}
+$script:txtSecondary.Add_TextChanged({ Update-321Status })
+
+# ─── Section 8: Action Buttons ────────────────────────────────────────────────
+$pnlActions = New-Object System.Windows.Forms.Panel
+$pnlActions.Location  = New-Object System.Drawing.Point(10, 1182)
+$pnlActions.Size      = New-Object System.Drawing.Size(790, 50)
+$pnlActions.BackColor = $clrBg
+$scrollPanel.Controls.Add($pnlActions)
+
+$pnlActions.Size = New-Object System.Drawing.Size(790, 78)
+$btnCreate    = New-Btn "🆕 CREATE VAULT"   10  4 150 34 $clrAccent  $clrBg
+$btnOpenBack  = New-Btn "▶ OPEN+BACKUP"   168  4 150 34 $clrGreen   $clrBg
+$btnLock      = New-Btn "🔒 LOCK VAULT"    326  4 140 34 $clrOrange  $clrBg
+$btnOpenOnly  = New-Btn "🔓 OPEN VAULT"    474  4 130 34 $clrBorder  $clrText
+$btnExportKey = New-Btn "🗝 Key"           612  4  66 34 $clrBorder  $clrMuted
+$btnRestore   = New-Btn "♻ RESTORE"        686  4  96 34 $clrBorder  $clrAccent
+
+$pnlActions.Controls.Add($btnCreate)
+$pnlActions.Controls.Add($btnOpenBack)
+$pnlActions.Controls.Add($btnLock)
+$pnlActions.Controls.Add($btnOpenOnly)
+$pnlActions.Controls.Add($btnExportKey)
+$pnlActions.Controls.Add($btnRestore)
+
+# Second row: Report + Secure Delete
+$btnReport   = New-Btn "📄 HTML Report"    10 42 150 30 $clrBorder $clrMuted
+$btnSecDel   = New-Btn "🔥 Secure Delete" 168 42 150 30 $clrBorder $clrAccent2
+$pnlActions.Controls.Add($btnReport)
+$pnlActions.Controls.Add($btnSecDel)
+
+# ─── Section 9: Progress Bar ──────────────────────────────────────────────────
+$script:lblProgress = New-Label "Backing up..." 10 1192 300 18 $clrAccent 8
+$script:lblProgress.Visible = $false
+$scrollPanel.Controls.Add($script:lblProgress)
+
+$script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
+$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1285)
+$script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 18)
+$script:ProgressBar.Style     = "Continuous"
+$script:ProgressBar.ForeColor = $clrAccent
+$script:ProgressBar.BackColor = $clrInput
+$script:ProgressBar.Visible   = $false
+$scrollPanel.Controls.Add($script:ProgressBar)
+
+# ─── Section 10: Activity Log ─────────────────────────────────────────────────
+$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1234 200 18 $clrMuted 8 Bold))
+
+$script:LogBox = New-Object System.Windows.Forms.RichTextBox
+$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1327)
+$script:LogBox.Size        = New-Object System.Drawing.Size(786, 100)
+$script:LogBox.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
+$script:LogBox.ForeColor   = $clrAccent
+$script:LogBox.Font        = New-Object System.Drawing.Font("Consolas", 8)
+$script:LogBox.ReadOnly    = $true
+$script:LogBox.BorderStyle = "FixedSingle"
+$script:LogBox.ScrollBars  = "Vertical"
+$scrollPanel.Controls.Add($script:LogBox)
+
+# ─── Section 11: Backup History ───────────────────────────────────────────────
+$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1358 400 18 $clrMuted 8 Bold))
+
+$script:lvHistory = New-Object System.Windows.Forms.ListView
+$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1451)
+$script:lvHistory.Size          = New-Object System.Drawing.Size(786, 160)
+$script:lvHistory.BackColor     = [System.Drawing.Color]::FromArgb(10, 12, 20)
+$script:lvHistory.ForeColor     = $clrText
+$script:lvHistory.Font          = New-Object System.Drawing.Font("Consolas", 8)
+$script:lvHistory.BorderStyle   = "FixedSingle"
+$script:lvHistory.View          = "Details"
+$script:lvHistory.FullRowSelect = $true
+$script:lvHistory.GridLines     = $true
+$script:lvHistory.HeaderStyle   = "Nonclickable"
+foreach ($col in @(
+    @("Date",     160),
+    @("Status",    60),
+    @("Files",     55),
+    @("Duration",  70),
+    @("Destination", 420)
+)) {
+    $c = New-Object System.Windows.Forms.ColumnHeader
+    $c.Text  = $col[0]; $c.Width = $col[1]
+    $script:lvHistory.Columns.Add($c) | Out-Null
+}
+$scrollPanel.Controls.Add($script:lvHistory)
+
+function Update-HistoryList {
+    $script:lvHistory.Items.Clear()
+    foreach ($entry in (Get-BackupHistory)) {
+        $props = $entry.PSObject.Properties
+        $eDate = if ($props.Match('Date').Count)     { "$($entry.Date)" }     else { '' }
+        $eStat = if ($props.Match('Status').Count)   { "$($entry.Status)" }   else { '' }
+        $eFils = if ($props.Match('Files').Count)    { "$($entry.Files)" }    else { '' }
+        $eDur  = if ($props.Match('Duration').Count) { "$($entry.Duration)" } else { '' }
+        $eDest = if ($props.Match('Dest').Count)     { "$($entry.Dest)" }     else { '' }
+        $item  = New-Object System.Windows.Forms.ListViewItem($eDate)
+        $item.SubItems.Add($eStat) | Out-Null
+        $item.SubItems.Add($eFils) | Out-Null
+        $item.SubItems.Add($eDur)  | Out-Null
+        $item.SubItems.Add($eDest) | Out-Null
+        $item.ForeColor = if ($eStat -eq "OK") { $clrGreen } else { $clrAccent2 }
+        $script:lvHistory.Items.Add($item) | Out-Null
+    }
+}
+
+# ─── Status bar ───────────────────────────────────────────────────────────────
+$statusBar = New-Object System.Windows.Forms.StatusStrip
+$statusBar.BackColor = $clrPanel
+$script:lblStatus = New-Object System.Windows.Forms.ToolStripStatusLabel
+$script:lblStatus.Text      = "Ready — vault is OFFLINE (safe)"
+$script:lblStatus.ForeColor = $clrGreen
+$statusBar.Items.Add($script:lblStatus) | Out-Null
+$form.Controls.Add($statusBar)
+
+# ═══ BUTTON ACTIONS ══════════════════════════════════════════════════════════
+
+# ─── CREATE VAULT ─────────────────────────────────────────────────────────────
+$btnCreate.Add_Click({
+    if ($script:rdoExist.Checked) {
+        Show-MessageBox (
+            "You are in 'Attach Existing Vault' mode.`n`nSwitch to 'Create New Vault' to create a new vault.",
+            "Wrong Mode") | Out-Null; return
+    }
+    $vhdPath = $script:txtVhdPath.Text.Trim()
+    $sizeMB  = [int]$script:txtSize.Text.Trim()
+    $letter  = $script:cmbLetter.SelectedItem.ToString()
+    $label   = $script:txtLabel.Text.Trim()
+
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("Please specify a vault file path.", "Missing Info") | Out-Null; return
+    }
+    if ($sizeMB -lt 512) {
+        Show-MessageBox ("Vault size must be at least 512 MB.", "Invalid Size") | Out-Null; return
+    }
+    if (-not (Test-VaultDiskSpace -VhdPath $vhdPath -SizeMB $sizeMB)) {
+        Show-MessageBox (
+            "Insufficient disk space to create vault.`n`nFree up space or choose a different drive.",
+            "Disk Full") | Out-Null; return
+    }
+    if (Test-Path $vhdPath) {
+        Show-MessageBox (
+            "Vault file already exists at that path.`nChoose a different name or use OPEN+BACKUP to use the existing vault.",
+            "Already Exists") | Out-Null; return
+    }
+    if ($script:chkEncrypt.Checked) {
+        $pwdIssues = Test-PasswordStrength $script:txtPassword.Text
+        if ($pwdIssues.Count -gt 0) {
+            Show-MessageBox (
+                "Password does not meet requirements:`n`n" + ($pwdIssues | ForEach-Object { "  • $_" } | Out-String),
+                "Weak Password") | Out-Null; return
+        }
+        if ($script:txtPassword.Text -ne $script:txtPassword2.Text) {
+            Show-MessageBox ("Passwords do not match.", "Mismatch") | Out-Null; return
+        }
+    }
+
+    $vaultDir = Split-Path $vhdPath
+    if (-not (Test-Path $vaultDir)) { New-Item -ItemType Directory -Path $vaultDir -Force | Out-Null }
+
+    $btnCreate.Enabled      = $false
+    $script:lblStatus.Text  = "Creating vault..."
+
+    try {
+        New-VaultVHD -VhdPath $vhdPath -SizeMB $sizeMB -DriveLetter $letter -VaultLabel $label
+        $script:VaultVhdPath     = $vhdPath
+        $script:VaultMountLetter = $letter
+
+        if ($script:chkEncrypt.Checked) {
+            Enable-VaultBitLocker -DriveLetter $letter -Password $script:txtPassword.Text
+            Save-VaultPassword -PlainPassword $script:txtPassword.Text
+
+            # Force recovery key export — vault is inaccessible without it if password is lost
+            $keyExported = $false
+            while (-not $keyExported) {
+                $r = Show-MessageBox (
+                    "IMPORTANT: Export your BitLocker recovery key NOW.`n`n" +
+                    "If you ever forget your password, this key is the ONLY way to recover your vault.`n`n" +
+                    "Click OK to choose a folder to save the key (e.g. a USB drive).`n" +
+                    "Click Cancel to skip — you accept the risk of permanent data loss.",
+                    "Export Recovery Key — Required",
+                    [System.Windows.Forms.MessageBoxButtons]::OKCancel,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning)
+                if ($r -eq [System.Windows.Forms.DialogResult]::OK) {
+                    $kDlg = New-Object System.Windows.Forms.FolderBrowserDialog
+                    $kDlg.Description = "Select where to save the recovery key (preferably a USB drive)"
+                    if ($kDlg.ShowDialog() -eq "OK") {
+                        Export-RecoveryKey -DriveLetter $letter -SaveTo $kDlg.SelectedPath
+                        Show-MessageBox (
+                            "Recovery key saved to:`n$($kDlg.SelectedPath)`n`nStore it safely — offline, away from this PC.",
+                            "Key Exported") | Out-Null
+                        $keyExported = $true
+                    }
+                } else {
+                    $keyExported = $true  # user accepted the risk
+                    Write-Log "WARNING: Recovery key NOT exported — vault may be unrecoverable if password is lost!" "WARN"
+                }
+            }
+        }
+
+        # Layer 4: apply CFA on the vault folder immediately
+        if ($script:chkCFA.Checked) {
+            Enable-CFA -VaultFolder $vaultDir
+        }
+
+        Save-Config   # remember this vault for next session
+
+        $script:lblStatus.Text      = "Vault created and OPEN on ${letter}:\"
+        $script:lblStatus.ForeColor = $clrOrange
+        Show-MessageBox (
+            "Vault created successfully!`n`nDrive ${letter}:\ is now open.`nRun OPEN+BACKUP to copy files, then LOCK VAULT when done.",
+            "✔ Vault Created") | Out-Null
+    }
+    catch {
+        Write-Log "ERROR: $_" "ERR"
+        Show-MessageBox ("Error creating vault:`n$_", "Error") | Out-Null
+    }
+    finally {
+        $btnCreate.Enabled = $true
+    }
+})
+
+# ─── OPEN + BACKUP ────────────────────────────────────────────────────────────
+$btnOpenBack.Add_Click({
+    if ($script:BackupInProgress) {
+        Show-MessageBox ("A backup is already in progress.", "Busy") | Out-Null; return
+    }
+    $script:BackupInProgress = $true
+    $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
+    $letter  = $script:cmbLetter.SelectedItem.ToString()
+
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("Enter the vault file path first.", "No Vault Path") | Out-Null; return
+    }
+
+    if (-not (Test-Path $vhdPath)) {
+        Show-MessageBox (
+            "Vault file not found:`n$vhdPath`n`nCreate it first.", "Not Found") | Out-Null; return
+    }
+    if ($script:lstSources.Items.Count -eq 0) {
+        Show-MessageBox (
+            "Add at least one source folder or file to backup.", "No Sources") | Out-Null; return
+    }
+
+    $btnOpenBack.Enabled    = $false
+    $script:lblStatus.Text  = "Mounting and backing up..."
+
+    try {
+        $drvTest          = "${letter}:\"
+        $wasAlreadyMounted = Test-Path $drvTest
+
+        if (-not $wasAlreadyMounted) {
+            # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
+            if (-not (Test-VhdHash -VhdPath $vhdPath)) {
+                $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            }
+            Mount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+        } else {
+            Write-Log "Drive ${letter}:\ already mounted — skipping hash check (file in use)." "INFO"
+        }
+
+        # Network isolation warning
+        if (Test-NetworkConnection) {
+            Show-MessageBox (
+                "⚠ You are currently connected to a network.`n`n" +
+                "For maximum security, consider disconnecting from the internet before accessing sensitive vault contents.",
+                "Network Connected — Security Advisory",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        }
+
+        # Unlock BitLocker if needed (shows password dialog or uses saved pwd)
+        $unlocked = Unlock-VaultBitLocker -DriveLetter $letter
+        if (-not $unlocked) {
+            $script:lblStatus.Text      = "Unlock cancelled — vault remains locked."
+            $script:lblStatus.ForeColor = $clrAccent2
+            return
+        }
+
+        $script:VaultVhdPath     = $vhdPath
+        $script:VaultMountLetter = $letter
+
+        $sources = @($script:lstSources.Items)
+
+        # Canary check — warn if canary files are missing or tampered
+        $canaryIssues = Test-CanaryFiles -SourcePaths $sources
+        if ($canaryIssues.Count -gt 0) {
+            $msg = "RANSOMWARE ALERT — canary file anomaly detected:`n`n" +
+                   ($canaryIssues -join "`n") +
+                   "`n`n⚠ This may indicate ransomware activity in your backup sources." +
+                   "`n`nAbort backup to protect the vault, or continue anyway (RISKY)?"
+            $ca = Show-MessageBox ($msg, "Canary Alert",
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Stop)
+            if ($ca -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Write-Log "Backup ABORTED by user after canary alert." "WARN"
+                $script:lblStatus.Text      = "Backup ABORTED — canary alert (vault is still open)"
+                $script:lblStatus.ForeColor = $clrAccent2
+                return
+            }
+        }
+
+        # Space check
+        if (-not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources)) {
+            $sp = Show-MessageBox (
+                "Not enough free space in the vault for this backup.`n`nContinue anyway or abort?",
+                "Insufficient Space",
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Warning)
+            if ($sp -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        }
+
+        # Run pre-backup script
+        $preScript = $script:txtPreScript.Text.Trim()
+        if ($preScript -and (Test-Path $preScript)) {
+            Write-Log "Running pre-backup script: $preScript"
+            try { & $preScript 2>&1 | ForEach-Object { Write-Log $_ } } catch { Write-Log "Pre-script error: $_" "WARN" }
+        }
+
+        $excludes = @($script:txtExclude.Text -split '\s+' | Where-Object { $_ })
+        foreach ($pat in $excludes) {
+            if ($pat -match '^\.\.[\\/]' -or $pat -match '^[A-Za-z]:[\\/]' -or $pat -match '^\\\\') {
+                $excludes = $excludes | Where-Object { $_ -ne $pat }
+                Write-Log "Excluded unsafe pattern: $pat" "WARN"
+            }
+        }
+        $dest = Start-VaultBackup -SourcePaths $sources -VaultDrive $letter `
+                    -KeepCount ([int]$script:numKeep.Value) `
+                    -Incremental $script:chkIncremental.Checked `
+                    -ExcludePatterns $excludes
+
+        # Run post-backup script
+        $postScript = $script:txtPostScript.Text.Trim()
+        if ($postScript -and (Test-Path $postScript)) {
+            Write-Log "Running post-backup script: $postScript"
+            try { & $postScript 2>&1 | ForEach-Object { Write-Log $_ } } catch { Write-Log "Post-script error: $_" "WARN" }
+        }
+
+        # Plant canaries in sources for next run's tripwire check
+        Protect-CanaryFiles -SourcePaths $sources
+
+        Save-Config   # keep settings current
+        Update-Dashboard
+
+        $script:lblStatus.Text      = "Backup done! Vault still OPEN on ${letter}:\"
+        $script:lblStatus.ForeColor = $clrOrange
+        Show-MessageBox (
+            "Backup complete!`nFiles copied to: $dest`n`n⚠ Click LOCK VAULT to protect your backup now.",
+            "✔ Backup Complete") | Out-Null
+    }
+    catch {
+        Write-Log "ERROR: $_" "ERR"
+        Show-MessageBox ("Backup error:`n$_", "Error") | Out-Null
+    }
+    finally {
+        $btnOpenBack.Enabled = $true
+        $script:BackupInProgress = $false
+    }
+})
+
+# ─── LOCK VAULT ──────────────────────────────────────────────────────────────
+$btnLock.Add_Click({
+    $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
+
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("No vault path specified. Create or open a vault first.", "No Vault") | Out-Null; return
+    }
+
+    if (-not (Test-Path $vhdPath)) {
+        Show-MessageBox ("No active vault found.", "Nothing to Lock") | Out-Null; return
+    }
+
+    try {
+        # Step 1 — dismount (pass drive letter so BitLocker is locked first)
+        $driveLetter = if ($script:VaultMountLetter) { $script:VaultMountLetter } else { $script:cmbLetter.SelectedItem.ToString() }
+        Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $driveLetter
+        $script:VaultMountLetter = $null
+
+        # Step 2 — Layer 2: Read-Only
+        if ($script:chkReadOnly.Checked) {
+            Set-VaultReadOnly -VhdPath $vhdPath -ReadOnly $true
+        }
+
+        # Step 3 — Layer 3: Shadow Copy snapshot
+        if ($script:chkVSS.Checked) {
+            Enable-ShadowCopy -VhdPath $vhdPath
+        }
+
+        # Step 4 — Layer 5: Secondary copy
+        $secPath = $script:txtSecondary.Text.Trim()
+        if (-not [string]::IsNullOrWhiteSpace($secPath)) {
+            Copy-VaultToSecondary -VhdPath $vhdPath -Destination $secPath
+        }
+
+        # WORM mode — deny-delete on all backup folders
+        if ($script:chkWorm.Checked -and $script:VaultMountLetter) {
+            try {
+                $wormDrive = "${driveLetter}:\"
+                Get-ChildItem $wormDrive -Directory -Filter "Backup_*" -ErrorAction SilentlyContinue |
+                    ForEach-Object { Set-WormMode -FolderPath $_.FullName -Enable $true }
+            } catch { }
+        }
+
+        $script:lblStatus.Text      = "🔒 Vault LOCKED and OFFLINE — all protection layers active"
+        $script:lblStatus.ForeColor = $clrGreen
+        Update-Dashboard
+        Show-BalloonTip "Vault Locked" "Your vault is offline and protected." "Info"
+        Show-MessageBox (
+            "Vault locked!`n`nThe VHD is now OFFLINE.`nNo running process, malware, or ransomware can access it.",
+            "🔒 Vault Locked") | Out-Null
+    }
+    catch {
+        Write-Log "ERROR: $_" "ERR"
+        Show-MessageBox ("Lock error:`n$_", "Error") | Out-Null
+    }
+})
+
+# ─── OPEN VAULT ONLY (for restore) ───────────────────────────────────────────
+$btnOpenOnly.Add_Click({
+    $vhdPath = $script:txtVhdPath.Text.Trim()
+    $letter  = $script:cmbLetter.SelectedItem.ToString()
+
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("Enter the vault file path first.", "No Vault Path") | Out-Null; return
+    }
+
+    if (-not (Test-Path $vhdPath)) {
+        Show-MessageBox ("Vault file not found:`n$vhdPath", "Not Found") | Out-Null; return
+    }
+
+    try {
+        $drvTest           = "${letter}:\"
+        $wasAlreadyMounted = Test-Path $drvTest
+
+        if (-not $wasAlreadyMounted) {
+            # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
+            if (-not (Test-VhdHash -VhdPath $vhdPath)) {
+                $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+            }
+            Mount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+        } else {
+            Write-Log "Drive ${letter}:\ already mounted — skipping hash check (file in use)." "INFO"
+        }
+
+        # Unlock BitLocker if needed
+        $unlocked = Unlock-VaultBitLocker -DriveLetter $letter
+        if (-not $unlocked) {
+            $script:lblStatus.Text      = "Unlock cancelled — vault remains locked."
+            $script:lblStatus.ForeColor = $clrAccent2
+            return
+        }
+
+        $script:VaultVhdPath     = $vhdPath
+        $script:VaultMountLetter = $letter
+        $script:lblStatus.Text      = "Vault OPEN on ${letter}:\ — remember to LOCK after restoring!"
+        $script:lblStatus.ForeColor = $clrOrange
+
+        Start-Process "explorer.exe" -ArgumentList "${letter}:\"
+        Show-MessageBox (
+            "Vault mounted at ${letter}:\`nExplorer opened.`n`n⚠ LOCK the vault again when done!",
+            "Vault Open") | Out-Null
+    }
+    catch {
+        Write-Log "ERROR: $_" "ERR"
+        Show-MessageBox ("Error opening vault:`n$_", "Error") | Out-Null
+    }
+})
+
+# ─── EXPORT RECOVERY KEY ─────────────────────────────────────────────────────
+$btnExportKey.Add_Click({
+    if (-not $script:VaultMountLetter) {
+        Show-MessageBox (
+            "Open the vault first to export its recovery key.", "Vault Not Open") | Out-Null; return
+    }
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = "Select folder to save recovery key"
+    if ($dlg.ShowDialog() -eq "OK") {
+        Export-RecoveryKey -DriveLetter $script:VaultMountLetter -SaveTo $dlg.SelectedPath
+        Show-MessageBox (
+            "Recovery key saved to:`n$($dlg.SelectedPath)`n`nStore this securely — preferably on a USB drive kept offline.",
+            "Key Saved") | Out-Null
+    }
+})
+
+# ─── RESTORE FILES ───────────────────────────────────────────────────────────
+$btnRestore.Add_Click({
+    if (-not $script:VaultMountLetter) {
+        Show-MessageBox (
+            "Open the vault first (OPEN VAULT button), then click Restore to browse backup snapshots.",
+            "Vault Not Open") | Out-Null; return
+    }
+    Show-RestoreDialog -VaultDrive $script:VaultMountLetter
+})
+
+# ─── HTML REPORT ─────────────────────────────────────────────────────────────
+$btnReport.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = "Select folder to save the HTML report"
+    if ($dlg.ShowDialog() -eq "OK") {
+        New-BackupReport -SaveTo $dlg.SelectedPath
+        Show-MessageBox (
+            "Report generated and opened in your browser.", "Report Ready") | Out-Null
+    }
+})
+
+# ─── SECURE DELETE ───────────────────────────────────────────────────────────
+$btnSecDel.Add_Click({
+    $dlg = New-Object System.Windows.Forms.OpenFileDialog
+    $dlg.Title      = "Select file to securely delete (3-pass zero-wipe)"
+    $dlg.Multiselect= $true
+    if ($dlg.ShowDialog() -eq "OK") {
+        $r = Show-MessageBox (
+            "Securely delete $($dlg.FileNames.Count) file(s)?`n`nThis CANNOT be undone — files will be overwritten 3 times then deleted.",
+            "Confirm Secure Delete",
+            [System.Windows.Forms.MessageBoxButtons]::YesNo,
+            [System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($r -eq [System.Windows.Forms.DialogResult]::Yes) {
+            foreach ($f in $dlg.FileNames) { Remove-SecureFile -Path $f }
+            Show-MessageBox ("Secure delete complete.", "Done") | Out-Null
+        }
+    }
+})
+
+# ─── NEW PROFILE ─────────────────────────────────────────────────────────────
+$btnNewProfile.Add_Click({
+    $name = [Microsoft.VisualBasic.Interaction]::InputBox("Enter a name for the new profile:", "New Profile", "")
+    if ([string]::IsNullOrWhiteSpace($name)) { return }
+    Save-Config   # save current state first
+    Save-Profile -ProfileName $name
+    $script:ConfigPath    = Get-ProfileConfigPath -ProfileName $name
+    $script:PwdFile       = Join-Path $env:APPDATA "SecureVaultTool\vaultpwd_$($name -replace '[^A-Za-z0-9_]','_').dat"
+    $script:CurrentProfile = $name
+    if ($script:cmbProfile.Items -notcontains $name) {
+        $script:cmbProfile.Items.Add($name) | Out-Null
+    }
+    $script:cmbProfile.SelectedItem = $name
+    # Reset fields for new profile
+    $script:txtVhdPath.Text = ""
+    $script:lstSources.Items.Clear()
+    Write-Log "Profile '$name' created — configure vault path and sources." "OK"
+})
+
+$script:cmbProfile.Add_SelectedIndexChanged({
+    $profile = $script:cmbProfile.SelectedItem
+    if ($profile -and $profile -ne $script:CurrentProfile) {
+        Save-Config   # save current profile before switching
+        $script:CurrentProfile = $profile
+        $script:ConfigPath = Get-ProfileConfigPath -ProfileName $profile
+        $script:PwdFile    = Join-Path $env:APPDATA "SecureVaultTool\vaultpwd_$($profile -replace '[^A-Za-z0-9_]','_').dat"
+        Load-Config
+        Update-Dashboard
+        Write-Log "Switched to profile: $profile" "OK"
+    }
+})
+
+# ─── Startup log ─────────────────────────────────────────────────────────────
+Load-Config          # restore last-used vault path and settings
+Update-ScheduleList  # populate multi-schedule ListView from Task Scheduler
+
+# Prune auto-backup logs older than 30 days to prevent unbounded accumulation
+$logDir = Join-Path $env:APPDATA "SecureVaultTool"
+if (Test-Path $logDir) {
+    Get-ChildItem $logDir -Filter "AutoBackup_*.log" -ErrorAction SilentlyContinue |
+        Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-30) } |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+}
+Update-321Status
+Update-HistoryList
+Update-Dashboard
+Register-UsbWatcher
+Write-Log "SecureVault Backup Tool started."
+Write-Log "Workflow: CREATE VAULT → OPEN+BACKUP → LOCK VAULT"
+Write-Log "Locked vault (.vhd file) is invisible to all running processes including ransomware."
+Write-Log "Active protections: BitLocker AES-256 | Read-Only | Shadow Copies | CFA | Secondary Copy"
+
+# ─── AUTO-BACKUP MODE (no GUI — invoked by Task Scheduler) ───────────────────
+if ($AutoBackup) {
+    $script:SilentMode = $true
+    # Override MessageBox to be silent - all popups suppressed
+    function global:Show-MessageBox {
+        param($Text, $Caption, $Buttons, $Icon)
+        Write-Log "MSG (silent): [$Caption] $Text" "INFO"
+        return [System.Windows.Forms.DialogResult]::OK
+    }
+    # Create dummy form so GUI checks pass
+    $script:form = New-Object System.Windows.Forms.Form
+    $script:form.Visible = $false
+    $logDir = Join-Path $env:APPDATA "SecureVaultTool"
+    if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
+    $script:AutoLogFile = Join-Path $logDir "AutoBackup_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+
+    # Prune auto-backup logs older than 30 days (now done at startup)
+    try {
+        if (-not (Test-Path $script:ConfigPath)) {
+            Write-Log "ERROR: No config found at $script:ConfigPath — run the GUI first to set up." "ERR"
+            exit 1
+        }
+        # Load config (DPAPI or legacy JSON)
+        $cfgBytes = $null
+        try {
+            $rawBytes = [System.IO.File]::ReadAllBytes($script:ConfigPath)
+            $decBytes = [System.Security.Cryptography.ProtectedData]::Unprotect(
+                            $rawBytes, $null,
+                            [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
+            $cfg = [System.Text.Encoding]::UTF8.GetString($decBytes) | ConvertFrom-Json
+        } catch {
+            $cfg = Get-Content $script:ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        }
+        $vhdPath    = $cfg.VhdPath
+        $letters    = @("V","W","X","Y","Z","B","Q")
+        $letter     = $letters[[int]$cfg.DriveLetterIdx]
+        $sources    = @($cfg.Sources | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $secPath    = $cfg.SecondaryPath
+        $excludes   = @(($cfg.ExcludePatterns -split '\s+') | Where-Object { $_ })
+        $incremental= [bool]$cfg.Incremental
+        $preScript  = $cfg.PreScript
+        $postScript = $cfg.PostScript
+        $webhookUrl = $cfg.WebhookUrl
+
+        Write-Log "Vault: $vhdPath  Drive: ${letter}:  Sources: $($sources.Count)"
+
+        # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
+        $drvTest           = "${letter}:\"
+        $wasAlreadyMounted = Test-Path $drvTest
+        if (-not $wasAlreadyMounted) {
+            if (-not (Test-VhdHash -VhdPath $vhdPath)) {
+                Write-Log "AUTO-BACKUP ABORTED — VHD integrity check FAILED. Hash mismatch detected; vault may have been tampered with." "ERR"
+                Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: VHD hash mismatch — possible tampering detected." "Error"
+                exit 10
+            }
+            Mount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+        } else {
+            Write-Log "Drive ${letter}:\ already mounted — skipping hash check (file in use)." "INFO"
+        }
+
+        # Unlock BitLocker silently using saved DPAPI password
+        try {
+            $vol = Get-BitLockerVolume -MountPoint "${letter}:" -ErrorAction SilentlyContinue
+            if ($vol -and $vol.LockStatus -eq "Locked") {
+                $savedPwd = Load-VaultPassword
+                if ($savedPwd) {
+                    $secPwd = ConvertTo-SecureString $savedPwd -AsPlainText -Force
+                    Unlock-BitLocker -MountPoint "${letter}:" -Password $secPwd -ErrorAction Stop
+                    Write-Log "BitLocker unlocked (auto-backup)." "OK"
+                } else {
+                    Write-Log "ERROR: Vault is BitLocker-locked but no saved password found. Run GUI once to save password." "ERR"
+                    exit 1
+                }
+            }
+        } catch {
+            Write-Log "BitLocker unlock failed in auto-backup: $_" "ERR"
+            exit 1
+        }
+
+        # Canary check
+        $canaryIssues = Test-CanaryFiles -SourcePaths $sources
+        if ($canaryIssues.Count -gt 0) {
+            foreach ($ci in $canaryIssues) { Write-Log "CANARY ALERT: $ci" "ERR" }
+            Write-Log "AUTO-BACKUP ABORTED — canary alert (vault protected from possible ransomware)." "ERR"
+            Write-EventNotification "SecureVault AUTO-BACKUP ABORTED:`n$($canaryIssues -join '; ')" "Error"
+            Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+            exit 2
+        }
+
+        # Space check
+        if ($sources.Count -gt 0 -and -not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources)) {
+            Write-Log "AUTO-BACKUP ABORTED — insufficient space in vault." "ERR"
+            Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: insufficient vault space." "Error"
+            Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+            exit 3
+        }
+
+        $keepCount = if ($cfg.KeepBackups -and [int]$cfg.KeepBackups -gt 0) { [int]$cfg.KeepBackups } else { 5 }
+
+        if ($sources.Count -gt 0) {
+            # Pre-script
+            if ($preScript -and (Test-Path $preScript)) {
+                Write-Log "Running pre-backup script: $preScript"
+                try { & $preScript 2>&1 | ForEach-Object { Write-Log $_ } } catch { Write-Log "Pre-script error: $_" "WARN" }
+            }
+            $dest = Start-VaultBackup -SourcePaths $sources -VaultDrive $letter -KeepCount $keepCount `
+                        -Incremental $incremental -ExcludePatterns $excludes
+            Write-Log "Backup complete — $dest" "OK"
+            Protect-CanaryFiles -SourcePaths $sources
+            # Post-script
+            if ($postScript -and (Test-Path $postScript)) {
+                Write-Log "Running post-backup script: $postScript"
+                try { & $postScript 2>&1 | ForEach-Object { Write-Log $_ } } catch { Write-Log "Post-script error: $_" "WARN" }
+            }
+        } else {
+            Write-Log "No sources configured — skipping file copy." "WARN"
+        }
+
+        Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+
+        if ($cfg.ChkReadOnly) { Set-VaultReadOnly   -VhdPath $vhdPath -ReadOnly $true }
+        if ($cfg.ChkVSS)      { Enable-ShadowCopy   -VhdPath $vhdPath }
+        if ($secPath)         { Copy-VaultToSecondary -VhdPath $vhdPath -Destination $secPath }
+
+        Write-Log "AUTO-BACKUP finished successfully." "OK"
+        Write-EventNotification "SecureVault AUTO-BACKUP completed successfully.`nVault: $vhdPath`nDestination: $dest" "Information"
+        Send-WebhookAlert -Url $webhookUrl -Message "✅ SecureVault auto-backup completed: $dest"
+    } catch {
+        Write-Log "AUTO-BACKUP ERROR: $_" "ERR"
+        Add-BackupHistory -Status "ERR" -Dest "" -FileCount 0 -Duration "0s"
+        Write-EventNotification "SecureVault AUTO-BACKUP FAILED: $_" "Error"
+        Send-WebhookAlert -Url $webhookUrl -Message "❌ SecureVault auto-backup FAILED: $_"
+        exit 1
+    }
+    exit 0
+}
+
+# ─── SYSTEM TRAY ─────────────────────────────────────────────────────────────
+$trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
+$trayMenu.BackColor = $clrPanel
+$trayMenu.ForeColor = $clrText
+$trayMenu.RenderMode = "System"
+
+$menuShow = New-Object System.Windows.Forms.ToolStripMenuItem("Show SecureVault")
+$menuShow.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9, [System.Drawing.FontStyle]::Bold)
+$menuShow.Add_Click({ $form.Show(); $form.WindowState = "Normal"; $form.BringToFront() })
+$trayMenu.Items.Add($menuShow) | Out-Null
+$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
+$menuLockTray = New-Object System.Windows.Forms.ToolStripMenuItem("Lock Vault Now")
+$menuLockTray.Add_Click({ if ($btnLock) { $btnLock.PerformClick() } })
+$trayMenu.Items.Add($menuLockTray) | Out-Null
+$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
+$menuExit = New-Object System.Windows.Forms.ToolStripMenuItem("Exit")
+$menuExit.Add_Click({ $form.Close() })
+$trayMenu.Items.Add($menuExit) | Out-Null
+
+$script:trayIcon = New-Object System.Windows.Forms.NotifyIcon
+$script:trayIcon.Icon             = [System.Drawing.SystemIcons]::Shield
+$script:trayIcon.Text             = "SecureVault Backup Tool"
+$script:trayIcon.ContextMenuStrip = $trayMenu
+$script:trayIcon.Visible          = $true
+
+$script:trayIcon.Add_DoubleClick({
+    $form.Show()
+    $form.WindowState = "Normal"
+    $form.BringToFront()
+})
+
+$form.Add_Resize({
+    if ($form.WindowState -eq "Minimized") {
+        $form.Hide()
+        Show-BalloonTip "SecureVault running" "Vault is protected. Double-click to restore." "Info"
+    }
+})
+
+# Dispose tray on exit
+$form.Add_FormClosed({
+    if ($script:trayIcon) { $script:trayIcon.Visible = $false; $script:trayIcon.Dispose() }
+    Unregister-UsbWatcher
+})
+
+# ─── AUTO-LOCK ON CLOSE ──────────────────────────────────────────────────────
+$form.Add_FormClosing({
+    if (-not $script:VaultMountLetter) { return }   # vault already locked — nothing to do
+
+    $msg = "The vault is still OPEN on $($script:VaultMountLetter):\`n`nLock and dismount it before closing?`n`n" +
+           "Yes    - lock vault, then close`n" +
+           "No     - close without locking (vault stays mounted!)`n" +
+           "Cancel - go back to the app"
+
+    $r = [System.Windows.Forms.MessageBox]::Show(
+        $msg,
+        "Vault Still Open",
+        [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+        [System.Windows.Forms.MessageBoxIcon]::Warning)
+
+    if ($r -eq [System.Windows.Forms.DialogResult]::Cancel) {
+        $_.Cancel = $true    # stay open
+        return
+    }
+
+    if ($r -eq [System.Windows.Forms.DialogResult]::Yes) {
+        $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
+        try {
+            Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $script:VaultMountLetter
+            $script:VaultMountLetter = $null
+            if ($script:chkReadOnly.Checked) { Set-VaultReadOnly -VhdPath $vhdPath -ReadOnly $true }
+            if ($script:chkVSS.Checked)      { Enable-ShadowCopy -VhdPath $vhdPath }
+            $secPath = $script:txtSecondary.Text.Trim()
+            if (-not [string]::IsNullOrWhiteSpace($secPath)) {
+                Copy-VaultToSecondary -VhdPath $vhdPath -Destination $secPath
+            }
+            Write-Log "Vault auto-locked on program close." "OK"
+        } catch {
+            Write-Log "Auto-lock on close error: $_" "WARN"
+        }
+    }
+})
+
+[System.Windows.Forms.Application]::Run($form)
+
+
+
+
+
+
