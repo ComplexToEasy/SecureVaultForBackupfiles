@@ -44,7 +44,7 @@ automatically and opens the SecureVault window.
 | Vault Size (MB) | Size of the virtual disk — `5120` = 5 GB, `20480` = 20 GB. **Suggest Vault Size** calculates a value from your sources |
 | Mount Letter | Temporary drive letter used only while the vault is open (V, X, Z, etc.) |
 | Vault Label | Friendly name shown in Explorer |
-| Profile | Settings can be saved per named profile (use **+** to add one) |
+| Profile | Switch between saved vault setups (use **+** to add one). Switching saves the current profile first; the last active profile is restored on next launch |
 
 ### 3. Set Encryption
 - Leave **Enable BitLocker Encryption** checked (recommended).
@@ -162,11 +162,16 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | Vault path, mount letter, sources, options |
-| `vaultpwd.dat` | Optional saved password, protected with Windows DPAPI |
+| `config.json` | Default profile settings (DPAPI-encrypted) |
+| `config_<profile>.json` | Per-profile settings for named profiles (DPAPI-encrypted) |
+| `vaultpwd.dat` | Optional saved password for the Default profile, protected with Windows DPAPI |
+| `vaultpwd_<profile>.dat` | Optional saved password for a named profile, protected with Windows DPAPI |
 | `backup_history.json` | Backup run history |
 | `vault_hash.dat` | Integrity baseline for the `.vhd` |
-| `profiles.json` | Named configuration profiles |
+| `profiles.json` | Saved profile names and the last active profile |
+
+Scheduled backups remember the profile they were created under (shown in the
+**Profile** column of the schedule list) and pass it to `-AutoBackup -ProfileName`.
 
 ---
 

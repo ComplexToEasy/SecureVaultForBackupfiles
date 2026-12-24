@@ -1,6 +1,7 @@
 ﻿#Requires -Version 5.1
 param(
-    [switch]$AutoBackup   # run silently (no GUI) — used by Task Scheduler
+    [switch]$AutoBackup,        # run silently (no GUI) — used by Task Scheduler
+    [string]$ProfileName = ""   # profile to use with -AutoBackup (defaults to Default)
 )
 <#
 .SYNOPSIS
@@ -18,7 +19,7 @@ param(
       5. Secondary copy to a separate path          (USB, NAS, cloud-sync folder)
 .NOTES
     Requirements: Windows 10/11, PowerShell 5.1+, Run as Administrator
-    Author: SecureVault Tool
+    Brand: Complex To Easy    Developer: Aarif Rashid
 #>
 
 Set-StrictMode -Version Latest
@@ -778,37 +779,59 @@ function Load-Config {
             }
         }
 
-        if ($cfg.VhdPath)        { $script:txtVhdPath.Text   = $cfg.VhdPath }
-        if ($cfg.SizeMB)         { $script:txtSize.Text       = $cfg.SizeMB }
-        if ($cfg.VaultLabel)     { $script:txtLabel.Text      = $cfg.VaultLabel }
-        if ($cfg.SecondaryPath)  { $script:txtSecondary.Text  = $cfg.SecondaryPath }
-
-        if ($null -ne $cfg.DriveLetterIdx -and $cfg.DriveLetterIdx -ge 0) {
-            $script:cmbLetter.SelectedIndex = $cfg.DriveLetterIdx
-        }
-
-        $script:chkEncrypt.Checked  = [bool]$cfg.ChkEncrypt
-        $script:chkReadOnly.Checked = [bool]$cfg.ChkReadOnly
-        $script:chkVSS.Checked      = [bool]$cfg.ChkVSS
-        $script:chkCFA.Checked      = [bool]$cfg.ChkCFA
-        if ($cfg.KeepBackups -and [int]$cfg.KeepBackups -gt 0) {
-            $script:numKeep.Value = [Math]::Min([Math]::Max([int]$cfg.KeepBackups, 1), 20)
-        }
-        # Safe helpers — PSObject.Properties.Match() avoids strict-mode throws on missing keys
+        # Property-safe accessor for configs written by older versions
         $hasProp = { param($n) ($cfg.PSObject.Properties.Match($n)).Count -gt 0 }
-        if ((& $hasProp 'Incremental')     -and $null -ne $cfg.Incremental)    { $script:chkIncremental.Checked = [bool]$cfg.Incremental }
-        if ((& $hasProp 'ExcludePatterns') -and $cfg.ExcludePatterns)          { $script:txtExclude.Text         = $cfg.ExcludePatterns }
-        if ((& $hasProp 'PreScript')       -and $cfg.PreScript)                { $script:txtPreScript.Text        = $cfg.PreScript }
-        if ((& $hasProp 'PostScript')      -and $cfg.PostScript)               { $script:txtPostScript.Text       = $cfg.PostScript }
-        if ((& $hasProp 'WebhookUrl')      -and $cfg.WebhookUrl)               { $script:txtWebhook.Text          = $cfg.WebhookUrl }
-        if ((& $hasProp 'ChkWorm')         -and $null -ne $cfg.ChkWorm)        { $script:chkWorm.Checked          = [bool]$cfg.ChkWorm }
+        $getVal  = {
+            param($n, $default)
+            if (& $hasProp $n) {
+                $v = $cfg.$n
+                if ($null -eq $v) { return $default }
+                return $v
+            }
+            return $default
+        }
 
-        # Restore source paths list
-        if ($cfg.Sources -and $script:lstSources) {
+        # Restore every field unconditionally so values from a previously
+        # selected profile can never bleed into this one.
+        $script:txtVhdPath.Text    = [string](& $getVal 'VhdPath' '')
+        $script:txtSize.Text       = [string](& $getVal 'SizeMB' '5120')
+        $script:txtLabel.Text      = [string](& $getVal 'VaultLabel' 'SecureVault')
+        $script:txtSecondary.Text  = [string](& $getVal 'SecondaryPath' '')
+
+        $letterIdx = 0
+        $rawIdx = & $getVal 'DriveLetterIdx' 0
+        if ("$rawIdx" -match '^\d+$' -and [int]$rawIdx -ge 0 -and [int]$rawIdx -lt $script:cmbLetter.Items.Count) {
+            $letterIdx = [int]$rawIdx
+        }
+        $script:cmbLetter.SelectedIndex = $letterIdx
+
+        $script:chkEncrypt.Checked  = [bool](& $getVal 'ChkEncrypt' $true)
+        $script:chkReadOnly.Checked = [bool](& $getVal 'ChkReadOnly' $true)
+        $script:chkVSS.Checked      = [bool](& $getVal 'ChkVSS' $true)
+        $script:chkCFA.Checked      = [bool](& $getVal 'ChkCFA' $true)
+
+        $keep = 5
+        $rawKeep = & $getVal 'KeepBackups' 5
+        if ("$rawKeep" -match '^\d+$') { $keep = [int]$rawKeep }
+        $script:numKeep.Value = [Math]::Min([Math]::Max($keep, 1), 20)
+
+        $script:chkIncremental.Checked = [bool](& $getVal 'Incremental' $true)
+        $script:txtExclude.Text        = [string](& $getVal 'ExcludePatterns' '*.tmp  *.log  ~$*  Thumbs.db')
+        $script:txtPreScript.Text      = [string](& $getVal 'PreScript' '')
+        $script:txtPostScript.Text     = [string](& $getVal 'PostScript' '')
+        $script:txtWebhook.Text        = [string](& $getVal 'WebhookUrl' '')
+        $script:chkWorm.Checked        = [bool](& $getVal 'ChkWorm' $false)
+
+        # Passwords are never stored in the config — clear any half-typed values
+        $script:txtPassword.Text  = ""
+        $script:txtPassword2.Text = ""
+
+        # Restore source paths list (always clear first, even when target is empty)
+        if ($script:lstSources) {
             $script:lstSources.Items.Clear()
-            foreach ($s in $cfg.Sources) {
+            foreach ($s in @(& $getVal 'Sources' @())) {
                 if (-not [string]::IsNullOrWhiteSpace($s)) {
-                    $script:lstSources.Items.Add($s) | Out-Null
+                    $script:lstSources.Items.Add([string]$s) | Out-Null
                 }
             }
         }
@@ -816,7 +839,7 @@ function Load-Config {
         Write-Log "Last session settings restored from config." "OK"
 
         # Auto-select mode based on whether the vault file already exists
-        if ($cfg.VhdPath -and (Test-Path $cfg.VhdPath)) {
+        if ($script:txtVhdPath.Text -and (Test-Path $script:txtVhdPath.Text)) {
             $script:rdoExist.Checked = $true   # vault exists → Attach Existing mode
             Update-VaultMode
             $script:lblStatus.Text      = "Vault found — ready to OPEN+BACKUP or OPEN VAULT."
@@ -1517,25 +1540,97 @@ $rows
 # ─── VAULT PROFILES ───────────────────────────────────────────────────────────
 function Get-Profiles {
     try {
-        if (-not (Test-Path $script:ProfilesPath)) { return ,@("Default") }
-        $raw = Get-Content $script:ProfilesPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        return ,@($raw.Profiles | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-    } catch { return ,@("Default") }
+        # Default is always first and always available
+        $list = [System.Collections.Generic.List[string]]::new()
+        $list.Add("Default")
+        if (Test-Path $script:ProfilesPath) {
+            $raw = Get-Content $script:ProfilesPath -Raw -Encoding UTF8 | ConvertFrom-Json
+            foreach ($p in @($raw.Profiles)) {
+                if (-not [string]::IsNullOrWhiteSpace($p) -and -not ($list -contains [string]$p)) {
+                    $list.Add([string]$p)
+                }
+            }
+        }
+        return $list.ToArray()
+    } catch { return @("Default") }
 }
 
 function Save-Profile {
     param([string]$ProfileName)
     try {
+        $dir = Split-Path $script:ProfilesPath
+        if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
         $profiles = @(Get-Profiles)
-        if ($profiles -notcontains $ProfileName) { $profiles += $ProfileName }
-        @{ Profiles = $profiles } | ConvertTo-Json | Set-Content $script:ProfilesPath -Encoding UTF8
+        if ($ProfileName -and $profiles -notcontains $ProfileName) { $profiles += $ProfileName }
+        $state = @{
+            Profiles      = [string[]]$profiles
+            ActiveProfile = [string]$script:CurrentProfile
+        }
+        $state | ConvertTo-Json | Set-Content $script:ProfilesPath -Encoding UTF8
     } catch { }
+}
+
+function Get-ActiveProfileName {
+    try {
+        if (-not (Test-Path $script:ProfilesPath)) { return "Default" }
+        $raw = Get-Content $script:ProfilesPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (($raw.PSObject.Properties.Match('ActiveProfile')).Count -gt 0 -and
+            -not [string]::IsNullOrWhiteSpace($raw.ActiveProfile)) {
+            $name = [string]$raw.ActiveProfile
+            if (@(Get-Profiles) -contains $name) { return $name }
+        }
+    } catch { }
+    return "Default"
 }
 
 function Get-ProfileConfigPath {
     param([string]$ProfileName)
     $safe = $ProfileName -replace '[^A-Za-z0-9_\-]', '_'
     return Join-Path $env:APPDATA "SecureVaultTool\config_$safe.json"
+}
+
+# Point ConfigPath / PwdFile / CurrentProfile at the chosen profile.
+# Default uses the original un-suffixed files, so existing setups keep working.
+function Set-ProfileContext {
+    param([string]$NewProfile)
+    if ([string]::IsNullOrWhiteSpace($NewProfile)) { $NewProfile = "Default" }
+    $NewProfile = $NewProfile.Trim()
+    $baseDir = Join-Path $env:APPDATA "SecureVaultTool"
+    $script:CurrentProfile = $NewProfile
+    if ($NewProfile -eq "Default") {
+        $script:ConfigPath = Join-Path $baseDir "config.json"
+        $script:PwdFile    = Join-Path $baseDir "vaultpwd.dat"
+    } else {
+        $safeCfg = $NewProfile -replace '[^A-Za-z0-9_\-]', '_'
+        $safePwd = $NewProfile -replace '[^A-Za-z0-9_]', '_'
+        $script:ConfigPath = Join-Path $baseDir "config_$safeCfg.json"
+        $script:PwdFile    = Join-Path $baseDir "vaultpwd_$safePwd.dat"
+    }
+}
+
+# Reset all profile-scoped fields to their fresh-start defaults.
+function Reset-ProfileFields {
+    $script:txtVhdPath.Text        = ""
+    $script:txtSize.Text           = "5120"
+    $script:cmbLetter.SelectedIndex = 0
+    $script:txtLabel.Text          = "SecureVault"
+    $script:txtSecondary.Text      = ""
+    $script:chkEncrypt.Checked     = $true
+    $script:chkReadOnly.Checked    = $true
+    $script:chkVSS.Checked         = $true
+    $script:chkCFA.Checked         = $true
+    $script:lstSources.Items.Clear()
+    $script:chkIncremental.Checked = $true
+    $script:txtExclude.Text        = '*.tmp  *.log  ~$*  Thumbs.db'
+    $script:txtWebhook.Text        = ""
+    $script:chkWorm.Checked        = $false
+    $script:numKeep.Value          = 5
+    $script:txtPreScript.Text      = ""
+    $script:txtPostScript.Text     = ""
+    $script:txtPassword.Text       = ""
+    $script:txtPassword2.Text      = ""
+    $script:rdoNew.Checked         = $true
+    Update-VaultMode
 }
 
 # ─── USB AUTO-DETECT (WMI) ────────────────────────────────────────────────────
@@ -1617,9 +1712,11 @@ function Register-BackupTask {
     $existing = Get-AllBackupTasks
     $n        = $existing.Count + 1
     $taskName = "$($script:TaskName)_$n"
+    $profileArg = if ([string]::IsNullOrWhiteSpace($script:CurrentProfile)) { "Default" } else { $script:CurrentProfile }
 
+    # The scheduled task remembers which profile it belongs to
     $action   = New-ScheduledTaskAction -Execute "powershell.exe" `
-                    -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File `"$scriptPath`" -AutoBackup"
+                    -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File `"$scriptPath`" -AutoBackup -ProfileName `"$profileArg`""
     $trigger  = New-ScheduledTaskTrigger -Daily -DaysInterval $IntervalDays -At $RunTime
     $settings = New-ScheduledTaskSettingsSet `
                     -StartWhenAvailable `
@@ -1631,9 +1728,10 @@ function Register-BackupTask {
 
     Register-ScheduledTask -TaskName $taskName `
         -Action $action -Trigger $trigger -Settings $settings `
+        -Description "SecureVault profile: $profileArg" `
         -Principal $principal -Force | Out-Null
 
-    Write-Log "Schedule '$taskName' created — every $IntervalDays day(s) at $RunTime." "OK"
+    Write-Log "Schedule '$taskName' created for profile '$profileArg' — every $IntervalDays day(s) at $RunTime." "OK"
 }
 
 function Remove-BackupTask {
@@ -1688,12 +1786,22 @@ function Update-ScheduleList {
                 default { "Every $days days" }
             }
 
+            # Profile name is stored in the task description at creation time
+            $profileLabel = 'Default'
+            try {
+                if (($task.PSObject.Properties.Match('Description')).Count -gt 0 -and
+                    "$($task.Description)" -match '^SecureVault profile:\s*(.+)$') {
+                    $profileLabel = $Matches[1].Trim()
+                }
+            } catch { }
+
             $next  = if ($info -and $info.NextRunTime -gt [DateTime]::MinValue) {
                          $info.NextRunTime.ToString('MM/dd HH:mm') } else { '—' }
             $last  = if ($info -and $info.LastRunTime -gt [DateTime]::MinValue) {
                          $info.LastRunTime.ToString('MM/dd HH:mm') } else { 'Never' }
 
             $item  = New-Object System.Windows.Forms.ListViewItem($intStr)
+            $item.SubItems.Add($profileLabel)    | Out-Null
             $item.SubItems.Add($time)            | Out-Null
             $item.SubItems.Add($next)            | Out-Null
             $item.SubItems.Add($last)            | Out-Null
@@ -2250,7 +2358,7 @@ $script:lvSchedules.View        = "Details"
 $script:lvSchedules.FullRowSelect = $true
 $script:lvSchedules.GridLines   = $false
 $script:lvSchedules.HeaderStyle = "Nonclickable"
-foreach ($col in @(@("Interval",110),@("Time",60),@("Next Run",110),@("Last Run",110),@("State",90))) {
+foreach ($col in @(@("Interval",100),@("Profile",110),@("Time",60),@("Next Run",100),@("Last Run",100),@("State",90))) {
     $c = New-Object System.Windows.Forms.ColumnHeader
     $c.Text = $col[0]; $c.Width = $col[1]
     $script:lvSchedules.Columns.Add($c) | Out-Null
@@ -3010,35 +3118,65 @@ $btnSecDel.Add_Click({
 $btnNewProfile.Add_Click({
     $name = [Microsoft.VisualBasic.Interaction]::InputBox("Enter a name for the new profile:", "New Profile", "")
     if ([string]::IsNullOrWhiteSpace($name)) { return }
-    Save-Config   # save current state first
+    $name = $name.Trim()
+
+    # Existing name (including Default) → just switch to it, never wipe it
+    $existing = @(Get-Profiles)
+    $match = $null
+    foreach ($p in $existing) { if ($p -eq $name) { $match = $p; break } }
+    if ($match) {
+        if ($match -ne $script:CurrentProfile) {
+            $script:cmbProfile.SelectedItem = $match   # triggers the switch handler
+        } else {
+            Write-Log "Profile '$match' is already active." "INFO"
+        }
+        return
+    }
+
+    # Letters, numbers and underscores map 1:1 to the per-profile file names
+    # (spaces or hyphens would collapse to "_" and could collide with another profile)
+    if ($name -notmatch '^[A-Za-z0-9_]+$') {
+        Show-MessageBox ("Invalid profile name.`n`nUse letters, numbers and underscores only (no spaces or hyphens).", "New Profile") | Out-Null
+        return
+    }
+
+    Save-Config   # save current profile before creating the new one
+    Set-ProfileContext -NewProfile $name
     Save-Profile -ProfileName $name
-    $script:ConfigPath    = Get-ProfileConfigPath -ProfileName $name
-    $script:PwdFile       = Join-Path $env:APPDATA "SecureVaultTool\vaultpwd_$($name -replace '[^A-Za-z0-9_]','_').dat"
-    $script:CurrentProfile = $name
     if ($script:cmbProfile.Items -notcontains $name) {
         $script:cmbProfile.Items.Add($name) | Out-Null
     }
     $script:cmbProfile.SelectedItem = $name
-    # Reset fields for new profile
-    $script:txtVhdPath.Text = ""
-    $script:lstSources.Items.Clear()
+    # New profile starts from clean defaults (nothing inherited from the old one)
+    Reset-ProfileFields
+    Save-Config
+    Update-Dashboard
+    Update-321Status
     Write-Log "Profile '$name' created — configure vault path and sources." "OK"
 })
 
 $script:cmbProfile.Add_SelectedIndexChanged({
-    $profile = $script:cmbProfile.SelectedItem
-    if ($profile -and $profile -ne $script:CurrentProfile) {
+    $selected = $script:cmbProfile.SelectedItem
+    if ($selected -and $selected -ne $script:CurrentProfile) {
         Save-Config   # save current profile before switching
-        $script:CurrentProfile = $profile
-        $script:ConfigPath = Get-ProfileConfigPath -ProfileName $profile
-        $script:PwdFile    = Join-Path $env:APPDATA "SecureVaultTool\vaultpwd_$($profile -replace '[^A-Za-z0-9_]','_').dat"
+        Set-ProfileContext -NewProfile ([string]$selected)
         Load-Config
+        Save-Profile -ProfileName ([string]$selected)   # remember as the active profile
         Update-Dashboard
-        Write-Log "Switched to profile: $profile" "OK"
+        Update-321Status
+        Write-Log "Switched to profile: $selected" "OK"
     }
 })
 
 # ─── Startup log ─────────────────────────────────────────────────────────────
+# Restore the last active profile (falls back to Default on first run)
+$startupProfile = Get-ActiveProfileName
+if ($startupProfile -ne $script:CurrentProfile) {
+    Set-ProfileContext -NewProfile $startupProfile
+}
+if ($script:cmbProfile.Items -contains $startupProfile) {
+    $script:cmbProfile.SelectedItem = $startupProfile
+}
 Load-Config          # restore last-used vault path and settings
 Update-ScheduleList  # populate multi-schedule ListView from Task Scheduler
 
@@ -3073,6 +3211,12 @@ if ($AutoBackup) {
     $logDir = Join-Path $env:APPDATA "SecureVaultTool"
     if (-not (Test-Path $logDir)) { New-Item -ItemType Directory -Path $logDir -Force | Out-Null }
     $script:AutoLogFile = Join-Path $logDir "AutoBackup_$(Get-Date -Format 'yyyyMMdd_HHmmss').log"
+
+    # Select the profile passed by Task Scheduler (-ProfileName).
+    # Legacy tasks without the switch always use the Default profile.
+    if ([string]::IsNullOrWhiteSpace($ProfileName)) { $ProfileName = "Default" }
+    Set-ProfileContext -NewProfile $ProfileName
+    Write-Log "AUTO-BACKUP profile: $($script:CurrentProfile)  |  Config: $($script:ConfigPath)"
 
     # Prune auto-backup logs older than 30 days (now done at startup)
     try {
@@ -3250,6 +3394,7 @@ $form.Add_FormClosed({
 
 # ─── AUTO-LOCK ON CLOSE ──────────────────────────────────────────────────────
 $form.Add_FormClosing({
+    Save-Config   # persist any settings edits before exit
     if (-not $script:VaultMountLetter) { return }   # vault already locked — nothing to do
 
     $msg = "The vault is still OPEN on $($script:VaultMountLetter):\`n`nLock and dismount it before closing?`n`n" +

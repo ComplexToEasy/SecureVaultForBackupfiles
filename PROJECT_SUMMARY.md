@@ -63,12 +63,13 @@ D:\Projects\SecureVaultForBackupfiles\
 
 ### Stored data locations (`%APPDATA%\SecureVaultTool\`)
 
-- `config.json` — vault path, mount letter, backup sources, settings
-- `vaultpwd.dat` — DPAPI-protected saved password (optional)
+- `config.json` — Default profile vault path, mount letter, backup sources, settings (DPAPI-encrypted)
+- `config_<profile>.json` — settings for each named profile (DPAPI-encrypted)
+- `vaultpwd.dat` / `vaultpwd_<profile>.dat` — optional DPAPI-protected saved vault password per profile
 - `backup_history.json` — backup run history
 - `vault_hash.dat` — `.vhd` integrity baseline
-- `profiles.json` — named configuration profiles
-- Scheduled task name: `SecureVaultAutoBackup`
+- `profiles.json` — named profile list and last active profile
+- Scheduled tasks: `SecureVaultAutoBackup_<n>` — each task stores its profile in the description and passes `-AutoBackup -ProfileName "<profile>"` so it loads that profile's config and saved password
 
 ## UI design, colours and branding
 

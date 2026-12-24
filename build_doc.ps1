@@ -445,7 +445,8 @@ $body += Code '%APPDATA%\SecureVaultTool\vault_hash.dat — DPAPI-encrypted'
 # ══════════════════════════════════════════════════════════════════════════════
 $body += PageBreak
 $body += H1 '6. Scheduled / Auto-Backup Mode'
-$body += Body 'SecureVault supports multiple independent backup schedules via Windows Task Scheduler. Each schedule registers a separate task named SecureVaultAutoBackup_N. All auto-backup runs are completely silent — no GUI is shown.'
+$body += Body 'SecureVault supports multiple independent backup schedules via Windows Task Scheduler. Each schedule registers a separate task named SecureVaultAutoBackup_N. The task remembers the profile it was created under and invokes the script with -AutoBackup -ProfileName "<profile>", so each schedule loads its own DPAPI-encrypted config and saved password. All auto-backup runs are completely silent — no GUI is shown.'
+$body += Body 'The schedule list displays a Profile column showing which profile each task will use.'
 
 $body += H2 'Scheduler Configuration'
 $sCols  = @('2268','6804')
@@ -462,7 +463,7 @@ $body  += Table -Rows $sRows -TotalWidth 9072
 $body  += Spacer
 
 $body += H2 'Auto-Backup Execution Sequence'
-$body += Numbered -Text 'Load DPAPI-encrypted config from disk'
+$body += Numbered -Text 'Load DPAPI-encrypted config for the scheduled profile from disk'
 $body += Numbered -Text 'Compute SHA-256 hash of .vhd file and verify against stored baseline — abort if mismatch'
 $body += Numbered -Text 'Mount VHD using diskpart scripting'
 $body += Numbered -Text 'Unlock BitLocker using DPAPI-saved password (no user interaction required)'
@@ -514,7 +515,7 @@ $body += PageBreak
 $body += H1 '8. Additional Features'
 
 $body += H2 'Multi-Profile Support'
-$body += Body 'Multiple named vault profiles can be created (e.g. Work, Personal, ProjectX). Each profile maintains its own DPAPI-encrypted config file and saved password. Switching profiles in the header dropdown saves the current profile first, then loads the new one.'
+$body += Body 'Multiple named vault profiles can be created (e.g. Work, Personal, ProjectX). Each profile maintains its own DPAPI-encrypted config file and saved password; the Default profile keeps the original config.json / vaultpwd.dat files. Switching profiles in the header dropdown saves the current profile first, then loads the new one. New profiles start from clean defaults instead of inheriting the current profile, the last active profile is restored on next launch, and re-entering an existing name in + simply switches to it.'
 $body += Code 'Config per profile: %APPDATA%\SecureVaultTool\config_<ProfileName>.json'
 
 $body += H2 'USB Auto-Detection'
@@ -582,7 +583,8 @@ $body += Body 'Option B (PowerShell direct):'
 $body += Code 'powershell -ExecutionPolicy Bypass -File SecureVaultBackup.ps1'
 $body += Spacer
 $body += Body 'Option C (auto-backup / Task Scheduler mode):'
-$body += Code 'powershell -ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File SecureVaultBackup.ps1 -AutoBackup'
+$body += Code 'powershell -ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File SecureVaultBackup.ps1 -AutoBackup [-ProfileName "Work"]'
+$body += Body 'If -ProfileName is omitted (for example in a legacy scheduled task), the Default profile is used.'
 
 $body += H2 'First-Time Setup Workflow'
 $body += Numbered -Text 'Select "Create New Vault" — choose a .vhd path, size (MB), drive letter, and vault label'
@@ -597,11 +599,13 @@ $body += Numbered -Text '(Optional) Set up a schedule in Section (5) for fully a
 $body += H2 'File Locations'
 $fCols  = @('3500','5572')
 $fRows  = TableHeaderRow -Headers @('File','Purpose') -Widths $fCols
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config.json','All settings — DPAPI-encrypted') -Widths $fCols -Alt $false
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd.dat','Saved vault password — DPAPI-encrypted') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config.json','Default profile settings — DPAPI-encrypted') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config_<profile>.json','Named profile settings — DPAPI-encrypted') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd.dat','Saved vault password (Default profile) — DPAPI-encrypted') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd_<profile>.dat','Saved vault password (named profile) — DPAPI-encrypted') -Widths $fCols -Alt $true
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\backup_history.json','Last 25 backup run records') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vault_hash.dat','VHD integrity hash baseline — DPAPI-encrypted') -Widths $fCols -Alt $true
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\profiles.json','Profile name list') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\profiles.json','Saved profile names and last active profile') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\AutoBackup_*.log','Per-run auto-backup logs (30-day retention)') -Widths $fCols -Alt $true
 $body  += Table -Rows $fRows -TotalWidth 9072
 
