@@ -275,6 +275,14 @@ function Enable-VaultBitLocker {
             -PasswordProtector `
             -UsedSpaceOnly | Out-Null
 
+        # Also add a numerical recovery-password protector so the recovery key can be exported
+        try {
+            Add-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
+            Write-Log "Recovery password protector added." "OK"
+        } catch {
+            Write-Log "Could not add recovery password protector: $_" "WARN"
+        }
+
         Write-Log "BitLocker enabled with AES-256. Encryption running in background." "OK"
         Write-Log "IMPORTANT: Save your recovery key! Use: (Get-BitLockerVolume ${DriveLetter}:).KeyProtector" "WARN"
     }
@@ -491,16 +499,39 @@ function Start-VaultBackup {
 function Export-RecoveryKey {
     param([string]$DriveLetter, [string]$SaveTo)
     try {
+        if (-not (Test-Path $SaveTo)) { New-Item -ItemType Directory -Path $SaveTo -Force | Out-Null }
         $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
-        $key = $vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" }
-        if ($key) {
-            $keyFile = Join-Path $SaveTo "VaultRecoveryKey_$(Get-Date -Format 'yyyyMMdd').txt"
-            "BitLocker Recovery Key for Vault`r`nDate: $(Get-Date)`r`nKey: $($key.RecoveryPassword)" |
-                Set-Content $keyFile -Encoding UTF8
-            Write-Log "Recovery key saved to: $keyFile" "OK"
+        $key = $vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" -and $_.RecoveryPassword } | Select-Object -First 1
+
+        # Vaults created before the protector fix have no RecoveryPassword protector.
+        # Add one now while the volume is unlocked so the export still succeeds.
+        if (-not $key) {
+            try {
+                Add-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
+                $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+                $key = $vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" -and $_.RecoveryPassword } | Select-Object -First 1
+            } catch {
+                Write-Log "Could not create recovery password protector: $_" "WARN"
+            }
         }
+
+        if (-not $key) {
+            Write-Log "Recovery key export failed: no RecoveryPassword protector found on ${DriveLetter}:." "ERR"
+            return $false
+        }
+
+        $keyFile = Join-Path $SaveTo "VaultRecoveryKey_$(Get-Date -Format 'yyyyMMdd').txt"
+        "BitLocker Recovery Key for Vault`r`nDate: $(Get-Date)`r`nKey: $($key.RecoveryPassword)" |
+            Set-Content $keyFile -Encoding UTF8
+        if (-not (Test-Path $keyFile)) {
+            Write-Log "Recovery key export failed: file was not written to $SaveTo" "ERR"
+            return $false
+        }
+        Write-Log "Recovery key saved to: $keyFile" "OK"
+        return $true
     } catch {
         Write-Log "Could not export recovery key: $_" "WARN"
+        return $false
     }
 }
 
@@ -2527,11 +2558,19 @@ $btnCreate.Add_Click({
                     $kDlg = New-Object System.Windows.Forms.FolderBrowserDialog
                     $kDlg.Description = "Select where to save the recovery key (preferably a USB drive)"
                     if ($kDlg.ShowDialog() -eq "OK") {
-                        Export-RecoveryKey -DriveLetter $letter -SaveTo $kDlg.SelectedPath
-                        Show-MessageBox (
-                            "Recovery key saved to:`n$($kDlg.SelectedPath)`n`nStore it safely — offline, away from this PC.",
-                            "Key Exported") | Out-Null
-                        $keyExported = $true
+                        $exported = Export-RecoveryKey -DriveLetter $letter -SaveTo $kDlg.SelectedPath
+                        if ($exported) {
+                            Show-MessageBox (
+                                "Recovery key saved to:`n$($kDlg.SelectedPath)`n`nStore it safely — offline, away from this PC.",
+                                "Key Exported") | Out-Null
+                            $keyExported = $true
+                        } else {
+                            Show-MessageBox (
+                                "Could not save the recovery key to that folder.`n`nChoose another folder (e.g. a USB drive) to try again, or click Cancel to skip.",
+                                "Export Failed",
+                                [System.Windows.Forms.MessageBoxButtons]::OK,
+                                [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                        }
                     }
                 } else {
                     $keyExported = $true  # user accepted the risk
@@ -2819,10 +2858,18 @@ $btnExportKey.Add_Click({
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
     $dlg.Description = "Select folder to save recovery key"
     if ($dlg.ShowDialog() -eq "OK") {
-        Export-RecoveryKey -DriveLetter $script:VaultMountLetter -SaveTo $dlg.SelectedPath
-        Show-MessageBox (
-            "Recovery key saved to:`n$($dlg.SelectedPath)`n`nStore this securely — preferably on a USB drive kept offline.",
-            "Key Saved") | Out-Null
+        $exported = Export-RecoveryKey -DriveLetter $script:VaultMountLetter -SaveTo $dlg.SelectedPath
+        if ($exported) {
+            Show-MessageBox (
+                "Recovery key saved to:`n$($dlg.SelectedPath)`n`nStore this securely — preferably on a USB drive kept offline.",
+                "Key Saved") | Out-Null
+        } else {
+            Show-MessageBox (
+                "Could not export the recovery key.`n`nThe vault must be BitLocker-encrypted and unlocked. Check the activity log for details.",
+                "Export Failed",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        }
     }
 })
 
