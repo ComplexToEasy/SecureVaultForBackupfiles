@@ -1,6 +1,7 @@
 ﻿#Requires -Version 5.1
 <#
-  SecureVault Backup Tool — Documentation Generator
+  SecureVault Backup Tool — Complex To Easy — Documentation Generator
+  Developer: Aarif Rashid
   Creates SecureVault_Documentation.docx from scratch using Word Open XML.
   No Node.js or Python required — pure PowerShell + System.IO.Compression.
 #>
@@ -255,8 +256,12 @@ $body += "</w:p>"
 $body += "<w:p><w:pPr><w:spacing w:before='0' w:after='200'/><w:jc w:val='center'/></w:pPr>"
 $body += (Run -Text 'Complex To Easy' -Bold $true -Color $GOLD -Size 30 -Font 'Calibri')
 $body += "</w:p>"
-$body += "<w:p><w:pPr><w:spacing w:before='0' w:after='240'/><w:jc w:val='center'/></w:pPr>"
+$body += "<w:p><w:pPr><w:spacing w:before='0' w:after='160'/><w:jc w:val='center'/></w:pPr>"
 $body += (Run -Text 'Complete Developer Documentation' -Bold $false -Color $BLUE2 -Size 32 -Font 'Calibri')
+$body += "</w:p>"
+
+$body += "<w:p><w:pPr><w:spacing w:before='0' w:after='200'/><w:jc w:val='center'/></w:pPr>"
+$body += (Run -Text 'Developed by Aarif Rashid' -Bold $true -Color $DGRAY -Size 24 -Font 'Calibri')
 $body += "</w:p>"
 
 $body += "<w:p><w:pPr><w:jc w:val='center'/><w:spacing w:before='0' w:after='120'/></w:pPr>"
@@ -270,6 +275,8 @@ $body += "</w:p>"
 # Key stats table on cover
 $kwCols = @('2268','6804')
 $kwRows  = TableHeaderRow -Headers @('Property','Value') -Widths $kwCols
+$kwRows += TableDataRow -Cells @('Brand','Complex To Easy') -Widths $kwCols -Alt $false
+$kwRows += TableDataRow -Cells @('Developer','Aarif Rashid') -Widths $kwCols -Alt $true
 $kwRows += TableDataRow -Cells @('Language','PowerShell 5.1+') -Widths $kwCols -Alt $false
 $kwRows += TableDataRow -Cells @('Platform','Windows 10 / Windows 11') -Widths $kwCols -Alt $true
 $kwRows += TableDataRow -Cells @('Encryption','BitLocker AES-256') -Widths $kwCols -Alt $false
@@ -899,7 +906,7 @@ $footerXml = @'
       <w:jc w:val="center"/>
       <w:spacing w:before="0" w:after="0"/>
     </w:pPr>
-    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">SecureVault Backup Tool — Complex To Easy    |    Developer Documentation    |    Page </w:t></w:r>
+    <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:t xml:space="preserve">SecureVault Backup Tool — Complex To Easy    |    Developed by Aarif Rashid    |    Page </w:t></w:r>
     <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:fldChar w:fldCharType="begin"/></w:r>
     <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:instrText xml:space="preserve"> PAGE </w:instrText></w:r>
     <w:r><w:rPr><w:sz w:val="18"/><w:color w:val="808080"/></w:rPr><w:fldChar w:fldCharType="separate"/></w:r>
@@ -988,7 +995,8 @@ $coreXml = @"
   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
   <dc:title>SecureVault Backup Tool — Developer Documentation</dc:title>
   <dc:subject>5-Layer Anti-Ransomware Encrypted Offline Backup for Windows</dc:subject>
-  <dc:creator>SecureVault Tool</dc:creator>
+  <dc:creator>Aarif Rashid</dc:creator>
+  <cp:lastModifiedBy>Aarif Rashid</cp:lastModifiedBy>
   <cp:keywords>PowerShell, Backup, BitLocker, Ransomware, VHD, Windows, Security</cp:keywords>
   <dc:description>Complete developer reference for the SecureVault Backup Tool PowerShell application.</dc:description>
   <dcterms:created xsi:type="dcterms:W3CDTF">$(Get-Date -Format 'yyyy-MM-ddTHH:mm:ssZ')</dcterms:created>
@@ -1003,7 +1011,7 @@ $appXml = @'
   <Pages>1</Pages>
   <Words>1</Words>
   <Characters>1</Characters>
-  <Company>SecureVault Tool</Company>
+  <Company>Complex To Easy</Company>
 </Properties>
 '@
 

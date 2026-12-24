@@ -5,6 +5,7 @@
 echo.
 echo  =============================================
 echo   SecureVault Backup Tool - Complex To Easy
+echo   Developed by Aarif Rashid
 echo   Launching...
 echo  =============================================
 echo.

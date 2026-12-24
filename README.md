@@ -1,6 +1,8 @@
 # 🔐 SecureVault Backup Tool — User Guide
 
-**Complex To Easy** · Anti-ransomware encrypted offline vault for Windows
+**Complex To Easy** · Developed by **Aarif Rashid**
+
+**Anti-ransomware encrypted offline vault for Windows**
 
 SecureVault creates an **encrypted virtual drive** (a `.vhd` file), copies your
 important files into it, then **locks and dismounts** the drive so it disappears
@@ -193,6 +195,13 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 
 ---
 
+## Credits
+
+- **Brand:** Complex To Easy
+- **Developer:** Aarif Rashid
+
+---
+
 ## Documentation
 
 - `README.md` — this guide
@@ -204,4 +213,4 @@ To regenerate the Word documentation, run `build_doc.ps1`; it writes
 
 ---
 
-*SecureVault Backup Tool — Complex To Easy. Built for Windows using VHD + BitLocker + Robocopy.*
+*SecureVault Backup Tool — Complex To Easy. Developed by Aarif Rashid. Built for Windows using VHD + BitLocker + Robocopy.*

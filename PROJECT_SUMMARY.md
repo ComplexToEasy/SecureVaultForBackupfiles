@@ -1,6 +1,7 @@
 # SecureVault Backup Tool — Project Summary
 
-**Brand:** Complex To Easy
+**Brand:** Complex To Easy  
+**Developer:** Aarif Rashid
 
 _Last updated: 2026-12-24 (UI polish + branding)_
 
@@ -15,7 +16,7 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~166 KB, 3,280 lines, parses clean)
+├── SecureVaultBackup.ps1          # Main application (~166 KB, 3,296 lines, parses clean)
 ├── Launch_SecureVault.bat         # Launcher — elevates to Admin, starts the GUI (branded banner)
 ├── README.md                      # End-user guide
 ├── SecureVault_Documentation.docx # Generated reference document
@@ -71,19 +72,22 @@ D:\Projects\SecureVaultForBackupfiles\
 
 ## UI design, colours and branding
 
-- **Branding:** `Complex To Easy` appears in the window title bar
-  (`SecureVault Backup Tool — Complex To Easy`), the header lockup (gold, beside the
-  `SECUREVAULT BACKUP` wordmark), the status bar (right side), the tray icon tooltip
-  and context menu, the startup activity log, the launcher banner, the README and
-  the generated Word documentation (cover + footer).
+- **Brand & developer:** `Complex To Easy` and developer `Aarif Rashid` appear in the
+  window title bar (`SecureVault Backup Tool — Complex To Easy`), the header lockup
+  (`SECUREVAULT BACKUP` · `by Complex To Easy` · `• Aarif Rashid, Developer`), the
+  status bar (`Complex To Easy` · `• Aarif Rashid`), the tray icon tooltip and
+  context menu (`About SecureVault Backup`), the startup activity log, the launcher
+  banner, the README, `PROJECT_SUMMARY.md` and the generated Word documentation
+  (cover, stats table, footer, and document properties with creator `Aarif Rashid`).
 - **Palette:** dark navy canvas `#0F111A`, panel `#191D2D`, input `#1E2337`, border
   `#343C5C`, teal accent `#00C8A0`, green `#00D278`, danger `#FF5064`, orange
   `#FFA500`, primary text `#DCE1F0`, muted text `#8B95B8`, brand gold `#F5C551`.
 - **Layout:** 820×756 fixed window; 92 px header with a vector shield/keyhole logo,
-  16 pt teal wordmark, gold brand line, subtitle, live vault-status line, profile
-  selector and admin-status indicator; scrollable card-based content area with
-  1 px outlines around each numbered section (①–⑦); two-row action bar; activity
-  log; 25-run backup history; status bar with brand.
+  16 pt teal wordmark, gold brand line, developer credit, subtitle, live
+  vault-status line, profile selector and admin-status indicator; scrollable
+  card-based content area with 1 px outlines around each numbered section (①–⑦);
+  two-row action bar; activity log; 25-run backup history; status bar with brand
+  and developer credit.
 - **Polish:** emoji glyphs (which rendered as missing-glyph boxes on some Windows
   systems) replaced with text labels and a painted vector logo; dark owner-drawn
   combo boxes; secondary buttons use readable `#DCE1F0` text; long protection
@@ -99,6 +103,6 @@ D:\Projects\SecureVaultForBackupfiles\
   features (scheduling, WORM mode, canary files, webhook alerts, 3-2-1 tracking,
   pre/post scripts, profiles, integrity checks).
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
-  recovery-key fix `59325e3`).
+  recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and
   duplicate script variants; it can be deleted once no longer needed.

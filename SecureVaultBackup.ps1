@@ -1875,8 +1875,10 @@ $lblTitle = New-Label "SECUREVAULT BACKUP" 68 8 260 30 $clrAccent 16 Bold
 $pnlHeader.Controls.Add($lblTitle)
 $lblBrandBy = New-Label "by" 322 18 20 16 $clrMuted 8
 $pnlHeader.Controls.Add($lblBrandBy)
-$lblBrand = New-Label "Complex To Easy" 341 13 200 24 $clrBrand 10.5 Bold
+$lblBrand = New-Label "Complex To Easy" 341 13 124 24 $clrBrand 10.5 Bold
 $pnlHeader.Controls.Add($lblBrand)
+$lblDeveloper = New-Label "•  Aarif Rashid, Developer" 471 18 137 16 $clrMuted 8
+$pnlHeader.Controls.Add($lblDeveloper)
 $lblSub = New-Label "Encrypted Offline Vault · 5-Layer Anti-Ransomware · Windows VHD + BitLocker" 68 40 520 16 $clrMuted 8
 $pnlHeader.Controls.Add($lblSub)
 
@@ -2563,7 +2565,14 @@ $lblStatusBrand = New-Object System.Windows.Forms.ToolStripStatusLabel
 $lblStatusBrand.Text      = "Complex To Easy"
 $lblStatusBrand.ForeColor = $clrBrand
 $lblStatusBrand.Font      = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5, [System.Drawing.FontStyle]::Bold)
+$lblStatusBrand.ToolTipText = "Brand: Complex To Easy"
 $statusBar.Items.Add($lblStatusBrand) | Out-Null
+$lblStatusDev = New-Object System.Windows.Forms.ToolStripStatusLabel
+$lblStatusDev.Text      = "  •  Aarif Rashid"
+$lblStatusDev.ForeColor = $clrMuted
+$lblStatusDev.Font      = New-Object System.Drawing.Font("Segoe UI", 8.5)
+$lblStatusDev.ToolTipText = "Developer: Aarif Rashid"
+$statusBar.Items.Add($lblStatusDev) | Out-Null
 $form.Controls.Add($statusBar)
 
 # Subtle card outlines for a cleaner, structured layout
@@ -3044,7 +3053,7 @@ Update-321Status
 Update-HistoryList
 Update-Dashboard
 Register-UsbWatcher
-Write-Log "SecureVault Backup Tool started. (Complex To Easy)"
+Write-Log "SecureVault Backup Tool started. (Complex To Easy — developed by Aarif Rashid)"
 Write-Log "Workflow: CREATE VAULT → OPEN+BACKUP → LOCK VAULT"
 Write-Log "Locked vault (.vhd file) is invisible to all running processes including ransomware."
 Write-Log "Active protections: BitLocker AES-256 | Read-Only | Shadow Copies | CFA | Secondary Copy"
@@ -3203,13 +3212,20 @@ $menuLockTray.Add_Click({ if ($btnLock) { $btnLock.PerformClick() } })
 $trayMenu.Items.Add($menuLockTray) | Out-Null
 $trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
+$menuAbout = New-Object System.Windows.Forms.ToolStripMenuItem("About SecureVault Backup")
+$menuAbout.Add_Click({
+    Show-MessageBox ("SecureVault Backup Tool`n`nBrand: Complex To Easy`nDeveloper: Aarif Rashid`n`nEncrypted Offline Vault · 5-Layer Anti-Ransomware · Windows VHD + BitLocker", "About SecureVault Backup") | Out-Null
+})
+$trayMenu.Items.Add($menuAbout) | Out-Null
+$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
 $menuExit = New-Object System.Windows.Forms.ToolStripMenuItem("Exit")
 $menuExit.Add_Click({ $form.Close() })
 $trayMenu.Items.Add($menuExit) | Out-Null
 
 $script:trayIcon = New-Object System.Windows.Forms.NotifyIcon
 $script:trayIcon.Icon             = [System.Drawing.SystemIcons]::Shield
-$script:trayIcon.Text             = "SecureVault Backup Tool - Complex To Easy"
+$script:trayIcon.Text             = "SecureVault Backup Tool - Complex To Easy | Aarif Rashid"
 $script:trayIcon.ContextMenuStrip = $trayMenu
 $script:trayIcon.Visible          = $true
 
