@@ -89,14 +89,25 @@ function Write-Log {
 
 # ─── SILENT MODE MESSAGEBOX WRAPPER ─────────────────────────────────────
 function Show-MessageBox {
-    # Wrapper for [System.Windows.Forms.MessageBox]::Show() that respects silent mode
-    # Callers use: Show-MessageBox "text" "caption" $buttons $icon
+    # Wrapper for [System.Windows.Forms.MessageBox]::Show() that respects silent mode.
+    # Preferred call style: Show-MessageBox "text" "caption" $buttons $icon
+    # Legacy style Show-MessageBox ("text", "caption", $buttons, $icon) passes all
+    # values as one array to -Text, so unpack that form here to keep titles, icons
+    # and Yes/No button choices working correctly.
     param(
-        [string]$Text,
+        [object]$Text,
         [string]$Caption = "",
-        $Buttons = [System.Windows.Forms.MessageBoxButtons]::OK,
-        $Icon = [System.Windows.Forms.MessageBoxIcon]::None
+        [System.Windows.Forms.MessageBoxButtons]$Buttons = [System.Windows.Forms.MessageBoxButtons]::OK,
+        [System.Windows.Forms.MessageBoxIcon]$Icon = [System.Windows.Forms.MessageBoxIcon]::None
     )
+    if ($Text -is [System.Collections.IList] -and $Text -isnot [string]) {
+        $parts = @($Text)
+        if ($parts.Count -ge 1) { $Text = $parts[0] }
+        if ($parts.Count -ge 2 -and $null -ne $parts[1]) { $Caption = [string]$parts[1] }
+        if ($parts.Count -ge 3 -and $null -ne $parts[2]) { $Buttons = $parts[2] }
+        if ($parts.Count -ge 4 -and $null -ne $parts[3]) { $Icon = $parts[3] }
+    }
+    $Text = [string]$Text
     if ($script:SilentMode) {
         Write-Log "MSG (silent): [$Caption] $Text" "INFO"
         return [System.Windows.Forms.DialogResult]::OK
@@ -2006,7 +2017,7 @@ function Update-Dashboard {
         $vhdSize = [Math]::Round((Get-Item $vhdPath).Length / 1GB, 2)
         $lastH = Get-BackupHistory | Select-Object -First 1
         $lastStr = if ($lastH -and $lastH.PSObject.Properties.Match('Date').Count) { "$($lastH.Date)" } else { "Never" }
-        $allTasks = Get-AllBackupTasks
+        $allTasks = @(Get-AllBackupTasks)
         $nextRun = "Not scheduled"
         if ($allTasks.Count -gt 0) {
             $nextRun = "$($allTasks.Count) schedule(s)"
@@ -2025,7 +2036,7 @@ function Update-Dashboard {
 
 # ─── SCHEDULER: Register / Remove / Status ───────────────────────────────────
 function Get-AllBackupTasks {
-    return ,@(Get-ScheduledTask -TaskName "$($script:TaskName)_*" -ErrorAction SilentlyContinue)
+    return @(Get-ScheduledTask -TaskName "$($script:TaskName)_*" -ErrorAction SilentlyContinue)
 }
 
 function Register-BackupTask {
@@ -2033,8 +2044,17 @@ function Register-BackupTask {
     $scriptPath = $MyInvocation.ScriptName
     if (-not $scriptPath) { $scriptPath = $PSCommandPath }
 
-    $existing = Get-AllBackupTasks
-    $n        = $existing.Count + 1
+    $existing = @(Get-AllBackupTasks)
+    # Pick the next free suffix so removing _1 never makes a new schedule overwrite _2
+    $maxN = 0
+    $prefix = [regex]::Escape("$($script:TaskName)_")
+    foreach ($t in $existing) {
+        if ([string]$t.TaskName -match ("^" + $prefix + "(\d+)$")) {
+            $num = [int]$Matches[1]
+            if ($num -gt $maxN) { $maxN = $num }
+        }
+    }
+    $n        = $maxN + 1
     $taskName = "$($script:TaskName)_$n"
     $profileArg = if ([string]::IsNullOrWhiteSpace($script:CurrentProfile)) { "Default" } else { $script:CurrentProfile }
 
@@ -2053,7 +2073,7 @@ function Register-BackupTask {
     Register-ScheduledTask -TaskName $taskName `
         -Action $action -Trigger $trigger -Settings $settings `
         -Description "SecureVault profile: $profileArg" `
-        -Principal $principal -Force | Out-Null
+        -Principal $principal | Out-Null
 
     Write-Log "Schedule '$taskName' created for profile '$profileArg' — every $IntervalDays day(s) at $RunTime." "OK"
 }
@@ -2070,7 +2090,7 @@ function Remove-BackupTask {
 
 function Get-BackupTaskStatus {
     try {
-        $tasks = Get-AllBackupTasks
+        $tasks = @(Get-AllBackupTasks)
         if ($tasks.Count -eq 0) { return "No schedules configured" }
         $lines = foreach ($t in $tasks) {
             $info = Get-ScheduledTaskInfo -TaskName $t.TaskName -ErrorAction SilentlyContinue
@@ -2088,9 +2108,9 @@ function Update-ScheduleList {
     if (-not $script:lvSchedules) { return }
     try {
         $script:lvSchedules.Items.Clear()
-        foreach ($task in Get-AllBackupTasks) {
+        foreach ($task in @(Get-AllBackupTasks)) {
             $info  = Get-ScheduledTaskInfo -TaskName $task.TaskName -ErrorAction SilentlyContinue
-            $trig  = $task.Triggers | Select-Object -First 1
+            $trig  = @($task.Triggers) | Select-Object -First 1
 
             # Safe time parse — StartBoundary is ISO 8601, e.g. "2026-04-07T22:00:00"
             $time  = '—'
@@ -2819,9 +2839,12 @@ $btnAddSched.Add_Click({
 
     if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
     $timeStr = $txtT.Text.Trim()
-    if ($timeStr -notmatch '^\d{1,2}:\d{2}$') {
+    if ($timeStr -notmatch '^([01]?\d|2[0-3]):[0-5]\d$') {
         Show-MessageBox ("Enter a valid time in HH:MM  (e.g. 22:00).", "Invalid Time") | Out-Null; return
     }
+    $hh = [int]$timeStr.Split(':')[0]
+    $mm = [int]$timeStr.Split(':')[1]
+    $timeStr = ('{0:D2}:{1:D2}' -f $hh, $mm)
     $days = @(1,2,3,7)[$cmbInt.SelectedIndex]
     Save-Config
     try {
@@ -2831,7 +2854,11 @@ $btnAddSched.Add_Click({
             "Schedule added!`n`nInterval: $($cmbInt.SelectedItem)  at $timeStr`n`nThe vault will open silently, back up, then lock — no action needed.",
             "Schedule Added") | Out-Null
     } catch {
-        Show-MessageBox ("Could not create schedule:`n$_", "Error") | Out-Null
+        $errMsg = $_.Exception.Message
+        if ($errMsg -match 'Access is denied|denied|0x80070005|not authorized|requires elevation') {
+            $errMsg += "`n`nAdministrator rights are required to register a scheduled task.`nClose the app and start it with Launch_SecureVault.bat (runs elevated), then try again."
+        }
+        Show-MessageBox ("Could not create schedule:`n$errMsg", "Error") | Out-Null
     }
 })
 
@@ -3565,12 +3592,7 @@ Write-Log "Active protections: BitLocker AES-256 | Read-Only | Shadow Copies | C
 # ─── AUTO-BACKUP MODE (no GUI — invoked by Task Scheduler) ───────────────────
 if ($AutoBackup) {
     $script:SilentMode = $true
-    # Override MessageBox to be silent - all popups suppressed
-    function global:Show-MessageBox {
-        param($Text, $Caption, $Buttons, $Icon)
-        Write-Log "MSG (silent): [$Caption] $Text" "INFO"
-        return [System.Windows.Forms.DialogResult]::OK
-    }
+    # MessageBox calls are suppressed by Show-MessageBox's silent-mode branch.
     # Create dummy form so GUI checks pass
     $script:form = New-Object System.Windows.Forms.Form
     $script:form.Visible = $false
