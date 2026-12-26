@@ -50,6 +50,7 @@ $script:lblProgress      = $null
 $script:lvHistory        = $null
 $script:UsbWatcher       = $null
 $script:SilentMode        = $false  # Set to $true in AutoBackup mode
+$script:LockInProgress    = $false  # Guard against overlapping LOCK VAULT clicks
 $script:lblDashboard     = $null
 $script:CurrentProfile   = "Default"
 $script:lvSchedules      = $null
@@ -134,6 +135,49 @@ function Test-VaultDiskSpace {
         return $false
     }
 }
+# ─── HELPER: Run a diskpart script and capture its output/exit code ──────────
+function Invoke-DiskpartScript {
+    param([string]$ScriptText)
+    $tmpScript = Join-Path ([System.IO.Path]::GetTempPath()) ("sv_diskpart_" + [guid]::NewGuid().ToString('N') + ".txt")
+    try {
+        $ScriptText | Set-Content -Path $tmpScript -Encoding ASCII
+        $lines = @(& diskpart /s $tmpScript 2>&1 | ForEach-Object { [string]$_ })
+        $code  = $LASTEXITCODE
+        return [PSCustomObject]@{ ExitCode = $code; Output = ($lines -join "`n") }
+    } finally {
+        Remove-Item $tmpScript -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# ─── HELPER: Is this VHD file currently attached as a disk? ──────────────────
+function Test-VaultDiskAttached {
+    param([string]$VhdPath)
+    try {
+        $target = [System.IO.Path]::GetFullPath($VhdPath).TrimEnd('\')
+        foreach ($d in @(Get-Disk -ErrorAction Stop)) {
+            $loc = [string]$d.Location
+            if ([string]::IsNullOrWhiteSpace($loc)) { continue }
+            $locClean = ($loc -replace '^\\\\\?\\', '').TrimEnd('\')
+            if ($locClean -ieq $target) { return $true }
+        }
+        return $false
+    } catch {
+        return $null   # storage cmdlets unavailable — caller falls back to drive-letter check
+    }
+}
+
+# ─── HELPER: Is this drive letter already assigned to any volume? ───────────
+function Test-DriveLetterInUse {
+    param([string]$DriveLetter)
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return $true }
+    $root = "${DriveLetter}:\"
+    if (Test-Path -LiteralPath $root) { return $true }
+    try {
+        if (Get-Volume -DriveLetter $DriveLetter -ErrorAction Stop) { return $true }
+    } catch { }
+    return $false
+}
+
 function New-VaultVHD {
     param(
         [string]$VhdPath,
@@ -142,29 +186,101 @@ function New-VaultVHD {
         [string]$VaultLabel
     )
 
-    Write-Log "Creating VHD at: $VhdPath  (${SizeMB} MB)"
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) {
+        throw "No drive letter selected for the new vault."
+    }
+    $DriveLetter = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+    if ($DriveLetter -notmatch '^[A-Z]$') {
+        throw "Invalid drive letter '$DriveLetter'. Choose a single drive letter (for example V)."
+    }
+    if ([string]::IsNullOrWhiteSpace($VhdPath)) {
+        throw "No vault file path specified."
+    }
+    if ($VhdPath -match '["\r\n]') {
+        throw "Vault path contains characters that are not allowed."
+    }
+    if (Test-Path -LiteralPath $VhdPath) {
+        throw "A file already exists at '$VhdPath'. Choose a different vault path or open the existing vault."
+    }
+    if (Test-DriveLetterInUse -DriveLetter $DriveLetter) {
+        throw "Drive letter ${DriveLetter}: is already in use. Click LOCK VAULT on the open vault first, or choose a different drive letter."
+    }
+
+    # Sanitize the NTFS label for safe diskpart embedding (max 32 chars)
+    $safeLabel = ($VaultLabel -replace '["\r\n]', '').Trim()
+    if ([string]::IsNullOrWhiteSpace($safeLabel)) { $safeLabel = "SecureVault" }
+    if ($safeLabel.Length -gt 32) { $safeLabel = $safeLabel.Substring(0, 32) }
+
+    Write-Log "Creating VHD at: $VhdPath  (${SizeMB} MB) on ${DriveLetter}:"
 
     $dpScript = @"
 create vdisk file="$VhdPath" maximum=$SizeMB type=fixed
 select vdisk file="$VhdPath"
 attach vdisk
 create partition primary
-format fs=ntfs label="$VaultLabel" quick
+format fs=ntfs label="$safeLabel" quick
 assign letter=$DriveLetter
 exit
 "@
 
-    $tmpScript = [System.IO.Path]::GetTempFileName() + ".txt"
-    $dpScript | Set-Content -Path $tmpScript -Encoding ASCII
-
-    $result = & diskpart /s $tmpScript 2>&1
-    Remove-Item $tmpScript -Force -ErrorAction SilentlyContinue
-
-    if ($LASTEXITCODE -ne 0) {
-        throw "diskpart failed: $($result -join ' ')"
+    $res    = Invoke-DiskpartScript -ScriptText $dpScript
+    $output = [string]$res.Output
+    $failed = ($res.ExitCode -ne 0) -or ($output -match 'Virtual Disk Service error|DiskPart has encountered an error|not free to be assigned')
+    $failReason = ""
+    if (-not $failed) {
+        # Confirm Windows actually assigned the drive letter before declaring success
+        $found = $false
+        for ($i = 0; $i -lt 16; $i++) {
+            if (Test-Path -LiteralPath "${DriveLetter}:\") { $found = $true; break }
+            Start-Sleep -Milliseconds 500
+        }
+        if (-not $found) {
+            $failed = $true
+            $failReason = "drive ${DriveLetter}: did not appear after the VHD was created"
+        } else {
+            # Verify the letter points at the volume we just created (not an unrelated volume)
+            try {
+                $vol = Get-Volume -DriveLetter $DriveLetter -ErrorAction Stop
+                $actualLabel = [string]$vol.FileSystemLabel
+                if ($actualLabel -and $actualLabel -ine $safeLabel) {
+                    $failed = $true
+                    $failReason = "drive ${DriveLetter}: was assigned to a different volume (label '$actualLabel')"
+                }
+            } catch { }   # storage cmdlets unavailable — free-letter precheck still applies
+        }
     }
 
-    Write-Log "VHD created and mounted as drive ${DriveLetter}:\"
+    if ($failed) {
+        # Clean up ONLY what this call created — never detach/delete an existing vault
+        $didAttach   = ($output -match 'successfully attached the virtual disk file')
+        $fileCreated = ($output -match 'successfully created the virtual disk file')
+        if ($didAttach) {
+            Write-Log "VHD creation failed — detaching partial vault..." "WARN"
+            try {
+                $null = Invoke-DiskpartScript -ScriptText "select vdisk file=`"$VhdPath`"`ndetach vdisk`nexit`n"
+            } catch { }
+            Start-Sleep -Seconds 1
+        }
+        if ($fileCreated) {
+            try {
+                if (Test-Path -LiteralPath $VhdPath) {
+                    $f = Get-Item -LiteralPath $VhdPath -Force
+                    if ($f.IsReadOnly) { $null = Set-VaultReadOnly -VhdPath $VhdPath -ReadOnly $false }
+                    Remove-Item -LiteralPath $VhdPath -Force -ErrorAction Stop
+                }
+            } catch {
+                Write-Log "Could not delete partial VHD '$VhdPath': $_" "WARN"
+            }
+        }
+        if (-not $failReason) {
+            $errLine = ($output -split "`n" | Where-Object { $_ -match 'Virtual Disk Service error|DiskPart has encountered an error|not free|denied|failed' } | Select-Object -Last 1)
+            if (-not $errLine) { $errLine = "diskpart exit code $($res.ExitCode)" }
+            $failReason = $errLine.Trim()
+        }
+        throw "Vault creation failed: $failReason"
+    }
+
+    Write-Log "VHD created and mounted as drive ${DriveLetter}:\" "OK"
     Start-Sleep -Seconds 2
 }
 
@@ -175,12 +291,16 @@ function Mount-VaultVHD {
         [string]$DriveLetter
     )
 
-    # Auto-clear read-only attribute before mounting (Layer 2 safety)
+    # Auto-clear read-only attribute before mounting (Layer 2 safety).
+    # Uses Set-VaultReadOnly so Controlled Folder Access does not block the change.
     try {
         $item = Get-Item -Path $VhdPath -Force
         if ($item.IsReadOnly) {
-            $item.IsReadOnly = $false
-            Write-Log "Read-only attribute cleared — vault ready to mount."
+            if (Set-VaultReadOnly -VhdPath $VhdPath -ReadOnly $false) {
+                Write-Log "Read-only attribute cleared — vault ready to mount." "OK"
+            } else {
+                Write-Log "Vault file is still READ-ONLY — attach may be limited until the attribute can be cleared." "WARN"
+            }
         }
     } catch {
         Write-Log "Could not check read-only attribute: $_" "WARN"
@@ -194,12 +314,9 @@ select vdisk file="$VhdPath"
 attach vdisk
 exit
 "@
-    $tmp1 = [System.IO.Path]::GetTempFileName() + ".txt"
-    $dpAttach | Set-Content -Path $tmp1 -Encoding ASCII
-    $out1 = (& diskpart /s $tmp1 2>&1) -join ' '
-    Remove-Item $tmp1 -Force -ErrorAction SilentlyContinue
-
-    if ($LASTEXITCODE -ne 0 -and $out1 -notmatch 'already attached') {
+    $r1  = Invoke-DiskpartScript -ScriptText $dpAttach
+    $out1 = $r1.Output
+    if ($r1.ExitCode -ne 0 -and $out1 -notmatch 'already attached') {
         throw "diskpart mount failed: $out1"
     }
     if ($out1 -match 'already attached') {
@@ -213,16 +330,26 @@ select partition 1
 assign letter=$DriveLetter
 exit
 "@
-    $tmp2 = [System.IO.Path]::GetTempFileName() + ".txt"
-    $dpAssign | Set-Content -Path $tmp2 -Encoding ASCII
-    $out2 = (& diskpart /s $tmp2 2>&1) -join ' '
-    Remove-Item $tmp2 -Force -ErrorAction SilentlyContinue
-
-    if ($LASTEXITCODE -ne 0 -and $out2 -notmatch 'already been assigned|parameter is incorrect') {
+    $r2   = Invoke-DiskpartScript -ScriptText $dpAssign
+    $out2 = $r2.Output
+    if ($r2.ExitCode -ne 0 -and $out2 -notmatch 'already been assigned|parameter is incorrect') {
         throw "diskpart assign failed: $out2"
     }
     if ($out2 -match 'already been assigned|parameter is incorrect') {
         Write-Log "Drive letter ${DriveLetter}: already assigned — continuing." "WARN"
+    }
+    if ($out2 -match 'not free to be assigned') {
+        throw "Drive letter ${DriveLetter}: is already in use by another volume. Choose a different letter or close the other volume."
+    }
+
+    # Make sure the drive letter is actually available before continuing
+    $mounted = $false
+    for ($i = 0; $i -lt 10; $i++) {
+        if (Test-Path "${DriveLetter}:\") { $mounted = $true; break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $mounted) {
+        throw "Vault was attached but drive ${DriveLetter}: did not appear. The drive letter may be in use by another volume."
     }
 
     Write-Log "VHD mounted as ${DriveLetter}:\" "OK"
@@ -236,6 +363,14 @@ exit
 function Dismount-VaultVHD {
     param([string]$VhdPath, [string]$DriveLetter = "")
 
+    # Already offline? Then there is nothing to detach (keeps repeat clicks safe).
+    $diskAttached = Test-VaultDiskAttached -VhdPath $VhdPath
+    $letterMounted = if ($DriveLetter) { Test-Path "${DriveLetter}:\" } else { $false }
+    if (($diskAttached -eq $false) -and -not $letterMounted) {
+        Write-Log "Vault is already offline — nothing to detach." "INFO"
+        return
+    }
+
     Write-Log "Locking and dismounting vault..."
 
     # Step 0 — Lock BitLocker BEFORE detaching so the drive re-locks on next attach
@@ -243,33 +378,59 @@ function Dismount-VaultVHD {
         try {
             $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
             if ($vol.LockStatus -eq "Unlocked") {
-                Lock-BitLocker -MountPoint "${DriveLetter}:" -ForceDismount -ErrorAction Stop
-                Write-Log "BitLocker drive ${DriveLetter}: locked." "OK"
+                $locked = $false
+                for ($i = 1; $i -le 3 -and -not $locked; $i++) {
+                    try {
+                        Lock-BitLocker -MountPoint "${DriveLetter}:" -ForceDismount -ErrorAction Stop
+                        $locked = $true
+                        Write-Log "BitLocker drive ${DriveLetter}: locked." "OK"
+                    } catch {
+                        if ($i -lt 3) { Start-Sleep -Seconds 2 }
+                        else { Write-Log "Could not lock BitLocker before dismount (will still detach): $_" "WARN" }
+                    }
+                }
+            } elseif ($vol.LockStatus -eq "Locked") {
+                Write-Log "BitLocker drive ${DriveLetter}: already locked." "INFO"
             }
         } catch {
             Write-Log "Could not lock BitLocker before dismount (will still detach): $_" "WARN"
         }
     }
 
-    $dpScript = @"
+    # Step 1 — Detach the VHD, retrying briefly if Windows is still releasing it
+    $detachOutput = ""
+    $detached = $false
+    for ($attempt = 1; $attempt -le 3 -and -not $detached; $attempt++) {
+        $dpScript = @"
 select vdisk file="$VhdPath"
 detach vdisk
 exit
 "@
-
-    $tmpScript = [System.IO.Path]::GetTempFileName() + ".txt"
-    $dpScript | Set-Content -Path $tmpScript -Encoding ASCII
-    $result = & diskpart /s $tmpScript 2>&1
-    Remove-Item $tmpScript -Force -ErrorAction SilentlyContinue
-
-    if ($LASTEXITCODE -ne 0) {
-        Write-Log "diskpart detach warning: $($result -join ' ')" "WARN"
-    } else {
-        Write-Log "Vault dismounted. The VHD file is now OFFLINE — invisible to running processes." "OK"
-        # Save integrity hash of the locked .vhd file for tamper detection on next open
-        Start-Sleep -Seconds 2
-        try { Save-VhdHash -VhdPath $VhdPath } catch { }
+        $res = Invoke-DiskpartScript -ScriptText $dpScript
+        $detachOutput = $res.Output
+        if ($res.ExitCode -ne 0) {
+            Write-Log "diskpart detach warning (attempt $attempt): $detachOutput" "WARN"
+        }
+        Start-Sleep -Seconds 1
+        $stillDisk = Test-VaultDiskAttached -VhdPath $VhdPath
+        if ($null -ne $stillDisk) {
+            $detached = (-not $stillDisk)
+        } else {
+            $stillLetterCheck = if ($DriveLetter) { Test-Path "${DriveLetter}:\" } else { $false }
+            $detached = (-not $stillLetterCheck)
+        }
+        if (-not $detached -and $attempt -lt 3) { Start-Sleep -Seconds 2 }
     }
+
+    if (-not $detached) {
+        Write-Log "Dismount failed — the vault disk is still attached: $detachOutput" "ERR"
+        throw "Could not dismount the vault — it is still attached or in use.`n`nClose any open files, Explorer windows or programs using ${DriveLetter}: and click LOCK VAULT again."
+    }
+
+    Write-Log "Vault dismounted. The VHD file is now OFFLINE — invisible to running processes." "OK"
+    # Save integrity hash of the locked .vhd file for tamper detection on next open
+    Start-Sleep -Seconds 2
+    try { Save-VhdHash -VhdPath $VhdPath } catch { }
 }
 
 # ─── CORE: Encrypt VHD with BitLocker ────────────────────────────────────────
@@ -300,9 +461,11 @@ function Enable-VaultBitLocker {
 
         Write-Log "BitLocker enabled with AES-256. Encryption running in background." "OK"
         Write-Log "IMPORTANT: Save your recovery key! Use: (Get-BitLockerVolume ${DriveLetter}:).KeyProtector" "WARN"
+        return $true
     }
     catch {
-        Write-Log "BitLocker failed: $_ — vault still created (no encryption). Consider enabling manually." "WARN"
+        Write-Log "BitLocker failed: $_ — vault created WITHOUT encryption. Enable BitLocker manually or recreate the vault." "WARN"
+        return $false
     }
 }
 
@@ -933,36 +1096,91 @@ function Load-Config {
     }
 }
 
+# ─── HELPER: Allow SecureVault host through Controlled Folder Access ─────────
+function Grant-CFAHostAccess {
+    param([string]$ExePath = "")
+    try {
+        $mp = Get-MpPreference -ErrorAction Stop
+        if ([int]$mp.EnableControlledFolderAccess -eq 0) { return $false }
+        if ([string]::IsNullOrWhiteSpace($ExePath)) {
+            try { $ExePath = (Get-Process -Id $PID).Path } catch { $ExePath = $null }
+        }
+        if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
+        $allowed = @($mp.ControlledFolderAccessAllowedApplications)
+        if ($allowed -contains $ExePath) { return $false }
+        Add-MpPreference -ControlledFolderAccessAllowedApplications $ExePath -ErrorAction Stop
+        Write-Log "CFA: SecureVault host allowed ($ExePath) so vault lock/open can still set file attributes." "INFO"
+        return $true
+    } catch {
+        Write-Log "CFA: could not allow SecureVault host through CFA: $_" "WARN"
+        return $false
+    }
+}
+
 # ─── PROTECTION LAYER 2: Read-Only attribute ─────────────────────────────────
 function Set-VaultReadOnly {
     param([string]$VhdPath, [bool]$ReadOnly)
     $state    = if ($ReadOnly) { "READ-ONLY — ransomware resistant" } else { "writable — ready for backup" }
     $attribOp = if ($ReadOnly) { "+R" } else { "-R" }
 
+    # Already in the desired state — nothing to change
+    try {
+        $cur = Get-Item -LiteralPath $VhdPath -Force -ErrorAction Stop
+        if ([bool]$cur.IsReadOnly -eq $ReadOnly) {
+            Write-Log "Vault file attribute: $state" "OK"
+            return $true
+        }
+    } catch {
+        Write-Log "Could not inspect vault file attribute: $_" "WARN"
+        return $false
+    }
+
+    $lastErr  = ""
+    $cfaTried = $false
     for ($i = 1; $i -le 5; $i++) {
+        $waitedForCfa = $false
+
         # Primary: Set-ItemProperty (same as FileInfo.IsReadOnly)
         try {
-            Set-ItemProperty -Path $VhdPath -Name IsReadOnly -Value $ReadOnly -ErrorAction Stop
-            Write-Log "Vault file attribute: $state" "OK"
-            return
-        } catch { }
+            Set-ItemProperty -LiteralPath $VhdPath -Name IsReadOnly -Value $ReadOnly -ErrorAction Stop
+        } catch { $lastErr = $_.Exception.Message }
 
-        # Fallback: attrib.exe (direct Win32 SetFileAttributesW, separate process token)
-        $null = & cmd /c "attrib $attribOp `"$VhdPath`"" 2>&1
-        if ($LASTEXITCODE -eq 0) {
+        # Verify the attribute REALLY changed (CFA/AV can silently ignore writes)
+        $isSet = $false
+        try { $isSet = ([bool](Get-Item -LiteralPath $VhdPath -Force -ErrorAction Stop).IsReadOnly -eq $ReadOnly) } catch { $lastErr = $_.Exception.Message }
+        if ($isSet) {
             Write-Log "Vault file attribute: $state" "OK"
-            return
+            return $true
         }
 
-        if ($i -lt 5) {
+        # Fallback: attrib.exe (direct Win32 SetFileAttributesW, separate process)
+        $null = & cmd /c "attrib $attribOp `"$VhdPath`"" 2>&1
+        try { $isSet = ([bool](Get-Item -LiteralPath $VhdPath -Force -ErrorAction Stop).IsReadOnly -eq $ReadOnly) } catch { $lastErr = $_.Exception.Message }
+        if ($isSet) {
+            Write-Log "Vault file attribute: $state" "OK"
+            return $true
+        }
+        if (-not $lastErr) { $lastErr = "file attribute did not change — antivirus/Controlled Folder Access may be blocking it" }
+
+        # If CFA is blocking the app's own write, allow the SecureVault host and retry
+        if (-not $cfaTried) {
+            $cfaTried = $true
+            if (Grant-CFAHostAccess) {
+                Write-Log "Waiting for Controlled Folder Access to apply the SecureVault host exception..." "INFO"
+                Start-Sleep -Seconds 5
+                $waitedForCfa = $true
+            }
+        }
+
+        if ($i -lt 5 -and -not $waitedForCfa) {
             # Graduated back-off: 2 s, 3 s, 5 s, 8 s between retries
             $wait = @(2, 3, 5, 8)[$i - 1]
-            Write-Log "Retrying read-only set (attempt $i of 5) — waiting ${wait}s for Windows to release file handle..." "WARN"
+            Write-Log "Retrying file attribute change (attempt $i of 5) — waiting ${wait}s..." "WARN"
             Start-Sleep -Seconds $wait
-        } else {
-            Write-Log "Could not set read-only attribute after 5 attempts — VHD is still protected by BitLocker." "WARN"
         }
     }
+    Write-Log "Could not set vault file attribute to '$state' after 5 attempts: $lastErr" "WARN"
+    return $false
 }
 
 # ─── PROTECTION LAYER 3: Shadow Copies (VSS) ─────────────────────────────────
@@ -978,11 +1196,14 @@ function Enable-ShadowCopy {
         $result = $class.Create("$drive\", "ClientAccessible")
         if ($result.ReturnValue -eq 0) {
             Write-Log "VSS snapshot created on ${drive} — use Previous Versions to restore." "OK"
+            return $true
         } else {
-            Write-Log "VSS snapshot queued (return code $($result.ReturnValue))." "OK"
+            Write-Log "VSS snapshot failed (return code $($result.ReturnValue))." "WARN"
+            return $false
         }
     } catch {
         Write-Log "Shadow Copy: $_" "WARN"
+        return $false
     }
 }
 
@@ -991,9 +1212,11 @@ function Enable-CFA {
     param([string]$VaultFolder)
     try {
         Write-Log "Enabling Controlled Folder Access for: $VaultFolder ..."
-        Set-MpPreference -EnableControlledFolderAccess Enabled
-        Add-MpPreference -ControlledFolderAccessProtectedFolders $VaultFolder
+        Set-MpPreference -EnableControlledFolderAccess Enabled -ErrorAction Stop
+        Add-MpPreference -ControlledFolderAccessProtectedFolders $VaultFolder -ErrorAction Stop
         Write-Log "CFA ON — Windows Defender now blocks unauthorised writes to '$VaultFolder'." "OK"
+        # Allow the app host so SecureVault itself can still set/clear the read-only attribute on lock/open
+        $null = Grant-CFAHostAccess
     } catch {
         Write-Log "CFA: $_" "WARN"
     }
@@ -1009,10 +1232,12 @@ function Copy-VaultToSecondary {
         $fileName = Split-Path $VhdPath -Leaf
         $destFile = Join-Path $Destination $fileName
         Write-Log "Copying vault to secondary location: $destFile"
-        Copy-Item -Path $VhdPath -Destination $destFile -Force
+        Copy-Item -Path $VhdPath -Destination $destFile -Force -ErrorAction Stop
         Write-Log "Secondary copy complete — $destFile" "OK"
+        return $true
     } catch {
         Write-Log "Secondary copy failed: $_" "WARN"
+        return $false
     }
 }
 
@@ -1764,12 +1989,22 @@ function Set-WormMode {
         $acl = Get-Acl $FolderPath
         if ($Enable) {
             $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
+            $already = $acl.Access | Where-Object {
+                $_.AccessControlType -eq "Deny" -and
+                ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Delete) -and
+                (try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $sid.Value } catch { $false })
+            }
+            if ($already) {
+                Write-Log "WORM mode already ON — '$FolderPath' is deny-delete." "INFO"
+                return $true
+            }
             $rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
                         $sid, "Delete,DeleteSubdirectoriesAndFiles",
                         "ContainerInherit,ObjectInherit", "None", "Deny")
             $acl.AddAccessRule($rule)
             Set-Acl $FolderPath $acl
             Write-Log "WORM mode ON — '$FolderPath' is now deny-delete." "OK"
+            return $true
         } else {
             $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
             # Remove only the specific deny rule SecureVault added — do not touch unrelated deny ACEs
@@ -1780,10 +2015,87 @@ function Set-WormMode {
             } | ForEach-Object { $acl.RemoveAccessRule($_) | Out-Null }
             Set-Acl $FolderPath $acl
             Write-Log "WORM mode OFF — '$FolderPath' delete access restored." "OK"
+            return $true
         }
     } catch {
         Write-Log "WORM mode error: $_" "WARN"
+        return $false
     }
+}
+
+# ─── WORM MODE: apply/remove deny-delete on every Backup_* folder ────────────
+function Set-VaultWormProtection {
+    param([string]$DriveLetter, [bool]$Enable)
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return $false }
+    $root = "${DriveLetter}:\"
+    if (-not (Test-Path -LiteralPath $root)) {
+        Write-Log "WORM mode: drive ${DriveLetter}: is not mounted — skipped." "WARN"
+        return $false
+    }
+    $folders = @(Get-ChildItem -LiteralPath $root -Directory -ErrorAction SilentlyContinue |
+                 Where-Object { $_.Name -like 'Backup_*' })
+    if ($folders.Count -eq 0) { return $true }
+    $allOk = $true
+    foreach ($f in $folders) {
+        if (-not (Set-WormMode -FolderPath $f.FullName -Enable $Enable)) { $allOk = $false }
+    }
+    if ($allOk) {
+        $state = if ($Enable) { "ON" } else { "OFF" }
+        Write-Log "WORM mode $state for $($folders.Count) backup folder(s) on ${DriveLetter}:." "OK"
+    }
+    return $allOk
+}
+
+# ─── SHARED LOCK SEQUENCE (used by LOCK VAULT, auto-backup and close) ────────
+function Lock-VaultVHD {
+    param(
+        [Parameter(Mandatory = $true)][string]$VhdPath,
+        [string]$DriveLetter = "",
+        [bool]$ApplyReadOnly = $false,
+        [bool]$ApplyVSS = $false,
+        [string]$SecondaryPath = "",
+        [bool]$ApplyWorm = $false
+    )
+
+    $warnings = New-Object System.Collections.Generic.List[string]
+    $letter = if ($DriveLetter) { $DriveLetter } elseif ($script:VaultMountLetter) { $script:VaultMountLetter } else { "" }
+
+    # WORM deny-delete MUST be applied while the vault is still mounted (before BitLocker lock/detach)
+    if ($ApplyWorm -and $letter) {
+        try {
+            if (-not (Set-VaultWormProtection -DriveLetter $letter -Enable $true)) {
+                $warnings.Add("WORM deny-delete could not be applied to every backup folder.")
+            }
+        } catch {
+            $warnings.Add("WORM deny-delete failed: $($_.Exception.Message)")
+            Write-Log "WORM mode error: $_" "WARN"
+        }
+    }
+
+    # Dismount throws if the VHD is still attached — only continue after confirmed detach
+    Dismount-VaultVHD -VhdPath $VhdPath -DriveLetter $letter
+
+    if ($script:VaultMountLetter -and (-not $letter -or $script:VaultMountLetter -eq $letter)) {
+        $script:VaultMountLetter = $null
+    }
+
+    if ($ApplyReadOnly) {
+        if (-not (Set-VaultReadOnly -VhdPath $VhdPath -ReadOnly $true)) {
+            $warnings.Add("The vault is offline, but the read-only attribute could not be set (Controlled Folder Access or antivirus may be blocking it).")
+        }
+    }
+    if ($ApplyVSS) {
+        if (-not (Enable-ShadowCopy -VhdPath $VhdPath)) {
+            $warnings.Add("Shadow Copy (VSS) snapshot could not be created.")
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SecondaryPath)) {
+        if (-not (Copy-VaultToSecondary -VhdPath $VhdPath -Destination $SecondaryPath)) {
+            $warnings.Add("Secondary vault copy failed: $SecondaryPath")
+        }
+    }
+
+    return [PSCustomObject]@{ Warnings = @($warnings.ToArray()) }
 }
 
 # ─── WEBHOOK / EMAIL ALERT ─────────────────────────────────────────────────────
@@ -3130,48 +3442,54 @@ $btnCreate.Add_Click({
     $btnCreate.Enabled      = $false
     $script:lblStatus.Text  = "Creating vault..."
 
+    $encryptionFailed = $false
     try {
         New-VaultVHD -VhdPath $vhdPath -SizeMB $sizeMB -DriveLetter $letter -VaultLabel $label
         $script:VaultVhdPath     = $vhdPath
         $script:VaultMountLetter = $letter
 
         if ($script:chkEncrypt.Checked) {
-            Enable-VaultBitLocker -DriveLetter $letter -Password $script:txtPassword.Text
-            Save-VaultPassword -PlainPassword $script:txtPassword.Text
+            $encrypted = Enable-VaultBitLocker -DriveLetter $letter -Password $script:txtPassword.Text
+            if ($encrypted) {
+                Save-VaultPassword -PlainPassword $script:txtPassword.Text
 
-            # Force recovery key export — vault is inaccessible without it if password is lost
-            $keyExported = $false
-            while (-not $keyExported) {
-                $r = Show-MessageBox (
-                    "IMPORTANT: Export your BitLocker recovery key NOW.`n`n" +
-                    "If you ever forget your password, this key is the ONLY way to recover your vault.`n`n" +
-                    "Click OK to choose a folder to save the key (e.g. a USB drive).`n" +
-                    "Click Cancel to skip — you accept the risk of permanent data loss.",
-                    "Export Recovery Key — Required",
-                    [System.Windows.Forms.MessageBoxButtons]::OKCancel,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning)
-                if ($r -eq [System.Windows.Forms.DialogResult]::OK) {
-                    $kDlg = New-Object System.Windows.Forms.FolderBrowserDialog
-                    $kDlg.Description = "Select where to save the recovery key (preferably a USB drive)"
-                    if ($kDlg.ShowDialog() -eq "OK") {
-                        $exported = Export-RecoveryKey -DriveLetter $letter -SaveTo $kDlg.SelectedPath
-                        if ($exported) {
-                            Show-MessageBox (
-                                "Recovery key saved to:`n$($kDlg.SelectedPath)`n`nStore it safely — offline, away from this PC.",
-                                "Key Exported") | Out-Null
-                            $keyExported = $true
-                        } else {
-                            Show-MessageBox (
-                                "Could not save the recovery key to that folder.`n`nChoose another folder (e.g. a USB drive) to try again, or click Cancel to skip.",
-                                "Export Failed",
-                                [System.Windows.Forms.MessageBoxButtons]::OK,
-                                [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                # Force recovery key export — vault is inaccessible without it if password is lost
+                $keyExported = $false
+                while (-not $keyExported) {
+                    $r = Show-MessageBox (
+                        "IMPORTANT: Export your BitLocker recovery key NOW.`n`n" +
+                        "If you ever forget your password, this key is the ONLY way to recover your vault.`n`n" +
+                        "Click OK to choose a folder to save the key (e.g. a USB drive).`n" +
+                        "Click Cancel to skip — you accept the risk of permanent data loss.",
+                        "Export Recovery Key — Required",
+                        [System.Windows.Forms.MessageBoxButtons]::OKCancel,
+                        [System.Windows.Forms.MessageBoxIcon]::Warning)
+                    if ($r -eq [System.Windows.Forms.DialogResult]::OK) {
+                        $kDlg = New-Object System.Windows.Forms.FolderBrowserDialog
+                        $kDlg.Description = "Select where to save the recovery key (preferably a USB drive)"
+                        if ($kDlg.ShowDialog() -eq "OK") {
+                            $exported = Export-RecoveryKey -DriveLetter $letter -SaveTo $kDlg.SelectedPath
+                            if ($exported) {
+                                Show-MessageBox (
+                                    "Recovery key saved to:`n$($kDlg.SelectedPath)`n`nStore it safely — offline, away from this PC.",
+                                    "Key Exported") | Out-Null
+                                $keyExported = $true
+                            } else {
+                                Show-MessageBox (
+                                    "Could not save the recovery key to that folder.`n`nChoose another folder (e.g. a USB drive) to try again, or click Cancel to skip.",
+                                    "Export Failed",
+                                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                                    [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+                            }
                         }
+                    } else {
+                        $keyExported = $true  # user accepted the risk
+                        Write-Log "WARNING: Recovery key NOT exported — vault may be unrecoverable if password is lost!" "WARN"
                     }
-                } else {
-                    $keyExported = $true  # user accepted the risk
-                    Write-Log "WARNING: Recovery key NOT exported — vault may be unrecoverable if password is lost!" "WARN"
                 }
+            } else {
+                $encryptionFailed = $true
+                Write-Log "WARNING: Vault was created WITHOUT encryption (BitLocker failed)." "WARN"
             }
         }
 
@@ -3182,14 +3500,26 @@ $btnCreate.Add_Click({
 
         Save-Config   # remember this vault for next session
 
-        $script:lblStatus.Text      = "Vault created and OPEN on ${letter}:\"
-        $script:lblStatus.ForeColor = $clrOrange
-        Show-MessageBox (
-            "Vault created successfully!`n`nDrive ${letter}:\ is now open.`nRun OPEN+BACKUP to copy files, then LOCK VAULT when done.",
-            "Vault Created") | Out-Null
+        if ($encryptionFailed) {
+            $script:lblStatus.Text      = "Vault created and OPEN on ${letter}:\ — NOT encrypted (BitLocker failed)"
+            $script:lblStatus.ForeColor = $clrAccent2
+            Show-MessageBox (
+                "Vault created, but BitLocker encryption could NOT be enabled.`n`nDrive ${letter}:\ is open WITHOUT encryption.`n`nSee the log for the BitLocker error. Lock the vault or enable encryption manually before storing sensitive data.",
+                "Vault Created — Encryption Failed",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        } else {
+            $script:lblStatus.Text      = "Vault created and OPEN on ${letter}:\"
+            $script:lblStatus.ForeColor = $clrOrange
+            Show-MessageBox (
+                "Vault created successfully!`n`nDrive ${letter}:\ is now open.`nRun OPEN+BACKUP to copy files, then LOCK VAULT when done.",
+                "Vault Created") | Out-Null
+        }
     }
     catch {
         Write-Log "ERROR: $_" "ERR"
+        $script:lblStatus.Text      = "Vault creation failed — see log"
+        $script:lblStatus.ForeColor = $clrAccent2
         Show-MessageBox ("Error creating vault:`n$_", "Error") | Out-Null
     }
     finally {
@@ -3259,6 +3589,9 @@ $btnOpenBack.Add_Click({
 
         $script:VaultVhdPath     = $vhdPath
         $script:VaultMountLetter = $letter
+
+        # Lift WORM deny-delete while the vault is mounted for this backup (mirror/prune need delete rights)
+        try { $null = Set-VaultWormProtection -DriveLetter $letter -Enable $false } catch { Write-Log "Could not lift WORM mode: $_" "WARN" }
 
         $sources = @($script:lstSources.Items)
 
@@ -3330,6 +3663,10 @@ $btnOpenBack.Add_Click({
         Show-MessageBox ("Backup error:`n$_", "Error") | Out-Null
     }
     finally {
+        # Re-arm WORM deny-delete as soon as the backup run ends (if enabled and the vault is still mounted)
+        if ($script:chkWorm.Checked -and (Test-Path -LiteralPath "${letter}:\")) {
+            try { $null = Set-VaultWormProtection -DriveLetter $letter -Enable $true } catch { }
+        }
         $btnOpenBack.Enabled = $true
         $script:BackupInProgress = $false
     }
@@ -3337,6 +3674,7 @@ $btnOpenBack.Add_Click({
 
 # ─── LOCK VAULT ──────────────────────────────────────────────────────────────
 $btnLock.Add_Click({
+    if ($script:LockInProgress) { return }
     $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
 
     if ([string]::IsNullOrWhiteSpace($vhdPath)) {
@@ -3347,48 +3685,53 @@ $btnLock.Add_Click({
         Show-MessageBox ("No active vault found.", "Nothing to Lock") | Out-Null; return
     }
 
+    $script:LockInProgress = $true
+    $btnLock.Enabled = $false
+    $script:lblStatus.Text = "Locking vault..."
     try {
-        # Step 1 — dismount (pass drive letter so BitLocker is locked first)
         $driveLetter = if ($script:VaultMountLetter) { $script:VaultMountLetter } else { $script:cmbLetter.SelectedItem.ToString() }
-        Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $driveLetter
-        $script:VaultMountLetter = $null
+        $secPath     = $script:txtSecondary.Text.Trim()
 
-        # Step 2 — Layer 2: Read-Only
-        if ($script:chkReadOnly.Checked) {
-            Set-VaultReadOnly -VhdPath $vhdPath -ReadOnly $true
+        $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $driveLetter `
+                    -ApplyReadOnly ([bool]$script:chkReadOnly.Checked) `
+                    -ApplyVSS ([bool]$script:chkVSS.Checked) `
+                    -SecondaryPath $secPath `
+                    -ApplyWorm ([bool]$script:chkWorm.Checked)
+
+        $warnings = @($lockRes.Warnings)
+        if ($warnings.Count -gt 0) {
+            $script:lblStatus.Text      = "Vault LOCKED and OFFLINE — warnings reported (see log)"
+            $script:lblStatus.ForeColor = $clrOrange
+            Update-Dashboard
+            Show-BalloonTip "Vault Locked with Warnings" "Vault is offline, but one or more protection layers warned." "Warning"
+            Write-Log ("Lock completed with warnings: " + ($warnings -join " | ")) "WARN"
+            Show-MessageBox (
+                "Vault locked and offline, but some protection layers reported warnings:`n`n - " +
+                ($warnings -join "`n - ") +
+                "`n`nSee the log for details.",
+                "Vault Locked — Warnings",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        } else {
+            $script:lblStatus.Text      = "Vault LOCKED and OFFLINE — all protection layers active"
+            $script:lblStatus.ForeColor = $clrGreen
+            Update-Dashboard
+            Show-BalloonTip "Vault Locked" "Your vault is offline and protected." "Info"
+            Show-MessageBox (
+                "Vault locked!`n`nThe VHD is now OFFLINE.`nNo running process, malware, or ransomware can access it.",
+                "Vault Locked") | Out-Null
         }
-
-        # Step 3 — Layer 3: Shadow Copy snapshot
-        if ($script:chkVSS.Checked) {
-            Enable-ShadowCopy -VhdPath $vhdPath
-        }
-
-        # Step 4 — Layer 5: Secondary copy
-        $secPath = $script:txtSecondary.Text.Trim()
-        if (-not [string]::IsNullOrWhiteSpace($secPath)) {
-            Copy-VaultToSecondary -VhdPath $vhdPath -Destination $secPath
-        }
-
-        # WORM mode — deny-delete on all backup folders
-        if ($script:chkWorm.Checked -and $script:VaultMountLetter) {
-            try {
-                $wormDrive = "${driveLetter}:\"
-                Get-ChildItem $wormDrive -Directory -Filter "Backup_*" -ErrorAction SilentlyContinue |
-                    ForEach-Object { Set-WormMode -FolderPath $_.FullName -Enable $true }
-            } catch { }
-        }
-
-        $script:lblStatus.Text      = "Vault LOCKED and OFFLINE — all protection layers active"
-        $script:lblStatus.ForeColor = $clrGreen
-        Update-Dashboard
-        Show-BalloonTip "Vault Locked" "Your vault is offline and protected." "Info"
-        Show-MessageBox (
-            "Vault locked!`n`nThe VHD is now OFFLINE.`nNo running process, malware, or ransomware can access it.",
-            "Vault Locked") | Out-Null
     }
     catch {
         Write-Log "ERROR: $_" "ERR"
+        $script:lblStatus.Text      = "Lock failed — vault may still be mounted"
+        $script:lblStatus.ForeColor = $clrAccent2
+        Update-Dashboard
         Show-MessageBox ("Lock error:`n$_", "Error") | Out-Null
+    }
+    finally {
+        $script:LockInProgress = $false
+        $btnLock.Enabled = $true
     }
 })
 
