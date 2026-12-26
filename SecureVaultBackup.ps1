@@ -2815,7 +2815,6 @@ $btnOpenBack.Add_Click({
     if ($script:BackupInProgress) {
         Show-MessageBox ("A backup is already in progress.", "Busy") | Out-Null; return
     }
-    $script:BackupInProgress = $true
     $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
     $letter  = $script:cmbLetter.SelectedItem.ToString()
 
@@ -2832,6 +2831,9 @@ $btnOpenBack.Add_Click({
             "Add at least one source folder or file to backup.", "No Sources") | Out-Null; return
     }
 
+    # Only mark busy after validation passes — every path from here is wrapped
+    # in try/finally, so the Busy flag can never be left stuck by an early return.
+    $script:BackupInProgress = $true
     $btnOpenBack.Enabled    = $false
     $script:lblStatus.Text  = "Mounting and backing up..."
 
