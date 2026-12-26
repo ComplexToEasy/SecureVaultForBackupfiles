@@ -56,8 +56,17 @@ automatically and opens the SecureVault window.
 - **Add Folder** — whole directories (Documents, Desktop, project folders, …)
 - **Add File** — individual files
 - **Remove** — drop the selected source
-- Optional: **exclude patterns** (one per line, e.g. `*.tmp`, `*.log`, `node_modules`)
+- Optional: **Exclude rules** — skip files or folders inside your sources (for example `node_modules`, `.bin`, `dist`, `*.log`). See below for rule syntax.
 - Optional: **Keep version history** — saves changed/deleted files before they are overwritten, enabling point-in-time restore
+
+**Exclude rules** are entered one per line (spaces or commas also work):
+
+- **Name or wildcard** — `*.tmp`, `*.log`, `~$*`, `Thumbs.db`, `node_modules`, `.bin`, `dist`. Matches any file or folder with that name at any depth inside every source.
+- **Source-relative path** — `src\generated` skips that folder and everything under it inside each source. Quote paths containing spaces, e.g. `"src\my folder"`.
+- Rules are saved per profile and applied to **OPEN+BACKUP**, scheduled auto-backup, **Suggest Vault Size**, and the pre-backup space check.
+- When a rule is added, previously mirrored copies of that file/folder are removed from `Backup_Current` on the next backup, and excluded files are not saved in version snapshots. Removing a rule later lets matching source files be copied again on the next backup.
+- Absolute paths (`C:\...`, `\\server\...`) and `..` traversal are rejected and logged.
+- Default rules: `*.tmp  *.log  ~$*  Thumbs.db`.
 
 ### 5. Create the Vault
 Click **CREATE VAULT**. SecureVault creates the `.vhd`, mounts it temporarily on
@@ -197,6 +206,7 @@ Scheduled backups remember the profile they were created under (shown in the
 | Can't open vault after reboot | Use **OPEN VAULT** — it remounts the `.vhd` |
 | VHD integrity alert on open | The `.vhd` changed while locked; investigate before continuing (a shadow copy may help roll back) |
 | Scheduled backup didn't run | Check the `AutoBackup_*.log` files and the `SecureVaultAutoBackup` entry in Task Scheduler |
+| Backup is too large (e.g. project folders) | Add `node_modules`, `.bin`, `dist`, etc. to **Exclude rules**; the next backup removes them from `Backup_Current` and size suggestions account for them |
 
 ---
 

@@ -40,8 +40,8 @@ D:\Projects\SecureVaultForBackupfiles\
 1. **Create vault** — checks disk space, creates a `.vhd` via diskpart, initializes and
    mounts it on the chosen drive letter, optionally enables BitLocker.
 2. **Open + Backup** — mounts/unlocks the vault, runs the VHD integrity-hash check and
-   network-isolation warning, copies each configured source into a timestamped backup
-   folder using Robocopy, records history.
+   network-isolation warning, copies each configured source into the backup mirror
+   using Robocopy while honoring exclude rules, records history.
 3. **Lock vault** — flushes, dismounts, marks the `.vhd` read-only, stores/refreshes the
    integrity baseline.
 4. **Restore** — built-in restore dialog to pick a backup point and target location.
@@ -54,6 +54,7 @@ D:\Projects\SecureVaultForBackupfiles\
 | Vault lifecycle | `New-VaultVHD`, `Mount-VaultVHD`, `Dismount-VaultVHD`, `Test-VaultDiskSpace`, `Test-VaultSpace`, `Get-VaultSizeSuggestion` |
 | Encryption | `Enable-VaultBitLocker`, `Unlock-VaultBitLocker`, `Export-RecoveryKey`, `Change-VaultPassword`, `Test-PasswordStrength` |
 | Backup engine | `Start-VaultBackup`, `Add-BackupHistory`, `Get-BackupHistory`, `New-BackupReport` |
+| Exclude rules | `ConvertTo-ExcludeRules` parses per-profile text (newline/space/comma separated, quoted paths, rejects absolute/`..`); `Test-PathExcluded` matches file/folder names at any depth (`*.log`, `node_modules`, `.bin`) or source-relative paths (`src\generated`); `Get-SourceSizeBytes` powers `Test-VaultSpace` and `Get-VaultSizeSuggestion`; `Remove-ExcludedFromDestination` cleans stale mirror entries; rules also apply to Robocopy `/XF` `/XD`, snapshot pre-copy, and single-file sources |
 | Defense layers | `Set-VaultReadOnly`, `Enable-ShadowCopy`, `Enable-CFA` (Controlled Folder Access), `Set-WormMode`, `Copy-VaultToSecondary` |
 | Integrity / canary | `Save-VhdHash`, `Test-VhdHash`, `Test-BackupAnomaly`, `Test-VaultHealth`, `Protect-CanaryFiles`, `Test-CanaryFiles` |
 | Automation | `Register-BackupTask`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
@@ -102,7 +103,10 @@ D:\Projects\SecureVaultForBackupfiles\
   UTF-8 BOM so Windows PowerShell 5.1 reads its Unicode text correctly.
 - `README.md` has been rewritten to cover both the basic workflow and the advanced
   features (scheduling, WORM mode, canary files, webhook alerts, 3-2-1 tracking,
-  pre/post scripts, profiles, integrity checks).
+  pre/post scripts, profiles, integrity checks, exclude rules).
+- Exclude rules are source-relative: bare names/wildcards match any file or folder at
+  any depth; rules containing `\` target a path under each source root. Adding or
+  changing a rule cleans stale matching items from `Backup_Current` on the next backup.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and

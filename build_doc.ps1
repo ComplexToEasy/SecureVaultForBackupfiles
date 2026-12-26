@@ -362,8 +362,17 @@ $body += Bullet -BoldPrefix '/MIR' -Text ' — Mirror mode: adds new files, upda
 $body += Bullet -BoldPrefix '/COPYALL' -Text ' — Copies all attributes, timestamps, and security descriptors'
 $body += Bullet -BoldPrefix '/R:2 /W:3' -Text ' — Retry up to 2 times, waiting 3 seconds between attempts'
 $body += Bullet -BoldPrefix '/NP /NFL /NDL' -Text ' — Suppresses verbose output for cleaner logs'
-$body += Bullet -BoldPrefix '/XF /XD' -Text ' — Exclude patterns (*.tmp, *.log, etc.) passed from config'
+$body += Bullet -BoldPrefix '/XF /XD' -Text ' — Applies configured exclude rules to matching files and folders at any depth, or to source-relative paths'
 $body += Body 'This is why you see a low file count in logs on subsequent runs — Robocopy only reports files it actually wrote. All other files are still safe in Backup_Current.'
+
+$body += H3 'Exclude Rules (skip files and folders)'
+$body += Body 'Exclude rules entered in the Backup Sources section control what is left out of the backup mirror. Separate rules with new lines, spaces, or commas; quote paths that contain spaces.'
+$body += Bullet -BoldPrefix 'Name or wildcard' -Text ' — e.g. *.tmp, *.log, Thumbs.db, node_modules, .bin, dist. Matches any file or folder with that name at any depth inside every source.'
+$body += Bullet -BoldPrefix 'Source-relative path' -Text ' — e.g. src\generated or "src\my folder". Skips only that item inside each source folder and everything beneath it.'
+$body += Bullet -BoldPrefix 'Scope' -Text ' — applied to Robocopy /XF /XD, the pre-backup space check, vault-size suggestions, incremental version snapshots, and single-file sources. Rules are saved per profile.'
+$body += Bullet -BoldPrefix 'Cleanup' -Text ' — when a rule excludes something already present in Backup_Current, the next backup removes it from the mirror. Removing a rule later lets matching source files be copied again.'
+$body += Bullet -BoldPrefix 'Validation' -Text ' — absolute paths, UNC paths, and .. traversal are rejected and logged. Defaults: *.tmp, *.log, ~$*, Thumbs.db.'
+$body += Spacer
 
 $body += H3 'Step 3 — SHA-256 Integrity Manifest'
 $body += Body 'After mirroring, every file in Backup_Current is hashed with SHA-256. The manifest is saved as _backup_manifest_sha256.json and also copied into the version snapshot folder for anomaly comparison on the next run.'
@@ -678,8 +687,8 @@ $raArgs = @(
     @('/NP',          'No progress — suppresses percentage progress output for cleaner log files'),
     @('/NFL',         'No file list — suppresses listing of individual file names in output'),
     @('/NDL',         'No directory list — suppresses listing of directory names in output'),
-    @('/XF [pattern]','Exclude files matching pattern (e.g. *.tmp, *.log, ~$*)'),
-    @('/XD [pattern]','Exclude directories matching pattern (same patterns as /XF)')
+    @('/XF [pattern]','Exclude files matching a name/wildcard (e.g. *.tmp, *.log, Thumbs.db) or source-relative path (e.g. src\main.cs)'),
+    @('/XD [pattern]','Exclude directories matching a name/wildcard (e.g. node_modules, .bin, dist) or source-relative path (e.g. src\generated)')
 )
 $alt = $false
 foreach ($arg in $raArgs) {
