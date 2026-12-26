@@ -54,7 +54,7 @@ D:\Projects\SecureVaultForBackupfiles\
 | Vault lifecycle | `New-VaultVHD`, `Mount-VaultVHD`, `Dismount-VaultVHD`, `Test-VaultDiskSpace`, `Test-VaultSpace`, `Get-VaultSizeSuggestion` |
 | Encryption | `Enable-VaultBitLocker`, `Unlock-VaultBitLocker`, `Export-RecoveryKey`, `Change-VaultPassword`, `Test-PasswordStrength` |
 | Backup engine | `Start-VaultBackup`, `Add-BackupHistory`, `Get-BackupHistory`, `New-BackupReport` |
-| Exclude rules | `ConvertTo-ExcludeRules` parses per-profile text (newline/space/comma separated, quoted paths, rejects absolute/`..`); `Test-PathExcluded` matches file/folder names at any depth (`*.log`, `node_modules`, `.bin`) or source-relative paths (`src\generated`); `Get-SourceSizeBytes` powers `Test-VaultSpace` and `Get-VaultSizeSuggestion`; `Remove-ExcludedFromDestination` cleans stale mirror entries; rules also apply to Robocopy `/XF` `/XD`, snapshot pre-copy, and single-file sources |
+| Exclude rules | `ConvertTo-ExcludeRules` parses rule text (newline/space/comma separated, quoted paths, rejects absolute/`..`); `ConvertTo-SourceExcludeMap` / `Get-EffectiveExcludeRules` combine global rules with optional per-source rules (stored as `SourceExcludes` in the profile config); `Test-PathExcluded` matches file/folder names at any depth (`*.log`, `node_modules`, `.bin`) or source-relative paths (`src\generated`); `Get-SourceSizeBytes` powers `Test-VaultSpace` and `Get-VaultSizeSuggestion`; `Remove-ExcludedFromDestination` cleans stale mirror entries; effective rules also apply to Robocopy `/XF` `/XD`, snapshot pre-copy, and single-file sources |
 | Defense layers | `Set-VaultReadOnly`, `Enable-ShadowCopy`, `Enable-CFA` (Controlled Folder Access), `Set-WormMode`, `Copy-VaultToSecondary` |
 | Integrity / canary | `Save-VhdHash`, `Test-VhdHash`, `Test-BackupAnomaly`, `Test-VaultHealth`, `Protect-CanaryFiles`, `Test-CanaryFiles` |
 | Automation | `Register-BackupTask`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
@@ -107,6 +107,11 @@ D:\Projects\SecureVaultForBackupfiles\
 - Exclude rules are source-relative: bare names/wildcards match any file or folder at
   any depth; rules containing `\` target a path under each source root. Adding or
   changing a rule cleans stale matching items from `Backup_Current` on the next backup.
+- Per-source exclude rules are edited in the Backup Sources panel for the selected
+  source only and saved as `SourceExcludes` (`[{ Source, Rules }]`) in each profile's
+  config; global `ExcludePatterns` still apply to every source. Older configs without
+  `SourceExcludes` load cleanly with no per-source rules, and removing a source or
+  switching profiles clears/resets the per-source editor state.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and

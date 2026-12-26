@@ -64,6 +64,9 @@ $script:chkIncremental   = $null
 $script:chkWorm          = $null
 $script:txtSecondary     = $null
 $script:txtExclude       = $null
+$script:txtSourceExclude = $null
+$script:SourceExcludeRules = @{}          # source path -> raw per-source rule text
+$script:SuppressSourceRuleEvents = $false
 $script:txtPreScript     = $null
 $script:txtPostScript    = $null
 $script:txtWebhook       = $null
@@ -315,7 +318,8 @@ function Start-VaultBackup {
         [string]  $VaultDrive,
         [int]     $KeepCount    = 5,
         [bool]    $Incremental  = $true,   # $true = keep version history (recommended)
-        [string[]]$ExcludePatterns = @()
+        [string[]]$ExcludePatterns = @(),
+        [hashtable]$SourceExcludePatterns = @{}
     )
 
     $startTime   = Get-Date
@@ -323,9 +327,22 @@ function Start-VaultBackup {
     $versionsDir = "${VaultDrive}:\Backup_Versions"
     $isFirst     = -not (Test-Path $currentDir)
     $snapDir     = $null
+    if ($null -eq $SourceExcludePatterns) { $SourceExcludePatterns = @{} }
     $activeRules = @($ExcludePatterns | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($activeRules.Count -gt 0) {
-        Write-Log "Exclude rules active ($($activeRules.Count)): $($activeRules -join ', ')" "INFO"
+        Write-Log "Global exclude rules active ($($activeRules.Count)): $($activeRules -join ', ')" "INFO"
+    }
+    # Effective rules per source path = global rules + that source's own rules
+    $rulesBySource = @{}
+    foreach ($s in $SourcePaths) {
+        if ([string]::IsNullOrWhiteSpace($s)) { continue }
+        $rulesBySource[$s] = @(Get-EffectiveExcludeRules -SourcePath $s -GlobalRules $activeRules -SourceExcludePatterns $SourceExcludePatterns)
+        if ($SourceExcludePatterns.ContainsKey($s)) {
+            $localRules = @(Get-EffectiveExcludeRules -SourcePath $s -GlobalRules @() -SourceExcludePatterns $SourceExcludePatterns)
+            if ($localRules.Count -gt 0) {
+                Write-Log "Per-source exclude rules for '$s' ($($localRules.Count)): $($localRules -join ', ')" "INFO"
+            }
+        }
     }
 
     # ── Progress bar ──────────────────────────────────────────────────────────
@@ -359,8 +376,9 @@ function Start-VaultBackup {
 
             Get-ChildItem $curSub -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
                 $rel     = $_.FullName.Substring($curSub.Length + 1)
-                # Never snapshot files that are excluded by the current rules
-                if (Test-PathExcluded -RelativePath $rel -ExcludeRules $activeRules) { return }
+                $sourceRules = @($rulesBySource[$src])
+                # Never snapshot files that are excluded by this source's rules
+                if (Test-PathExcluded -RelativePath $rel -ExcludeRules $sourceRules) { return }
                 $srcFile = Join-Path $src $rel
                 $saveOld = $false
 
@@ -414,6 +432,7 @@ function Start-VaultBackup {
         $srcName = ($src -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
         if ([string]::IsNullOrWhiteSpace($srcName)) { $srcName = Split-Path $src -Leaf }
         $dstSub  = Join-Path $currentDir $srcName
+        $sourceRules = @($rulesBySource[$src])
 
         if (Test-Path $src -PathType Container) {
             Write-Log "Mirroring: $src → $dstSub"
@@ -422,7 +441,7 @@ function Start-VaultBackup {
             $rcArgs = [System.Collections.Generic.List[string]]@(
                 $src, $dstSub, "/MIR", "/COPYALL", "/R:3", "/W:5", "/NP", "/NFL", "/NDL", "/MT:8"
             )
-            foreach ($rule in $activeRules) {
+            foreach ($rule in $sourceRules) {
                 # Bare names/patterns match at any depth; paths with a backslash are
                 # relative to this source root, so Robocopy needs the absolute path.
                 $rcRule = $rule.Trim()
@@ -433,12 +452,12 @@ function Start-VaultBackup {
             $rcOut = & robocopy @rcArgs
             $match = ($rcOut -join "`n") | Select-String 'Files\s*:\s*(\d+)'
             if ($match) { $fileCount += [int]$match.Matches[0].Groups[1].Value }
-            if ($activeRules.Count -gt 0) {
-                Remove-ExcludedFromDestination -DestinationPath $dstSub -ExcludeRules $activeRules
+            if ($sourceRules.Count -gt 0) {
+                Remove-ExcludedFromDestination -DestinationPath $dstSub -ExcludeRules $sourceRules
             }
         } else {
             $leafName = Split-Path $src -Leaf
-            if (Test-PathExcluded -RelativePath $leafName -ExcludeRules $activeRules) {
+            if (Test-PathExcluded -RelativePath $leafName -ExcludeRules $sourceRules) {
                 Write-Log "Source file skipped by exclude rule: $src" "INFO"
                 if (Test-Path -LiteralPath $dstSub -PathType Leaf) {
                     Remove-Item -LiteralPath $dstSub -Force -ErrorAction SilentlyContinue
@@ -737,6 +756,7 @@ function Unlock-VaultBitLocker {
 # ─── CONFIG: Save / Load last-used settings ──────────────────────────────────
 function Save-Config {
     try {
+        Sync-SelectedSourceRules
         $cfgDir = Split-Path $script:ConfigPath
         if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
 
@@ -751,6 +771,7 @@ function Save-Config {
             ChkVSS         = $script:chkVSS.Checked
             ChkCFA         = $script:chkCFA.Checked
             Sources        = @($script:lstSources.Items)
+            SourceExcludes = @(Get-SourceExcludeEntries)
             KeepBackups    = [int]$script:numKeep.Value
             Incremental    = $script:chkIncremental.Checked
             ExcludePatterns= $script:txtExclude.Text.Trim()
@@ -852,15 +873,36 @@ function Load-Config {
         $script:txtPassword.Text  = ""
         $script:txtPassword2.Text = ""
 
-        # Restore source paths list (always clear first, even when target is empty)
-        if ($script:lstSources) {
-            $script:lstSources.Items.Clear()
-            foreach ($s in @(& $getVal 'Sources' @())) {
-                if (-not [string]::IsNullOrWhiteSpace($s)) {
-                    $script:lstSources.Items.Add([string]$s) | Out-Null
+        # Restore source paths list and per-source rules (always clear first)
+        $script:SuppressSourceRuleEvents = $true
+        try {
+            $script:SourceExcludeRules = @{}
+            if ($script:lstSources) {
+                $script:lstSources.Items.Clear()
+                foreach ($s in @(& $getVal 'Sources' @())) {
+                    if (-not [string]::IsNullOrWhiteSpace($s)) {
+                        $script:lstSources.Items.Add([string]$s) | Out-Null
+                    }
                 }
+                foreach ($entry in @(& $getVal 'SourceExcludes' @())) {
+                    if ($null -eq $entry) { continue }
+                    $sp = [string]$entry.Source
+                    $rx = [string]$entry.Rules
+                    if (-not [string]::IsNullOrWhiteSpace($sp) -and -not [string]::IsNullOrWhiteSpace($rx)) {
+                        $script:SourceExcludeRules[$sp] = $rx.Trim()
+                    }
+                }
+                # Drop rules for sources that are no longer in this profile's list
+                $validSources = @($script:lstSources.Items | ForEach-Object { [string]$_ })
+                foreach ($k in @($script:SourceExcludeRules.Keys)) {
+                    if ($validSources -notcontains $k) { $script:SourceExcludeRules.Remove($k) }
+                }
+                if ($script:lstSources.Items.Count -gt 0) { $script:lstSources.SelectedIndex = 0 }
             }
+        } finally {
+            $script:SuppressSourceRuleEvents = $false
         }
+        Update-SourceRulesEditor
 
         Write-Log "Last session settings restored from config." "OK"
 
@@ -1043,6 +1085,120 @@ function ConvertTo-ExcludeRules {
     return $rules.ToArray()
 }
 
+# Build a normalized source-path -> string[] rules map from either raw UI
+# text (hashtable path -> text) or config entries ([{ Source, Rules }, ...]).
+function ConvertTo-SourceExcludeMap {
+    param([object]$Entries)
+    $map = @{}
+    if ($null -eq $Entries) { return $map }
+
+    if ($Entries -is [System.Collections.IDictionary]) {
+        foreach ($k in @($Entries.Keys)) {
+            $sp = [string]$k
+            if ([string]::IsNullOrWhiteSpace($sp)) { continue }
+            $raw = $Entries[$k]
+            if ($null -eq $raw) { continue }
+            $rules = @(ConvertTo-ExcludeRules -Text ([string]$raw) -LogRejected)
+            if ($rules.Count -gt 0) { $map[$sp] = $rules }
+        }
+    } else {
+        foreach ($e in @($Entries)) {
+            if ($null -eq $e) { continue }
+            $sp = [string]$e.Source
+            if ([string]::IsNullOrWhiteSpace($sp)) { continue }
+            $rules = @(ConvertTo-ExcludeRules -Text ([string]$e.Rules) -LogRejected)
+            if ($rules.Count -gt 0) { $map[$sp] = $rules }
+        }
+    }
+    return $map
+}
+
+# Global rules (all sources) plus optional rules for this specific source.
+function Get-EffectiveExcludeRules {
+    param(
+        [string]$SourcePath,
+        [string[]]$GlobalRules = @(),
+        [hashtable]$SourceExcludePatterns = @{}
+    )
+    $combined = [System.Collections.Generic.List[string]]::new()
+    foreach ($r in @($GlobalRules)) {
+        if ([string]::IsNullOrWhiteSpace($r)) { continue }
+        $rule = [string]$r
+        if ($combined -notcontains $rule) { $combined.Add($rule) }
+    }
+    if ($SourcePath -and $SourceExcludePatterns -and $SourceExcludePatterns.ContainsKey($SourcePath)) {
+        $local = $SourceExcludePatterns[$SourcePath]
+        $localRules = @()
+        if ($local -is [string]) { $localRules = @(ConvertTo-ExcludeRules -Text $local) }
+        else { $localRules = @($local) }
+        foreach ($r in $localRules) {
+            if ([string]::IsNullOrWhiteSpace($r)) { continue }
+            $rule = [string]$r
+            if ($combined -notcontains $rule) { $combined.Add($rule) }
+        }
+    }
+    return $combined.ToArray()
+}
+
+function Sync-SelectedSourceRules {
+    if ($script:SuppressSourceRuleEvents) { return }
+    if (-not $script:lstSources -or -not $script:txtSourceExclude) { return }
+    $sel = $script:lstSources.SelectedItem
+    if ($null -eq $sel) { return }
+    $key = [string]$sel
+    $raw = $script:txtSourceExclude.Text
+    if ([string]::IsNullOrWhiteSpace($raw)) {
+        if ($script:SourceExcludeRules.ContainsKey($key)) { $script:SourceExcludeRules.Remove($key) }
+    } else {
+        $script:SourceExcludeRules[$key] = $raw.Trim()
+    }
+}
+
+function Update-SourceRulesEditor {
+    if (-not $script:lstSources -or -not $script:txtSourceExclude) { return }
+    $prevSuppress = $script:SuppressSourceRuleEvents
+    $script:SuppressSourceRuleEvents = $true
+    try {
+        $sel = $script:lstSources.SelectedItem
+        if ($null -eq $sel) {
+            $script:txtSourceExclude.Text = ""
+            $script:txtSourceExclude.Enabled = $false
+        } else {
+            $key = [string]$sel
+            $val = if ($script:SourceExcludeRules.ContainsKey($key)) { [string]$script:SourceExcludeRules[$key] } else { "" }
+            $script:txtSourceExclude.Text = $val
+            $script:txtSourceExclude.Enabled = $true
+        }
+    } finally {
+        $script:SuppressSourceRuleEvents = $prevSuppress
+    }
+}
+
+function Add-SourcePath {
+    param([string]$Path)
+    if (-not $script:lstSources -or [string]::IsNullOrWhiteSpace($Path)) { return }
+    $script:lstSources.Items.Add($Path) | Out-Null
+    $script:lstSources.SelectedIndex = $script:lstSources.Items.Count - 1
+}
+
+function Get-SourceExcludeEntries {
+    $entries = [System.Collections.Generic.List[object]]::new()
+    if (-not $script:lstSources) { return $entries.ToArray() }
+    $seen = @{}
+    foreach ($item in $script:lstSources.Items) {
+        $src = [string]$item
+        if ([string]::IsNullOrWhiteSpace($src) -or $seen.ContainsKey($src)) { continue }
+        $seen[$src] = $true
+        if ($script:SourceExcludeRules.ContainsKey($src)) {
+            $raw = [string]$script:SourceExcludeRules[$src]
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $entries.Add([PSCustomObject]@{ Source = $src; Rules = $raw.Trim() })
+            }
+        }
+    }
+    return $entries.ToArray()
+}
+
 function Test-PathExcluded {
     param(
         [string]$RelativePath,
@@ -1074,16 +1230,18 @@ function Test-PathExcluded {
 function Get-SourceSizeBytes {
     param(
         [string[]]$SourcePaths = @(),
-        [string[]]$ExcludeRules = @()
+        [string[]]$ExcludeRules = @(),
+        [hashtable]$SourceExcludePatterns = @{}
     )
     [long]$total = 0
     foreach ($src in $SourcePaths) {
         if ([string]::IsNullOrWhiteSpace($src)) { continue }
         $item = Get-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
         if (-not $item) { continue }
+        $sourceRules = @(Get-EffectiveExcludeRules -SourcePath $src -GlobalRules $ExcludeRules -SourceExcludePatterns $SourceExcludePatterns)
 
         if (-not $item.PSIsContainer) {
-            if (-not (Test-PathExcluded -RelativePath $item.Name -ExcludeRules $ExcludeRules)) {
+            if (-not (Test-PathExcluded -RelativePath $item.Name -ExcludeRules $sourceRules)) {
                 $total += [long]$item.Length
             }
             continue
@@ -1099,7 +1257,7 @@ function Get-SourceSizeBytes {
                 try { $attr = [System.IO.File]::GetAttributes($entry) } catch { continue }
                 $isDir = ($attr -band [System.IO.FileAttributes]::Directory) -ne 0
                 $rel = $entry.Substring($rootLen).TrimStart('\')
-                if (Test-PathExcluded -RelativePath $rel -ExcludeRules $ExcludeRules) { continue }
+                if (Test-PathExcluded -RelativePath $rel -ExcludeRules $sourceRules) { continue }
                 if ($isDir) {
                     # Do not recurse through junctions/symlinks (avoids loops)
                     if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
@@ -1153,11 +1311,11 @@ function Remove-ExcludedFromDestination {
 
 # ─── PRE-BACKUP SPACE CHECK ───────────────────────────────────────────────────
 function Test-VaultSpace {
-    param([string]$DriveLetter, [string[]]$SourcePaths, [string[]]$ExcludePatterns = @())
+    param([string]$DriveLetter, [string[]]$SourcePaths, [string[]]$ExcludePatterns = @(), [hashtable]$SourceExcludePatterns = @{})
     try {
         $driveInfo = [System.IO.DriveInfo]::new("${DriveLetter}:")
         $freeBytes = $driveInfo.AvailableFreeSpace
-        $totalSize = [long](Get-SourceSizeBytes -SourcePaths $SourcePaths -ExcludeRules $ExcludePatterns)
+        $totalSize = [long](Get-SourceSizeBytes -SourcePaths $SourcePaths -ExcludeRules $ExcludePatterns -SourceExcludePatterns $SourceExcludePatterns)
         $freeGB = [math]::Round($freeBytes / 1GB, 2)
         $needGB = [math]::Round($totalSize  / 1GB, 3)
         if ($totalSize -gt $freeBytes) {
@@ -1398,8 +1556,8 @@ function Change-VaultPassword {
 
 # ─── VAULT SIZE SUGGESTION ─────────────────────────────────────────────────────
 function Get-VaultSizeSuggestion {
-    param([string[]]$SourcePaths, [string[]]$ExcludePatterns = @())
-    $totalBytes = Get-SourceSizeBytes -SourcePaths $SourcePaths -ExcludeRules $ExcludePatterns
+    param([string[]]$SourcePaths, [string[]]$ExcludePatterns = @(), [hashtable]$SourceExcludePatterns = @{})
+    $totalBytes = Get-SourceSizeBytes -SourcePaths $SourcePaths -ExcludeRules $ExcludePatterns -SourceExcludePatterns $SourceExcludePatterns
     if ($totalBytes -eq 0) { return $null }
     $totalGB   = $totalBytes / 1GB
     $suggested = [Math]::Ceiling($totalGB * 2.5)   # 2.5× for N copies + growth
@@ -1775,7 +1933,17 @@ function Reset-ProfileFields {
     $script:chkReadOnly.Checked    = $true
     $script:chkVSS.Checked         = $true
     $script:chkCFA.Checked         = $true
-    $script:lstSources.Items.Clear()
+    $script:SuppressSourceRuleEvents = $true
+    try {
+        $script:SourceExcludeRules = @{}
+        $script:lstSources.Items.Clear()
+    } finally {
+        $script:SuppressSourceRuleEvents = $false
+    }
+    if ($script:txtSourceExclude) {
+        $script:txtSourceExclude.Text = ""
+        $script:txtSourceExclude.Enabled = $false
+    }
     $script:chkIncremental.Checked = $true
     $script:txtExclude.Text        = '*.tmp  *.log  ~$*  Thumbs.db'
     $script:txtWebhook.Text        = ""
@@ -2323,7 +2491,7 @@ $pnlEnc.Controls.Add((New-Label "⚠ Save your recovery key — if you forget th
 # ─── Section 3: Source Files ──────────────────────────────────────────────────
 $pnlSrc = New-Object System.Windows.Forms.Panel
 $pnlSrc.Location  = New-Object System.Drawing.Point(10, 330)
-$pnlSrc.Size      = New-Object System.Drawing.Size(790, 268)
+$pnlSrc.Size      = New-Object System.Drawing.Size(790, 340)
 $pnlSrc.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlSrc)
 
@@ -2348,20 +2516,37 @@ $pnlSrc.Controls.Add($btnRemoveSrc)
 $btnAddFolder.Add_Click({
     $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
     $dlg.Description = "Select folder to backup"
-    if ($dlg.ShowDialog() -eq "OK") { $script:lstSources.Items.Add($dlg.SelectedPath) | Out-Null }
+    if ($dlg.ShowDialog() -eq "OK") { Add-SourcePath $dlg.SelectedPath }
 })
 $btnAddFile.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
     $dlg.Multiselect = $true
     $dlg.Title       = "Select files to backup"
     if ($dlg.ShowDialog() -eq "OK") {
-        foreach ($f in $dlg.FileNames) { $script:lstSources.Items.Add($f) | Out-Null }
+        foreach ($f in $dlg.FileNames) { Add-SourcePath $f }
     }
 })
 $btnRemoveSrc.Add_Click({
-    if ($script:lstSources.SelectedIndex -ge 0) {
-        $script:lstSources.Items.RemoveAt($script:lstSources.SelectedIndex)
+    $idx = $script:lstSources.SelectedIndex
+    if ($idx -lt 0) { return }
+    $removedPath = [string]$script:lstSources.Items[$idx]
+    $script:SuppressSourceRuleEvents = $true
+    try {
+        $script:lstSources.Items.RemoveAt($idx)
+        $stillPresent = $false
+        foreach ($it in $script:lstSources.Items) {
+            if ([string]$it -eq $removedPath) { $stillPresent = $true; break }
+        }
+        if (-not $stillPresent -and $script:SourceExcludeRules.ContainsKey($removedPath)) {
+            $script:SourceExcludeRules.Remove($removedPath)
+        }
+        if ($script:lstSources.Items.Count -gt 0) {
+            $script:lstSources.SelectedIndex = [Math]::Min($idx, $script:lstSources.Items.Count - 1)
+        }
+    } finally {
+        $script:SuppressSourceRuleEvents = $false
     }
+    Update-SourceRulesEditor
 })
 
 # Drag-and-drop support
@@ -2373,16 +2558,35 @@ $script:lstSources.Add_DragEnter({
 })
 $script:lstSources.Add_DragDrop({
     $files = $_.Data.GetData([System.Windows.Forms.DataFormats]::FileDrop)
-    foreach ($f in $files) { $script:lstSources.Items.Add($f) | Out-Null }
+    foreach ($f in $files) { Add-SourcePath $f }
+})
+
+# Per-source exclude rules — applies ONLY to the source selected above
+$pnlSrc.Controls.Add((New-Label "Rules for SELECTED source only (optional — combines with global rules below):" 12 153 766 16 $clrMuted 7.5))
+$script:txtSourceExclude = New-Object System.Windows.Forms.TextBox
+$script:txtSourceExclude.Location      = New-Object System.Drawing.Point(12, 171)
+$script:txtSourceExclude.Size          = New-Object System.Drawing.Size(766, 42)
+$script:txtSourceExclude.Multiline     = $true
+$script:txtSourceExclude.AcceptsReturn = $true
+$script:txtSourceExclude.ScrollBars    = "Vertical"
+$script:txtSourceExclude.BackColor     = $clrInput
+$script:txtSourceExclude.ForeColor     = $clrText
+$script:txtSourceExclude.BorderStyle   = "FixedSingle"
+$script:txtSourceExclude.Font          = New-Object System.Drawing.Font("Consolas", 8)
+$script:txtSourceExclude.Enabled       = $false
+$pnlSrc.Controls.Add($script:txtSourceExclude)
+$script:txtSourceExclude.Add_TextChanged({ Sync-SelectedSourceRules })
+$script:lstSources.Add_SelectedIndexChanged({
+    if (-not $script:SuppressSourceRuleEvents) { Update-SourceRulesEditor }
 })
 
 # Incremental mode + exclude patterns row
-$script:chkIncremental = New-Check "Keep version history  (save changed/deleted files before overwriting — enables point-in-time restore)" 12 155 700 $true
+$script:chkIncremental = New-Check "Keep version history  (save changed/deleted files before overwriting — enables point-in-time restore)" 12 222 700 $true
 $pnlSrc.Controls.Add($script:chkIncremental)
 
-$pnlSrc.Controls.Add((New-Label "Exclude rules — files/folders to skip (e.g. *.tmp  *.log  node_modules  .bin  dist):" 12 180 766 16 $clrMuted 7.5))
+$pnlSrc.Controls.Add((New-Label "Global exclude rules — apply to ALL sources (e.g. *.tmp  *.log  ~`$*  Thumbs.db):" 12 249 766 16 $clrMuted 7.5))
 $script:txtExclude = New-Object System.Windows.Forms.TextBox
-$script:txtExclude.Location    = New-Object System.Drawing.Point(12, 198)
+$script:txtExclude.Location    = New-Object System.Drawing.Point(12, 267)
 $script:txtExclude.Size        = New-Object System.Drawing.Size(766, 42)
 $script:txtExclude.Multiline   = $true
 $script:txtExclude.AcceptsReturn = $true
@@ -2393,7 +2597,7 @@ $script:txtExclude.BorderStyle = "FixedSingle"
 $script:txtExclude.Font        = New-Object System.Drawing.Font("Consolas", 8)
 $script:txtExclude.Text        = "*.tmp  *.log  ~`$*  Thumbs.db"
 $pnlSrc.Controls.Add($script:txtExclude)
-$pnlSrc.Controls.Add((New-Label "One rule per line, or separate by spaces/commas. Names match at any depth; relative paths like src\generated target one folder. Saved per profile." 12 244 766 16 $clrMuted 7.5))
+$pnlSrc.Controls.Add((New-Label "Select a source above to edit its own rules. One rule per line (or spaces/commas): names match at any depth (node_modules, .bin, *.log); relative paths like src\generated target inside each source. Saved per profile." 12 315 766 16 $clrMuted 7.5))
 
 $btnSuggestSize.Add_Click({
     $sources = @($script:lstSources.Items)
@@ -2402,8 +2606,10 @@ $btnSuggestSize.Add_Click({
     }
     $script:lblStatus.Text = "Scanning source sizes..."
     [System.Windows.Forms.Application]::DoEvents()
+    Sync-SelectedSourceRules
     $rules = @(ConvertTo-ExcludeRules -Text $script:txtExclude.Text -LogRejected)
-    $sug = Get-VaultSizeSuggestion -SourcePaths $sources -ExcludePatterns $rules
+    $sourceRules = ConvertTo-SourceExcludeMap -Entries $script:SourceExcludeRules
+    $sug = Get-VaultSizeSuggestion -SourcePaths $sources -ExcludePatterns $rules -SourceExcludePatterns $sourceRules
     if ($sug) {
         $msg = "Source data (after exclude rules): $($sug.TotalGB) GB`n`nRecommended vault size: $($sug.SuggestedGB) GB ($($sug.SuggestedMB) MB)`n(2.5× source size to fit $([int]$script:numKeep.Value) backup copies with room to grow)`n`nApply this to the Vault Size field?"
         $r = Show-MessageBox ($msg, "Vault Size Suggestion",
@@ -2418,7 +2624,7 @@ $btnSuggestSize.Add_Click({
 
 # ─── Section 4: Protection Layers ─────────────────────────────────────────────
 $pnlProtect = New-Object System.Windows.Forms.Panel
-$pnlProtect.Location  = New-Object System.Drawing.Point(10, 608)
+$pnlProtect.Location  = New-Object System.Drawing.Point(10, 680)
 $pnlProtect.Size      = New-Object System.Drawing.Size(790, 192)
 $pnlProtect.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlProtect)
@@ -2499,7 +2705,7 @@ $btnCFANow.Add_Click({
 
 # ─── Section 5: Scheduled Auto-Backup (multi-schedule) ───────────────────────
 $pnlSched = New-Object System.Windows.Forms.Panel
-$pnlSched.Location  = New-Object System.Drawing.Point(10, 810)
+$pnlSched.Location  = New-Object System.Drawing.Point(10, 882)
 $pnlSched.Size      = New-Object System.Drawing.Size(790, 220)
 $pnlSched.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlSched)
@@ -2668,7 +2874,7 @@ $btnRefreshSched.Add_Click({ Update-ScheduleList })
 
 # ─── Section 6: Pre/Post Scripts ─────────────────────────────────────────────
 $pnlScripts = New-Object System.Windows.Forms.Panel
-$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1040)
+$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1112)
 $pnlScripts.Size      = New-Object System.Drawing.Size(790, 80)
 $pnlScripts.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlScripts)
@@ -2691,7 +2897,7 @@ $btnBrowsePost.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.
 
 # ─── Section 7: 3-2-1 Backup Status ──────────────────────────────────────────
 $pnl321 = New-Object System.Windows.Forms.Panel
-$pnl321.Location  = New-Object System.Drawing.Point(10, 1130)
+$pnl321.Location  = New-Object System.Drawing.Point(10, 1202)
 $pnl321.Size      = New-Object System.Drawing.Size(790, 90)
 $pnl321.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnl321)
@@ -2720,7 +2926,7 @@ $script:txtSecondary.Add_TextChanged({ Update-321Status })
 
 # ─── Section 8: Action Buttons ────────────────────────────────────────────────
 $pnlActions = New-Object System.Windows.Forms.Panel
-$pnlActions.Location  = New-Object System.Drawing.Point(10, 1230)
+$pnlActions.Location  = New-Object System.Drawing.Point(10, 1302)
 $pnlActions.Size      = New-Object System.Drawing.Size(790, 50)
 $pnlActions.BackColor = $clrBg
 $scrollPanel.Controls.Add($pnlActions)
@@ -3047,9 +3253,11 @@ $btnOpenBack.Add_Click({
             }
         }
 
-        # Space check (respects exclude rules so excluded folders don't inflate it)
+        # Space check (respects global + per-source exclude rules)
+        Sync-SelectedSourceRules
         $excludes = @(ConvertTo-ExcludeRules -Text $script:txtExclude.Text -LogRejected)
-        if (-not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes)) {
+        $sourceExcludes = ConvertTo-SourceExcludeMap -Entries $script:SourceExcludeRules
+        if (-not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes)) {
             $sp = Show-MessageBox (
                 "Not enough free space in the vault for this backup.`n`nContinue anyway or abort?",
                 "Insufficient Space",
@@ -3068,7 +3276,8 @@ $btnOpenBack.Add_Click({
         $dest = Start-VaultBackup -SourcePaths $sources -VaultDrive $letter `
                     -KeepCount ([int]$script:numKeep.Value) `
                     -Incremental $script:chkIncremental.Checked `
-                    -ExcludePatterns $excludes
+                    -ExcludePatterns $excludes `
+                    -SourceExcludePatterns $sourceExcludes
 
         # Run post-backup script
         $postScript = $script:txtPostScript.Text.Trim()
@@ -3398,6 +3607,10 @@ if ($AutoBackup) {
         $sources    = @($cfg.Sources | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
         $secPath    = $cfg.SecondaryPath
         $excludes   = @(ConvertTo-ExcludeRules -Text ([string]$cfg.ExcludePatterns) -LogRejected)
+        $sourceExcludes = @{}
+        if (($cfg.PSObject.Properties.Match('SourceExcludes')).Count -gt 0) {
+            $sourceExcludes = ConvertTo-SourceExcludeMap -Entries $cfg.SourceExcludes
+        }
         $incremental= [bool]$cfg.Incremental
         $preScript  = $cfg.PreScript
         $postScript = $cfg.PostScript
@@ -3449,7 +3662,7 @@ if ($AutoBackup) {
         }
 
         # Space check
-        if ($sources.Count -gt 0 -and -not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes)) {
+        if ($sources.Count -gt 0 -and -not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes)) {
             Write-Log "AUTO-BACKUP ABORTED — insufficient space in vault." "ERR"
             Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: insufficient vault space." "Error"
             Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
@@ -3465,7 +3678,8 @@ if ($AutoBackup) {
                 try { & $preScript 2>&1 | ForEach-Object { Write-Log $_ } } catch { Write-Log "Pre-script error: $_" "WARN" }
             }
             $dest = Start-VaultBackup -SourcePaths $sources -VaultDrive $letter -KeepCount $keepCount `
-                        -Incremental $incremental -ExcludePatterns $excludes
+                        -Incremental $incremental -ExcludePatterns $excludes `
+                        -SourceExcludePatterns $sourceExcludes
             Write-Log "Backup complete — $dest" "OK"
             Protect-CanaryFiles -SourcePaths $sources
             # Post-script

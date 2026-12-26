@@ -56,13 +56,15 @@ automatically and opens the SecureVault window.
 - **Add Folder** — whole directories (Documents, Desktop, project folders, …)
 - **Add File** — individual files
 - **Remove** — drop the selected source
-- Optional: **Exclude rules** — skip files or folders inside your sources (for example `node_modules`, `.bin`, `dist`, `*.log`). See below for rule syntax.
+- Optional: **per-source exclude rules** — select a source in the list, then enter rules that apply only to that source (e.g. skip `node_modules` in one project but keep it in another). The box is disabled when no source is selected.
+- Optional: **global exclude rules** — apply to every source (for example `node_modules`, `.bin`, `dist`, `*.log`). See below for rule syntax.
 - Optional: **Keep version history** — saves changed/deleted files before they are overwritten, enabling point-in-time restore
 
 **Exclude rules** are entered one per line (spaces or commas also work):
 
-- **Name or wildcard** — `*.tmp`, `*.log`, `~$*`, `Thumbs.db`, `node_modules`, `.bin`, `dist`. Matches any file or folder with that name at any depth inside every source.
+- **Name or wildcard** — `*.tmp`, `*.log`, `~$*`, `Thumbs.db`, `node_modules`, `.bin`, `dist`. Matches any file or folder with that name at any depth inside every source (or only the selected source for per-source rules).
 - **Source-relative path** — `src\generated` skips that folder and everything under it inside each source. Quote paths containing spaces, e.g. `"src\my folder"`.
+- **Global + per-source** — each source's effective rules are the global rules plus the rules saved for that source. Per-source rules are optional and stored alongside the source path in the profile config; remove a source to drop its rules.
 - Rules are saved per profile and applied to **OPEN+BACKUP**, scheduled auto-backup, **Suggest Vault Size**, and the pre-backup space check.
 - When a rule is added, previously mirrored copies of that file/folder are removed from `Backup_Current` on the next backup, and excluded files are not saved in version snapshots. Removing a rule later lets matching source files be copied again on the next backup.
 - Absolute paths (`C:\...`, `\\server\...`) and `..` traversal are rejected and logged.
@@ -206,7 +208,7 @@ Scheduled backups remember the profile they were created under (shown in the
 | Can't open vault after reboot | Use **OPEN VAULT** — it remounts the `.vhd` |
 | VHD integrity alert on open | The `.vhd` changed while locked; investigate before continuing (a shadow copy may help roll back) |
 | Scheduled backup didn't run | Check the `AutoBackup_*.log` files and the `SecureVaultAutoBackup` entry in Task Scheduler |
-| Backup is too large (e.g. project folders) | Add `node_modules`, `.bin`, `dist`, etc. to **Exclude rules**; the next backup removes them from `Backup_Current` and size suggestions account for them |
+| Backup is too large (e.g. project folders) | Add `node_modules`, `.bin`, `dist`, etc. to **Exclude rules** (global) or to a selected source's own rules; the next backup removes them from `Backup_Current` and size suggestions account for them |
 
 ---
 

@@ -362,16 +362,16 @@ $body += Bullet -BoldPrefix '/MIR' -Text ' — Mirror mode: adds new files, upda
 $body += Bullet -BoldPrefix '/COPYALL' -Text ' — Copies all attributes, timestamps, and security descriptors'
 $body += Bullet -BoldPrefix '/R:2 /W:3' -Text ' — Retry up to 2 times, waiting 3 seconds between attempts'
 $body += Bullet -BoldPrefix '/NP /NFL /NDL' -Text ' — Suppresses verbose output for cleaner logs'
-$body += Bullet -BoldPrefix '/XF /XD' -Text ' — Applies configured exclude rules to matching files and folders at any depth, or to source-relative paths'
+$body += Bullet -BoldPrefix '/XF /XD' -Text ' — Applies each source''s effective exclude rules (global plus per-source) to matching files and folders at any depth, or to source-relative paths'
 $body += Body 'This is why you see a low file count in logs on subsequent runs — Robocopy only reports files it actually wrote. All other files are still safe in Backup_Current.'
 
 $body += H3 'Exclude Rules (skip files and folders)'
-$body += Body 'Exclude rules entered in the Backup Sources section control what is left out of the backup mirror. Separate rules with new lines, spaces, or commas; quote paths that contain spaces.'
-$body += Bullet -BoldPrefix 'Name or wildcard' -Text ' — e.g. *.tmp, *.log, Thumbs.db, node_modules, .bin, dist. Matches any file or folder with that name at any depth inside every source.'
-$body += Bullet -BoldPrefix 'Source-relative path' -Text ' — e.g. src\generated or "src\my folder". Skips only that item inside each source folder and everything beneath it.'
-$body += Bullet -BoldPrefix 'Scope' -Text ' — applied to Robocopy /XF /XD, the pre-backup space check, vault-size suggestions, incremental version snapshots, and single-file sources. Rules are saved per profile.'
+$body += Body 'Exclude rules control what is left out of the backup mirror. Global rules (Global exclude rules box) apply to every source; per-source rules (Rules for SELECTED source only box) apply only to the source currently selected in the Backup Sources list and are combined with the global rules. Separate rules with new lines, spaces, or commas; quote paths that contain spaces.'
+$body += Bullet -BoldPrefix 'Name or wildcard' -Text ' — e.g. *.tmp, *.log, Thumbs.db, node_modules, .bin, dist. Matches any file or folder with that name at any depth inside each applicable source.'
+$body += Bullet -BoldPrefix 'Source-relative path' -Text ' — e.g. src\generated or "src\my folder". Skips only that item inside the source folder and everything beneath it.'
+$body += Bullet -BoldPrefix 'Scope' -Text ' — global and per-source rules are applied together to Robocopy /XF /XD, the pre-backup space check, vault-size suggestions, incremental version snapshots, and single-file sources. Rules are saved per profile; per-source rules are stored with their source path as SourceExcludes.'
 $body += Bullet -BoldPrefix 'Cleanup' -Text ' — when a rule excludes something already present in Backup_Current, the next backup removes it from the mirror. Removing a rule later lets matching source files be copied again.'
-$body += Bullet -BoldPrefix 'Validation' -Text ' — absolute paths, UNC paths, and .. traversal are rejected and logged. Defaults: *.tmp, *.log, ~$*, Thumbs.db.'
+$body += Bullet -BoldPrefix 'Validation' -Text ' — absolute paths, UNC paths, and .. traversal are rejected and logged. Defaults (global): *.tmp, *.log, ~$*, Thumbs.db.'
 $body += Spacer
 
 $body += H3 'Step 3 — SHA-256 Integrity Manifest'
@@ -632,7 +632,7 @@ $functions = @(
     @('New-VaultVHD',             'Creates a fixed-size VHD file using diskpart scripting, formats as NTFS, assigns drive letter'),
     @('Mount-VaultVHD',           'Attaches an existing VHD, clears read-only attribute, assigns the configured drive letter'),
     @('Dismount-VaultVHD',        'Locks BitLocker, detaches VHD, removes drive letter assignment'),
-    @('Start-VaultBackup',        'Full backup pipeline: version snapshot -> Robocopy /MIR -> SHA-256 manifest -> anomaly check -> prune'),
+    @('Start-VaultBackup',        'Full backup pipeline: version snapshot -> Robocopy /MIR (with global + per-source /XF /XD excludes) -> SHA-256 manifest -> anomaly check -> prune'),
     @('Enable-VaultBitLocker',    'Formats the mounted VHD with BitLocker AES-256, sets password and recovery key protectors'),
     @('Unlock-VaultBitLocker',    'Shows styled password dialog (up to 3 attempts), supports DPAPI pre-fill of saved password'),
     @('Save-VaultPassword',       'DPAPI-encrypts the vault password and writes to vaultpwd.dat'),
