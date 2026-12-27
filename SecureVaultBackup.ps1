@@ -377,11 +377,13 @@ function Dismount-VaultVHD {
     if ($DriveLetter) {
         try {
             $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
-            if ($vol.LockStatus -eq "Unlocked") {
+            if ($vol.ProtectionStatus -eq "Off" -or $vol.EncryptionMethod -eq "None") {
+                Write-Log "BitLocker encryption is not active on ${DriveLetter}: — skipping BitLocker lock." "INFO"
+            } elseif ($vol.LockStatus -eq "Unlocked") {
                 $locked = $false
                 for ($i = 1; $i -le 3 -and -not $locked; $i++) {
                     try {
-                        Lock-BitLocker -MountPoint "${DriveLetter}:" -ForceDismount -ErrorAction Stop
+                        Lock-BitLocker -MountPoint "${DriveLetter}:" -ForceDismount -ErrorAction Stop | Out-Null
                         $locked = $true
                         Write-Log "BitLocker drive ${DriveLetter}: locked." "OK"
                     } catch {
@@ -449,7 +451,7 @@ function Enable-VaultBitLocker {
             -EncryptionMethod XtsAes256 `
             -Password $secPwd `
             -PasswordProtector `
-            -UsedSpaceOnly | Out-Null
+            -UsedSpaceOnly -ErrorAction Stop | Out-Null
 
         # Also add a numerical recovery-password protector so the recovery key can be exported
         try {
@@ -1096,23 +1098,26 @@ function Load-Config {
     }
 }
 
-# ─── HELPER: Allow SecureVault host through Controlled Folder Access ─────────
+# ─── HELPER: Allow attrib.exe through Controlled Folder Access ───────────────
+# Only the tiny native attrib.exe is whitelisted (not PowerShell), so CFA can
+# keep blocking arbitrary PowerShell/cmd writes while still letting SecureVault
+# set/clear the vault file's read-only attribute on lock/open.
 function Grant-CFAHostAccess {
     param([string]$ExePath = "")
     try {
         $mp = Get-MpPreference -ErrorAction Stop
         if ([int]$mp.EnableControlledFolderAccess -eq 0) { return $false }
         if ([string]::IsNullOrWhiteSpace($ExePath)) {
-            try { $ExePath = (Get-Process -Id $PID).Path } catch { $ExePath = $null }
+            $ExePath = Join-Path $env:SystemRoot 'System32\attrib.exe'
         }
-        if ([string]::IsNullOrWhiteSpace($ExePath) -or -not (Test-Path -LiteralPath $ExePath)) { return $false }
+        if (-not (Test-Path -LiteralPath $ExePath)) { return $false }
         $allowed = @($mp.ControlledFolderAccessAllowedApplications)
         if ($allowed -contains $ExePath) { return $false }
         Add-MpPreference -ControlledFolderAccessAllowedApplications $ExePath -ErrorAction Stop
-        Write-Log "CFA: SecureVault host allowed ($ExePath) so vault lock/open can still set file attributes." "INFO"
+        Write-Log "CFA: allowed attrib.exe so SecureVault can manage the vault file read-only attribute." "INFO"
         return $true
     } catch {
-        Write-Log "CFA: could not allow SecureVault host through CFA: $_" "WARN"
+        Write-Log "CFA: could not allow attrib.exe through CFA: $_" "WARN"
         return $false
     }
 }
@@ -1154,7 +1159,8 @@ function Set-VaultReadOnly {
         }
 
         # Fallback: attrib.exe (direct Win32 SetFileAttributesW, separate process)
-        $null = & cmd /c "attrib $attribOp `"$VhdPath`"" 2>&1
+        $attribExe = Join-Path $env:SystemRoot 'System32\attrib.exe'
+        try { $null = & $attribExe $attribOp $VhdPath 2>&1 } catch { $lastErr = $_.Exception.Message }
         try { $isSet = ([bool](Get-Item -LiteralPath $VhdPath -Force -ErrorAction Stop).IsReadOnly -eq $ReadOnly) } catch { $lastErr = $_.Exception.Message }
         if ($isSet) {
             Write-Log "Vault file attribute: $state" "OK"
@@ -1162,12 +1168,12 @@ function Set-VaultReadOnly {
         }
         if (-not $lastErr) { $lastErr = "file attribute did not change — antivirus/Controlled Folder Access may be blocking it" }
 
-        # If CFA is blocking the app's own write, allow the SecureVault host and retry
+        # If CFA is blocking the attribute change, allow attrib.exe through CFA and retry
         if (-not $cfaTried) {
             $cfaTried = $true
             if (Grant-CFAHostAccess) {
-                Write-Log "Waiting for Controlled Folder Access to apply the SecureVault host exception..." "INFO"
-                Start-Sleep -Seconds 5
+                Write-Log "Waiting for Controlled Folder Access to apply the attrib.exe exception..." "INFO"
+                Start-Sleep -Seconds 6
                 $waitedForCfa = $true
             }
         }
@@ -1215,7 +1221,7 @@ function Enable-CFA {
         Set-MpPreference -EnableControlledFolderAccess Enabled -ErrorAction Stop
         Add-MpPreference -ControlledFolderAccessProtectedFolders $VaultFolder -ErrorAction Stop
         Write-Log "CFA ON — Windows Defender now blocks unauthorised writes to '$VaultFolder'." "OK"
-        # Allow the app host so SecureVault itself can still set/clear the read-only attribute on lock/open
+        # Allow only attrib.exe so SecureVault itself can still set/clear the read-only attribute on lock/open
         $null = Grant-CFAHostAccess
     } catch {
         Write-Log "CFA: $_" "WARN"
@@ -1271,11 +1277,32 @@ function Protect-CanaryFiles {
 function Test-CanaryFiles {
     param([string[]]$SourcePaths)
     $issues = [System.Collections.Generic.List[string]]::new()
+    # Sources covered by the last successful backup baseline are expected to still
+    # have their canary; brand-new sources (no baseline entries yet) are not.
+    $tracked = @{}
+    $baselinePath = Get-SourceBaselinePath
+    if (-not [string]::IsNullOrWhiteSpace($baselinePath) -and (Test-Path -LiteralPath $baselinePath)) {
+        try {
+            $saved = Get-Content -LiteralPath $baselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved -and $saved.Files) {
+                foreach ($p in $saved.Files.PSObject.Properties) {
+                    $name = [string]$p.Name
+                    $idx = $name.IndexOf('\')
+                    $rootKey = if ($idx -ge 0) { $name.Substring(0, $idx) } else { $name }
+                    $tracked[$rootKey] = $true
+                }
+            }
+        } catch { }
+    }
     foreach ($src in $SourcePaths) {
         if (-not (Test-Path $src -PathType Container)) { continue }
         $cp = Join-Path $src $script:CanaryName
         if (-not (Test-Path $cp)) {
-            $issues.Add("MISSING canary in: $src")
+            $srcName = ($src -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
+            if ([string]::IsNullOrWhiteSpace($srcName)) { $srcName = Split-Path $src -Leaf }
+            if ($tracked.ContainsKey($srcName)) {
+                $issues.Add("MISSING canary in: $src")
+            }
         } else {
             $content = Get-Content $cp -Raw -ErrorAction SilentlyContinue
             if ($content -notmatch 'SecureVault canary') {
@@ -1710,6 +1737,152 @@ function Test-BackupAnomaly {
     }
 }
 
+# ─── PRE-OPEN SOURCE CHANGE DETECTION ────────────────────────────────────────
+# Fast metadata baseline (size + LastWriteTimeUtc) stored outside the vault so
+# source changes can be checked BEFORE the vault is mounted or unlocked.
+function Get-SourceBaselinePath {
+    if ([string]::IsNullOrWhiteSpace($script:ConfigPath)) { return $null }
+    $dir  = Split-Path -Path $script:ConfigPath -Parent
+    $leaf = Split-Path -Path $script:ConfigPath -Leaf
+    if ($leaf -eq 'config.json') { return (Join-Path $dir 'source_baseline.json') }
+    if ($leaf -match '^config_(.+)\.json$') { return (Join-Path $dir ("source_baseline_" + $Matches[1] + '.json')) }
+    return (Join-Path $dir 'source_baseline.json')
+}
+
+function Get-SourceStateMap {
+    param(
+        [string[]]$SourcePaths = @(),
+        [string[]]$ExcludePatterns = @(),
+        [hashtable]$SourceExcludePatterns = @{}
+    )
+    $state = @{}
+    if ($null -eq $SourceExcludePatterns) { $SourceExcludePatterns = @{} }
+    $activeRules = @($ExcludePatterns | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    foreach ($src in @($SourcePaths)) {
+        if ([string]::IsNullOrWhiteSpace($src)) { continue }
+        $sourceRules = @(Get-EffectiveExcludeRules -SourcePath $src -GlobalRules $activeRules -SourceExcludePatterns $SourceExcludePatterns)
+        $srcName = ($src -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
+        if ([string]::IsNullOrWhiteSpace($srcName)) { $srcName = Split-Path $src -Leaf }
+        if (Test-Path -LiteralPath $src -PathType Container) {
+            $srcClean = $src.TrimEnd([char[]]@('\', '/'))
+            Get-ChildItem -LiteralPath $srcClean -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+                $rel = $_.FullName.Substring($srcClean.Length + 1)
+                if (Test-PathExcluded -RelativePath $rel -ExcludeRules $sourceRules) { return }
+                try { $state["$srcName\$rel"] = "$($_.Length)|$($_.LastWriteTimeUtc.Ticks)" } catch { }
+            }
+        } elseif (Test-Path -LiteralPath $src -PathType Leaf) {
+            $leafName = Split-Path $src -Leaf
+            if (Test-PathExcluded -RelativePath $leafName -ExcludeRules $sourceRules) { continue }
+            $fi = Get-Item -LiteralPath $src -Force -ErrorAction SilentlyContinue
+            if ($fi) { $state[$srcName] = "$($fi.Length)|$($fi.LastWriteTimeUtc.Ticks)" }
+        }
+    }
+    return ,$state
+}
+
+function Save-SourceBaseline {
+    param(
+        [string[]]$SourcePaths = @(),
+        [string[]]$ExcludePatterns = @(),
+        [hashtable]$SourceExcludePatterns = @{}
+    )
+    $path = Get-SourceBaselinePath
+    if ([string]::IsNullOrWhiteSpace($path)) { return $false }
+    try {
+        $state = Get-SourceStateMap -SourcePaths $SourcePaths -ExcludePatterns $ExcludePatterns -SourceExcludePatterns $SourceExcludePatterns
+        if ($null -eq $state) { $state = @{} }
+        $dir = Split-Path -Path $path -Parent
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $payload = [PSCustomObject]@{
+            SavedAt = (Get-Date).ToString('o')
+            Count   = @($state.Keys).Count
+            Files   = $state
+        }
+        $payload | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $path -Encoding UTF8
+        Write-Log "Source change baseline saved ($(@($state.Keys).Count) files)." "INFO"
+        return $true
+    } catch {
+        Write-Log "Could not save source change baseline: $_" "WARN"
+        return $false
+    }
+}
+
+function Test-SourceChangeAnomaly {
+    param(
+        [string[]]$SourcePaths = @(),
+        [string[]]$ExcludePatterns = @(),
+        [hashtable]$SourceExcludePatterns = @{},
+        [float]$ThresholdPct = 40,
+        [int]$MinChanged = 5
+    )
+    try {
+        $path = Get-SourceBaselinePath
+        if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) {
+            Write-Log "No source change baseline yet - it will be saved after the next successful backup." "INFO"
+            return $null
+        }
+        $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+        if (-not $saved -or -not $saved.Files) { return $null }
+        $old = @{}
+        foreach ($p in $saved.Files.PSObject.Properties) { $old[$p.Name] = [string]$p.Value }
+        $new = Get-SourceStateMap -SourcePaths $SourcePaths -ExcludePatterns $ExcludePatterns -SourceExcludePatterns $SourceExcludePatterns
+        if ($null -eq $new) { $new = @{} }
+
+        # Current rules per source root, so rules changed since the last baseline
+        # (or exclusions added later) don't turn excluded files into false alerts.
+        $activeRules = @($ExcludePatterns | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        $keyMeta = @{}
+        foreach ($src in @($SourcePaths)) {
+            if ([string]::IsNullOrWhiteSpace($src)) { continue }
+            $sn = ($src -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
+            if ([string]::IsNullOrWhiteSpace($sn)) { $sn = Split-Path $src -Leaf }
+            $sr = @(Get-EffectiveExcludeRules -SourcePath $src -GlobalRules $activeRules -SourceExcludePatterns $SourceExcludePatterns)
+            $leaf = if (Test-Path -LiteralPath $src -PathType Leaf) { Split-Path $src -Leaf } else { $null }
+            $keyMeta[$sn] = @{ Rules = $sr; Leaf = $leaf }
+        }
+
+        $keys = New-Object System.Collections.Generic.List[string]
+        foreach ($k in @(@($old.Keys) + @($new.Keys) | Sort-Object -Unique)) {
+            $slash = $k.IndexOf('\')
+            if ($slash -ge 0) {
+                $rootKey = $k.Substring(0, $slash)
+                $rel     = $k.Substring($slash + 1)
+            } else {
+                $rootKey = $k
+                $rel     = if ($keyMeta.ContainsKey($rootKey) -and $keyMeta[$rootKey].Leaf) { $keyMeta[$rootKey].Leaf } else { $k }
+            }
+            if ($keyMeta.ContainsKey($rootKey)) {
+                $kr = @($keyMeta[$rootKey].Rules)
+                if ($kr.Count -gt 0 -and (Test-PathExcluded -RelativePath $rel -ExcludeRules $kr)) { continue }
+            }
+            $keys.Add($k)
+        }
+
+        $total = [Math]::Max($keys.Count, 1)
+        $changed = 0
+        $samples = New-Object System.Collections.Generic.List[string]
+        foreach ($k in $keys) {
+            $ov = if ($old.ContainsKey($k)) { [string]$old[$k] } else { $null }
+            $nv = if ($new.ContainsKey($k)) { [string]$new[$k] } else { $null }
+            if ($ov -ne $nv) {
+                $changed++
+                if ($samples.Count -lt 5) { $samples.Add($k) }
+            }
+        }
+        $pct = [Math]::Round(($changed / $total) * 100, 1)
+        if ($pct -ge $ThresholdPct -and $changed -ge $MinChanged) {
+            $msg = "Source change alert: $changed of $total files ($pct%) changed since the last backup — possible ransomware activity!"
+            if ($samples.Count -gt 0) { $msg += "`nExamples: " + ($samples -join ', ') }
+            return $msg
+        }
+        Write-Log "Pre-open source change check: $changed/$total files changed ($pct%) — normal." "OK"
+        return $null
+    } catch {
+        Write-Log "Source change check error: $_" "WARN"
+        return $null
+    }
+}
+
 # ─── NETWORK ISOLATION WARNING ────────────────────────────────────────────────
 function Test-NetworkConnection {
     try {
@@ -1983,18 +2156,31 @@ function Remove-SecureFile {
 }
 
 # ─── WORM MODE (Write-Once deny-delete ACL) ───────────────────────────────────
+function Test-WormDenyAce {
+    param($Rule, [string]$SidValue)
+    if ($null -eq $Rule) { return $false }
+    if ($Rule.AccessControlType -ne [System.Security.AccessControl.AccessControlType]::Deny) { return $false }
+    $rights = [System.Security.AccessControl.FileSystemRights]$Rule.FileSystemRights
+    if (($rights -band [System.Security.AccessControl.FileSystemRights]::Delete) -eq 0) { return $false }
+    $identity = $Rule.IdentityReference
+    if ($null -eq $identity) { return $false }
+    try {
+        $sid = $identity.Translate([System.Security.Principal.SecurityIdentifier]).Value
+        if ($sid -eq $SidValue) { return $true }
+    } catch { }
+    $idVal = [string]$identity.Value
+    return ($idVal -eq 'Everyone' -or $idVal -eq $SidValue)
+}
+
 function Set-WormMode {
     param([string]$FolderPath, [bool]$Enable)
     try {
         $acl = Get-Acl $FolderPath
+        $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
+        $sidValue = $sid.Value
         if ($Enable) {
-            $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
-            $already = $acl.Access | Where-Object {
-                $_.AccessControlType -eq "Deny" -and
-                ($_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Delete) -and
-                (try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $sid.Value } catch { $false })
-            }
-            if ($already) {
+            $already = @($acl.Access | Where-Object { Test-WormDenyAce -Rule $_ -SidValue $sidValue })
+            if ($already.Count -gt 0) {
                 Write-Log "WORM mode already ON — '$FolderPath' is deny-delete." "INFO"
                 return $true
             }
@@ -2006,13 +2192,9 @@ function Set-WormMode {
             Write-Log "WORM mode ON — '$FolderPath' is now deny-delete." "OK"
             return $true
         } else {
-            $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
             # Remove only the specific deny rule SecureVault added — do not touch unrelated deny ACEs
-            $acl.Access | Where-Object {
-                $_.AccessControlType -eq "Deny" -and
-                $_.FileSystemRights -band [System.Security.AccessControl.FileSystemRights]::Delete -and
-                (try { $_.IdentityReference.Translate([System.Security.Principal.SecurityIdentifier]).Value -eq $sid.Value } catch { $false })
-            } | ForEach-Object { $acl.RemoveAccessRule($_) | Out-Null }
+            $toRemove = @($acl.Access | Where-Object { Test-WormDenyAce -Rule $_ -SidValue $sidValue })
+            foreach ($r in $toRemove) { $acl.RemoveAccessRule($r) | Out-Null }
             Set-Acl $FolderPath $acl
             Write-Log "WORM mode OFF — '$FolderPath' delete access restored." "OK"
             return $true
@@ -2073,7 +2255,7 @@ function Lock-VaultVHD {
     }
 
     # Dismount throws if the VHD is still attached — only continue after confirmed detach
-    Dismount-VaultVHD -VhdPath $VhdPath -DriveLetter $letter
+    $null = Dismount-VaultVHD -VhdPath $VhdPath -DriveLetter $letter
 
     if ($script:VaultMountLetter -and (-not $letter -or $script:VaultMountLetter -eq $letter)) {
         $script:VaultMountLetter = $null
@@ -3552,9 +3734,53 @@ $btnOpenBack.Add_Click({
     # in try/finally, so the Busy flag can never be left stuck by an early return.
     $script:BackupInProgress = $true
     $btnOpenBack.Enabled    = $false
-    $script:lblStatus.Text  = "Mounting and backing up..."
+    $script:lblStatus.Text  = "Checking sources before opening vault..."
 
     try {
+        $sources = @($script:lstSources.Items)
+        Sync-SelectedSourceRules
+        $excludes = @(ConvertTo-ExcludeRules -Text $script:txtExclude.Text -LogRejected)
+        $sourceExcludes = ConvertTo-SourceExcludeMap -Entries $script:SourceExcludeRules
+
+        # ── Pre-open source checks ──────────────────────────────────────────
+        # Run BEFORE the vault is mounted or unlocked so ransomware-modified
+        # sources can never touch the vault while it is open.
+        $canaryIssues = Test-CanaryFiles -SourcePaths $sources
+        if ($canaryIssues.Count -gt 0) {
+            $msg = "RANSOMWARE ALERT — canary file anomaly detected:`n`n" +
+                   ($canaryIssues -join "`n") +
+                   "`n`n⚠ This may indicate ransomware activity in your backup sources." +
+                   "`n`nAbort backup to protect the vault, or continue anyway (RISKY)?"
+            $ca = Show-MessageBox ($msg, "Canary Alert",
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Stop)
+            if ($ca -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Write-Log "Backup ABORTED by user after canary alert (vault was NOT opened)." "WARN"
+                $script:lblStatus.Text      = "Backup ABORTED — canary alert (vault stays closed)"
+                $script:lblStatus.ForeColor = $clrAccent2
+                return
+            }
+        }
+
+        $srcChangeAlert = Test-SourceChangeAnomaly -SourcePaths $sources `
+                            -ExcludePatterns $excludes `
+                            -SourceExcludePatterns $sourceExcludes
+        if ($srcChangeAlert) {
+            Write-Log $srcChangeAlert "WARN"
+            $sa = Show-MessageBox (
+                "$srcChangeAlert`n`nThe vault has NOT been opened.`n`nAbort backup to protect the vault, or continue anyway (RISKY)?",
+                "Source Change Alert",
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Stop)
+            if ($sa -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Write-Log "Backup ABORTED by user before vault was opened (source change alert)." "WARN"
+                $script:lblStatus.Text      = "Backup ABORTED — source change alert (vault stays closed)"
+                $script:lblStatus.ForeColor = $clrAccent2
+                return
+            }
+        }
+
+        $script:lblStatus.Text = "Mounting and backing up..."
         $drvTest          = "${letter}:\"
         $wasAlreadyMounted = Test-Path $drvTest
 
@@ -3593,30 +3819,7 @@ $btnOpenBack.Add_Click({
         # Lift WORM deny-delete while the vault is mounted for this backup (mirror/prune need delete rights)
         try { $null = Set-VaultWormProtection -DriveLetter $letter -Enable $false } catch { Write-Log "Could not lift WORM mode: $_" "WARN" }
 
-        $sources = @($script:lstSources.Items)
-
-        # Canary check — warn if canary files are missing or tampered
-        $canaryIssues = Test-CanaryFiles -SourcePaths $sources
-        if ($canaryIssues.Count -gt 0) {
-            $msg = "RANSOMWARE ALERT — canary file anomaly detected:`n`n" +
-                   ($canaryIssues -join "`n") +
-                   "`n`n⚠ This may indicate ransomware activity in your backup sources." +
-                   "`n`nAbort backup to protect the vault, or continue anyway (RISKY)?"
-            $ca = Show-MessageBox ($msg, "Canary Alert",
-                [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                [System.Windows.Forms.MessageBoxIcon]::Stop)
-            if ($ca -eq [System.Windows.Forms.DialogResult]::Yes) {
-                Write-Log "Backup ABORTED by user after canary alert." "WARN"
-                $script:lblStatus.Text      = "Backup ABORTED — canary alert (vault is still open)"
-                $script:lblStatus.ForeColor = $clrAccent2
-                return
-            }
-        }
-
         # Space check (respects global + per-source exclude rules)
-        Sync-SelectedSourceRules
-        $excludes = @(ConvertTo-ExcludeRules -Text $script:txtExclude.Text -LogRejected)
-        $sourceExcludes = ConvertTo-SourceExcludeMap -Entries $script:SourceExcludeRules
         if (-not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes)) {
             $sp = Show-MessageBox (
                 "Not enough free space in the vault for this backup.`n`nContinue anyway or abort?",
@@ -3648,6 +3851,8 @@ $btnOpenBack.Add_Click({
 
         # Plant canaries in sources for next run's tripwire check
         Protect-CanaryFiles -SourcePaths $sources
+        # Save source baseline after a successful backup for the next pre-open change check
+        $null = Save-SourceBaseline -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes
 
         Save-Config   # keep settings current
         Update-Dashboard
@@ -3983,6 +4188,30 @@ if ($AutoBackup) {
 
         Write-Log "Vault: $vhdPath  Drive: ${letter}:  Sources: $($sources.Count)"
 
+        # ── Pre-open source checks ──────────────────────────────────────────
+        # Run BEFORE the vault is mounted or unlocked so ransomware-modified
+        # sources can never touch the vault while it is open.
+        $canaryIssues = Test-CanaryFiles -SourcePaths $sources
+        if ($canaryIssues.Count -gt 0) {
+            foreach ($ci in $canaryIssues) { Write-Log "CANARY ALERT: $ci" "ERR" }
+            Write-Log "AUTO-BACKUP ABORTED — canary alert before vault open (vault stays closed)." "ERR"
+            Write-EventNotification "SecureVault AUTO-BACKUP ABORTED:`n$($canaryIssues -join '; ')" "Error"
+            Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup ABORTED: canary alert (vault not opened)"
+            exit 2
+        }
+        if ($sources.Count -gt 0) {
+            $srcChangeAlert = Test-SourceChangeAnomaly -SourcePaths $sources `
+                                -ExcludePatterns $excludes `
+                                -SourceExcludePatterns $sourceExcludes
+            if ($srcChangeAlert) {
+                Write-Log $srcChangeAlert "ERR"
+                Write-Log "AUTO-BACKUP ABORTED — source change alert before vault open (vault stays closed)." "ERR"
+                Write-EventNotification "SecureVault AUTO-BACKUP ABORTED — source change alert:`n$srcChangeAlert" "Error"
+                Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup ABORTED: source change alert (vault not opened)"
+                exit 4
+            }
+        }
+
         # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
         $drvTest           = "${letter}:\"
         $wasAlreadyMounted = Test-Path $drvTest
@@ -4016,21 +4245,14 @@ if ($AutoBackup) {
             exit 1
         }
 
-        # Canary check
-        $canaryIssues = Test-CanaryFiles -SourcePaths $sources
-        if ($canaryIssues.Count -gt 0) {
-            foreach ($ci in $canaryIssues) { Write-Log "CANARY ALERT: $ci" "ERR" }
-            Write-Log "AUTO-BACKUP ABORTED — canary alert (vault protected from possible ransomware)." "ERR"
-            Write-EventNotification "SecureVault AUTO-BACKUP ABORTED:`n$($canaryIssues -join '; ')" "Error"
-            Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
-            exit 2
-        }
+        # Lift WORM deny-delete while the vault is mounted for this backup (mirror/prune need delete rights)
+        try { $null = Set-VaultWormProtection -DriveLetter $letter -Enable $false } catch { Write-Log "Could not lift WORM mode: $_" "WARN" }
 
         # Space check
         if ($sources.Count -gt 0 -and -not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes)) {
             Write-Log "AUTO-BACKUP ABORTED — insufficient space in vault." "ERR"
             Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: insufficient vault space." "Error"
-            Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+            try { $null = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter -ApplyWorm ([bool]$cfg.ChkWorm) } catch { Write-Log "Auto-backup abort lock failed: $_" "WARN" }
             exit 3
         }
 
@@ -4047,6 +4269,8 @@ if ($AutoBackup) {
                         -SourceExcludePatterns $sourceExcludes
             Write-Log "Backup complete — $dest" "OK"
             Protect-CanaryFiles -SourcePaths $sources
+            # Save source baseline after a successful backup for the next pre-open change check
+            $null = Save-SourceBaseline -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes
             # Post-script
             if ($postScript -and (Test-Path $postScript)) {
                 Write-Log "Running post-backup script: $postScript"
@@ -4056,20 +4280,33 @@ if ($AutoBackup) {
             Write-Log "No sources configured — skipping file copy." "WARN"
         }
 
-        Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
+        $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter `
+                    -ApplyReadOnly ([bool]$cfg.ChkReadOnly) `
+                    -ApplyVSS ([bool]$cfg.ChkVSS) `
+                    -SecondaryPath ([string]$secPath) `
+                    -ApplyWorm ([bool]$cfg.ChkWorm)
+        $lockWarnings = @($lockRes.Warnings)
+        foreach ($lw in $lockWarnings) { Write-Log "PROTECTION WARNING: $lw" "WARN" }
 
-        if ($cfg.ChkReadOnly) { Set-VaultReadOnly   -VhdPath $vhdPath -ReadOnly $true }
-        if ($cfg.ChkVSS)      { Enable-ShadowCopy   -VhdPath $vhdPath }
-        if ($secPath)         { Copy-VaultToSecondary -VhdPath $vhdPath -Destination $secPath }
-
-        Write-Log "AUTO-BACKUP finished successfully." "OK"
-        Write-EventNotification "SecureVault AUTO-BACKUP completed successfully.`nVault: $vhdPath`nDestination: $dest" "Information"
+        $doneLevel = if ($lockWarnings.Count -gt 0) { "WARN" } else { "OK" }
+        Write-Log "AUTO-BACKUP finished successfully." $doneLevel
+        $eventMsg = "SecureVault AUTO-BACKUP completed successfully.`nVault: $vhdPath`nDestination: $dest"
+        if ($lockWarnings.Count -gt 0) { $eventMsg += "`nProtection warnings: " + ($lockWarnings -join '; ') }
+        Write-EventNotification $eventMsg "Information"
         Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup completed: $dest"
     } catch {
-        Write-Log "AUTO-BACKUP ERROR: $_" "ERR"
+        $autoErr = $_.Exception.Message
+        Write-Log "AUTO-BACKUP ERROR: $autoErr" "ERR"
+        try {
+            if ($cfg -and $letter -and $vhdPath -and ((Test-Path -LiteralPath "${letter}:\") -or ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true))) {
+                $null = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter -ApplyReadOnly ([bool]$cfg.ChkReadOnly) -ApplyWorm ([bool]$cfg.ChkWorm)
+            }
+        } catch {
+            Write-Log "Could not lock/dismount vault after auto-backup error: $_" "WARN"
+        }
         Add-BackupHistory -Status "ERR" -Dest "" -FileCount 0 -Duration "0s"
-        Write-EventNotification "SecureVault AUTO-BACKUP FAILED: $_" "Error"
-        Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup FAILED: $_"
+        Write-EventNotification "SecureVault AUTO-BACKUP FAILED: $autoErr" "Error"
+        Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup FAILED: $autoErr"
         exit 1
     }
     exit 0
@@ -4130,6 +4367,7 @@ $form.Add_FormClosed({
 
 # ─── AUTO-LOCK ON CLOSE ──────────────────────────────────────────────────────
 $form.Add_FormClosing({
+    $closingArgs = $_   # keep the FormClosingEventArgs — inner catch blocks reuse $_
     Save-Config   # persist any settings edits before exit
     if (-not $script:VaultMountLetter) { return }   # vault already locked — nothing to do
 
@@ -4145,24 +4383,31 @@ $form.Add_FormClosing({
         [System.Windows.Forms.MessageBoxIcon]::Warning)
 
     if ($r -eq [System.Windows.Forms.DialogResult]::Cancel) {
-        $_.Cancel = $true    # stay open
+        $closingArgs.Cancel = $true    # stay open
         return
     }
 
     if ($r -eq [System.Windows.Forms.DialogResult]::Yes) {
         $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
+        $secPath = $script:txtSecondary.Text.Trim()
         try {
-            Dismount-VaultVHD -VhdPath $vhdPath -DriveLetter $script:VaultMountLetter
-            $script:VaultMountLetter = $null
-            if ($script:chkReadOnly.Checked) { Set-VaultReadOnly -VhdPath $vhdPath -ReadOnly $true }
-            if ($script:chkVSS.Checked)      { Enable-ShadowCopy -VhdPath $vhdPath }
-            $secPath = $script:txtSecondary.Text.Trim()
-            if (-not [string]::IsNullOrWhiteSpace($secPath)) {
-                Copy-VaultToSecondary -VhdPath $vhdPath -Destination $secPath
-            }
+            $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $script:VaultMountLetter `
+                        -ApplyReadOnly ([bool]$script:chkReadOnly.Checked) `
+                        -ApplyVSS ([bool]$script:chkVSS.Checked) `
+                        -SecondaryPath $secPath `
+                        -ApplyWorm ([bool]$script:chkWorm.Checked)
+            foreach ($w in @($lockRes.Warnings)) { Write-Log "Auto-lock on close warning: $w" "WARN" }
             Write-Log "Vault auto-locked on program close." "OK"
         } catch {
-            Write-Log "Auto-lock on close error: $_" "WARN"
+            $errText = $_.Exception.Message
+            Write-Log "Auto-lock on close error: $errText" "WARN"
+            $closingArgs.Cancel = $true   # keep app open so the vault is not left mounted silently
+            try {
+                Show-MessageBox (
+                    "Auto-lock failed:`n$errText`n`nThe vault may still be mounted, so the app will stay open.`nClose any files or programs using the vault, then try again — or choose No when closing to leave it mounted.",
+                    "Lock Failed") | Out-Null
+            } catch { }
+            return
         }
     }
 })

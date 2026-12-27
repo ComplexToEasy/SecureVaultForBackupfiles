@@ -71,17 +71,34 @@ automatically and opens the SecureVault window.
 - Default rules: `*.tmp  *.log  ~$*  Thumbs.db`.
 
 ### 5. Create the Vault
-Click **CREATE VAULT**. SecureVault creates the `.vhd`, mounts it temporarily on
-the chosen letter, and enables BitLocker if selected.
+Click **CREATE VAULT**. SecureVault validates the path, size, and chosen drive
+letter before calling diskpart (rejecting an existing file or a drive letter
+already in use), creates and formats the `.vhd`, waits for the drive to appear,
+and verifies the volume label. If a step fails, only the partially created VHD
+from that attempt is cleaned up. BitLocker is enabled when selected; if
+encryption fails, the vault is still saved but the app shows a
+**"Vault Created — Encryption Failed"** warning instead of claiming clean success.
 
 ### 6. Run a Backup
-Click **OPEN+BACKUP**. The vault is mounted (unlocked if needed), every source is
-copied in with Robocopy into a timestamped folder (e.g. `Backup_20250601_143022`),
-and the run is recorded in the history log.
+Click **OPEN+BACKUP**. First, **before the vault is mounted or unlocked**, SecureVault
+checks the backup sources: it verifies the hidden canary files (for sources covered by
+a previous backup) and compares current source sizes/timestamps against the baseline
+saved after the last successful backup. If a canary is missing/tampered or at least 40%
+of source files (minimum 5 files) changed, you get an alert and can abort while the
+vault is still closed. If the checks pass, the vault is mounted (unlocked if needed),
+every source is copied in with Robocopy into a timestamped folder (e.g.
+`Backup_20250601_143022`), and the run is recorded in the history log. If WORM mode is
+enabled, its deny-delete ACL is temporarily lifted while the vault is open so backups
+and restores can write, then automatically re-armed before the vault is locked. A fresh
+source baseline is saved after the backup succeeds.
 
 ### 7. Lock the Vault ← most important step
-Click **LOCK VAULT**. The vault is flushed, dismounted, and the configured
-protection layers are applied. The vault is now offline and protected.
+Click **LOCK VAULT**. WORM deny-delete is applied while the vault is still mounted,
+then BitLocker is locked, the VHD is dismounted, and the remaining protection
+layers (read-only attribute, VSS snapshot, secondary copy) are applied. If a layer
+reports a problem, the app tells you which layers warned rather than claiming full
+success. If the VHD cannot be detached (for example a file is still open from the
+vault), the lock stops with an error and the vault remains mounted.
 
 > **Daily routine:** open the tool → **OPEN+BACKUP** → **LOCK VAULT**. Keep the
 > vault locked except while actively backing up or restoring.
@@ -93,7 +110,7 @@ protection layers are applied. The vault is now offline and protected.
 | Button | What it does |
 |---|---|
 | **CREATE VAULT** | Creates and formats the `.vhd`, mounts it, enables BitLocker |
-| **OPEN+BACKUP** | Mounts/unlocks the vault, runs a backup of all sources, updates history |
+| **OPEN+BACKUP** | Checks sources first (canary + source-change baseline), then mounts/unlocks the vault, runs a backup of all sources, updates history |
 | **LOCK VAULT** | Dismounts the vault and applies protection layers |
 | **OPEN VAULT** | Mounts the vault and opens it in Explorer (for manual restore) |
 | **Key** | Exports the BitLocker recovery key |
@@ -109,17 +126,18 @@ protection layers are applied. The vault is now offline and protected.
 Selectable in the **Protection Layers** section:
 
 1. **BitLocker AES-256 encryption** — the vault contents are unreadable without the password.
-2. **Read-only file attribute** — set on the `.vhd` after locking (removed before opening). Most ransomware skips read-only files.
+2. **Read-only file attribute** — set on the `.vhd` after locking (removed before opening). The tool verifies the attribute actually changed; while Controlled Folder Access is enabled it allowlists only Windows' `attrib.exe` so this setting can still be applied. Most ransomware skips read-only files.
 3. **Shadow Copies (VSS)** — a snapshot after each lock, so the `.vhd` can be rolled back via *Previous Versions*. **Configure VSS Now** sets it up immediately.
-4. **Controlled Folder Access (Windows Defender)** — blocks unauthorized writes to the vault folder. **Enable CFA Now** turns it on.
+4. **Controlled Folder Access (Windows Defender)** — blocks unauthorized writes to the vault folder. **Enable CFA Now** turns it on (and allowlists `attrib.exe` for read-only management only; PowerShell and other apps stay blocked).
 5. **Secondary copy** — copies the locked `.vhd` to a second path after every lock (USB drive, NAS, or cloud-sync folder).
 
 Additional options:
 
-- **WORM mode** — deny-delete on backup folders, so past backups cannot be deleted even by ransomware with admin rights.
-- **Canary files** — decoy files inside the vault used to detect tampering.
-- **VHD integrity hash** — a baseline hash of the locked `.vhd`; if it doesn't match on the next open, SecureVault warns you before proceeding.
-- **Backup anomaly check** — flags suspicious changes in backup size/count between runs.
+- **WORM mode** — deny-delete on backup folders, so past backups cannot be deleted even by ransomware with admin rights. Re-applied automatically before lock and suspended only while the vault is open for backup/restore.
+- **Canary files** — hidden `_canary_securevault.txt` sentinel files planted in each source folder after a successful backup and verified **before the vault is opened**; a missing or tampered canary alerts you to possible ransomware.
+- **Pre-open source change check** — after each successful backup SecureVault saves a size/timestamp baseline of the source files (`source_baseline.json`, per profile). Before mounting the vault it compares the current files; if 40% or more changed (and at least 5 files), it warns you while the vault is still closed. Excluded files are ignored and the baseline is refreshed after the next successful backup.
+- **VHD integrity hash** — a baseline hash of the locked `.vhd`; if it doesn't match before opening, SecureVault warns you before proceeding.
+- **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of file hashes changed.
 - **Network isolation warning** — alerts you if a network connection is active when opening the vault.
 - **3-2-1 status panel** — tracks whether you have 3 copies, on 2 media, with 1 off-site/secondary.
 
@@ -132,6 +150,7 @@ The **Scheduled Auto-Backup** section registers a Windows Task Scheduler task
 
 - Multiple independent schedules are supported (**Add Schedule** / **Remove Selected**).
 - Each run opens the vault, performs the backup and locks it again automatically.
+- Before mounting the vault, auto-backup runs the same canary and source-change checks. If either alerts, the run aborts without opening the vault (logged to the auto-backup log, Windows Event Log, and webhook).
 - **Run Now** executes a schedule immediately; **Refresh** reloads the list.
 - **Keep last N backup copies** — older copies inside the vault are pruned automatically.
 - Add your backup sources before creating a schedule.
@@ -179,6 +198,7 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 | `vaultpwd_<profile>.dat` | Optional saved password for a named profile, protected with Windows DPAPI |
 | `backup_history.json` | Backup run history |
 | `vault_hash.dat` | Integrity baseline for the `.vhd` |
+| `source_baseline.json` / `source_baseline_<profile>.json` | Pre-open source change-detection baseline (file sizes/timestamps, per profile) |
 | `profiles.json` | Saved profile names and the last active profile |
 
 Scheduled backups remember the profile they were created under (shown in the
@@ -202,11 +222,17 @@ Scheduled backups remember the profile they were created under (shown in the
 | Problem | Solution |
 |---|---|
 | "Not Administrator" warning | Right-click `Launch_SecureVault.bat` → Run as administrator |
-| Drive letter already in use | Change the mount letter to X, Z, Q, etc. |
+| Drive letter already in use | Change the mount letter to X, Z, Q, etc. — or click **LOCK VAULT** on the currently open vault before creating another |
+| CREATE VAULT fails | Read the error message: it reports an existing file, a drive letter in use, a formatting/diskpart failure, or a failed drive-letter verification |
+| "Encryption Failed" after create | BitLocker is unavailable (often Windows Home) or failed to start. The vault is open but unencrypted; check the log, or enable BitLocker / recreate the vault |
+| LOCK VAULT says vault may still be mounted | Close any files, Explorer windows, or programs using the vault drive, then click **LOCK VAULT** again. The app will not claim the vault is offline until detach is confirmed |
+| "Vault Locked — Warnings" | The vault is offline, but the named layer failed (for example read-only attribute, VSS, or secondary copy). Check the activity log and fix that layer before relying on it |
 | BitLocker not available | Windows Home edition — vault still works offline without encryption |
 | diskpart fails | Ensure no other diskpart session is running; close Disk Management |
 | Can't open vault after reboot | Use **OPEN VAULT** — it remounts the `.vhd` |
 | VHD integrity alert on open | The `.vhd` changed while locked; investigate before continuing (a shadow copy may help roll back) |
+| "Source Change Alert" before backup | 40% or more of source files (at least 5) changed since the last backup. Investigate the sources for ransomware; choosing Yes/Abort leaves the vault closed and unmounted |
+| "Canary Alert" before backup | A canary file in a source is missing or altered. Check the source for ransomware before continuing; aborting keeps the vault closed |
 | Scheduled backup didn't run | Check the `AutoBackup_*.log` files and the `SecureVaultAutoBackup` entry in Task Scheduler |
 | Backup is too large (e.g. project folders) | Add `node_modules`, `.bin`, `dist`, etc. to **Exclude rules** (global) or to a selected source's own rules; the next backup removes them from `Backup_Current` and size suggestions account for them |
 
@@ -224,6 +250,7 @@ Scheduled backups remember the profile they were created under (shown in the
 - `README.md` — this guide
 - `SecureVault_Documentation.docx` — detailed reference document
 - `PROJECT_SUMMARY.md` — technical overview of the codebase
+- `TODO.md` — prioritized enhancement roadmap and progress tracker
 
 To regenerate the Word documentation, run `build_doc.ps1`; it writes
 `SecureVault_Documentation.docx` next to itself.

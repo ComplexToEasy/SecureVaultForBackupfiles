@@ -284,7 +284,7 @@ $kwRows += TableDataRow -Cells @('Privileges Required','Administrator') -Widths 
 $kwRows += TableDataRow -Cells @('GUI Framework','Windows Forms (no external dependencies)') -Widths $kwCols -Alt $false
 $kwRows += TableDataRow -Cells @('Backup Engine','Robocopy /MIR (built-in Windows)') -Widths $kwCols -Alt $true
 $kwRows += TableDataRow -Cells @('Script File','SecureVaultBackup.ps1') -Widths $kwCols -Alt $false
-$kwRows += TableDataRow -Cells @('Version','April 2026') -Widths $kwCols -Alt $true
+$kwRows += TableDataRow -Cells @('Version','December 2026') -Widths $kwCols -Alt $true
 $body   += Table -Rows $kwRows -TotalWidth 9072
 $body   += Spacer
 $body   += PageBreak
@@ -317,20 +317,20 @@ $body += Bullet -Text 'At least one special character (!@#$%^&*)'
 $body += Body 'The password is stored using Windows DPAPI (Data Protection API) — bound to the current user account and machine, never stored in plain text. Up to 3 unlock attempts are allowed before lockout with recovery key guidance.'
 
 $body += H2 'Layer 2 — Read-Only File Attribute'
-$body += Body 'After every lock the .vhd file is marked read-only. The tool uses a 5-attempt retry loop with graduated back-off (2s, 3s, 5s, 8s between retries) and a secondary fallback to attrib.exe for edge cases where PowerShell''s token is restricted. The attribute is automatically cleared before the next open.'
+$body += Body 'After every lock the .vhd file is marked read-only and the actual file attribute is verified before success is reported. If Controlled Folder Access or antivirus blocks the change, SecureVault allowlists only Windows'' native attrib.exe through CFA, waits for the policy to apply, and retries with graduated back-off before reporting a lock warning. The attribute is automatically cleared and verified before the next open.'
 $body += Note -Label 'WHY IT WORKS:' -Text 'Studies of real-world ransomware families show the majority skip or fail on read-only files as a built-in compatibility measure to avoid system file corruption.'
 
 $body += H2 'Layer 3 — Windows Shadow Copies (VSS)'
 $body += Body 'After each lock a VSS snapshot is taken of the drive hosting the vault file via the Win32_ShadowCopy WMI class. This enables point-in-time recovery through Windows Explorer (right-click -> Properties -> Previous Versions), providing a rollback mechanism even if the .vhd itself is somehow tampered with while locked.'
 
 $body += H2 'Layer 4 — Controlled Folder Access (CFA)'
-$body += Body 'The vault directory is registered with Windows Defender''s Controlled Folder Access, which blocks all unauthorised applications from writing to that folder. Only applications explicitly whitelisted by the administrator can access it — providing kernel-level write protection independent of the file system.'
+$body += Body 'The vault directory is registered with Windows Defender''s Controlled Folder Access, which blocks all unauthorised applications from writing to that folder. Only applications explicitly whitelisted by the administrator can access it, providing kernel-level write protection independent of the file system. SecureVault allowlists only attrib.exe so it can still set and clear the vault read-only attribute; PowerShell and arbitrary apps remain blocked.'
 
 $body += H2 'Layer 5 — Secondary Copy'
 $body += Body 'After every lock, the entire locked and encrypted .vhd file is optionally copied to a secondary destination (USB drive, NAS, or cloud-sync folder). This fulfils the 3-2-1 backup rule: 3 copies of data, on 2 different media types, with 1 copy offsite.'
 
 $body += H2 'Bonus — WORM Mode'
-$body += Body 'An optional Write-Once Read-Many mode applies a deny-delete ACL to the backup folders using the Windows Everyone SID (S-1-1-0). This prevents even administrator-level processes from deleting backup data. On disable, only the SecureVault-added deny entry is removed — pre-existing ACEs on the folder are left intact.'
+$body += Body 'An optional Write-Once Read-Many mode applies a deny-delete ACL to the backup folders using the Windows Everyone SID (S-1-1-0). This prevents even administrator-level processes from deleting backup data. On disable, only the SecureVault-added deny entry is removed; pre-existing ACEs on the folder are left intact. It is applied while the vault is still mounted during lock, lifted temporarily while the vault is open for backup or restore, and re-armed before every lock or auto-backup abort.'
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  SECTION 3 — BACKUP STORAGE MODEL
@@ -437,8 +437,11 @@ $body += Spacer
 $body += Warn 'A VHD hash mismatch is a serious security event. Do not proceed without investigating the cause.'
 
 $body += H2 'Canary Files'
-$body += Body 'Hidden sentinel files named _canary_securevault.txt are planted in each source directory after every backup. Before the next backup these are checked for existence and content integrity. Ransomware that encrypts or deletes files in the source directories will destroy the canary, triggering an abort before any encrypted data can reach the vault.'
+$body += Body 'Hidden sentinel files named _canary_securevault.txt are planted in each source directory after every successful backup. Before the vault is mounted or unlocked, SecureVault verifies the existence and content of the canary in every source covered by a previous backup baseline (brand-new sources are not flagged). Ransomware that encrypts, deletes, or alters files in a source directory will damage the canary and trigger a pre-open alert before any encrypted data can reach the vault. In the GUI you can abort while the vault stays closed; auto-backup aborts with exit code 2 without mounting the vault.'
 $body += Code '_canary_securevault.txt content: "SecureVault canary — DO NOT DELETE OR MODIFY"'
+
+$body += H2 'Pre-Open Source Change Check'
+$body += Body 'After each successful backup SecureVault stores a metadata baseline of every non-excluded source file (size and LastWriteTimeUtc) at %APPDATA%\SecureVaultTool\source_baseline.json (or source_baseline_<profile>.json for named profiles). Before the vault is mounted or unlocked, both GUI OPEN+BACKUP and auto-backup compare the current source files against this baseline. If 40% or more of the files (and at least 5 files) changed since the last backup, a Source Change Alert warns of possible ransomware activity while the vault is still closed. In the GUI, Yes aborts (recommended) and No continues at your own risk; auto-backup aborts with exit code 4 and never opens the vault. Files excluded by current global or per-source rules are ignored, and the baseline is refreshed only after a successful backup.'
 
 $body += H2 'Recovery Key'
 $body += Body 'During vault creation, the recovery key export dialog is shown in a forced loop. The user cannot advance past this step without either exporting the key or explicitly clicking "Cancel" to accept the risk of permanent data loss. The key is a plain text file recommended to be stored on an offline USB drive kept separately from the PC.'
@@ -473,19 +476,22 @@ $body  += Spacer
 
 $body += H2 'Auto-Backup Execution Sequence'
 $body += Numbered -Text 'Load DPAPI-encrypted config for the scheduled profile from disk'
+$body += Numbered -Text 'Verify canary files in all source directories — abort before mounting if a tracked canary is missing or tampered (exit code 2)'
+$body += Numbered -Text 'Compare current source files against the saved baseline — abort before mounting if >=40% (minimum 5 files) changed (exit code 4)'
 $body += Numbered -Text 'Compute SHA-256 hash of .vhd file and verify against stored baseline — abort if mismatch'
 $body += Numbered -Text 'Mount VHD using diskpart scripting'
 $body += Numbered -Text 'Unlock BitLocker using DPAPI-saved password (no user interaction required)'
-$body += Numbered -Text 'Verify canary files in all source directories — abort if missing or tampered'
-$body += Numbered -Text 'Check available vault space against total source size — abort if insufficient'
+$body += Numbered -Text 'Temporarily lift WORM deny-delete so the backup mirror can update'
+$body += Numbered -Text 'Check available vault space against total source size — abort (and re-arm WORM on lock) if insufficient'
 $body += Numbered -Text 'Run optional pre-backup PowerShell/batch script'
 $body += Numbered -Text 'Execute Start-VaultBackup: snapshot -> Robocopy mirror -> SHA-256 manifest -> anomaly check -> prune'
 $body += Numbered -Text 'Run optional post-backup PowerShell/batch script'
-$body += Numbered -Text 'Replant canary files in source directories'
-$body += Numbered -Text 'Dismount VHD'
-$body += Numbered -Text 'Apply Read-Only attribute to .vhd file (Layer 2)'
+$body += Numbered -Text 'Replant canary files in source directories and refresh the source change baseline'
+$body += Numbered -Text 'Re-arm WORM deny-delete, lock BitLocker, and dismount VHD via the shared Lock-VaultVHD helper'
+$body += Numbered -Text 'Verify Read-Only attribute was actually set on the .vhd file (Layer 2)'
 $body += Numbered -Text 'Create VSS snapshot (Layer 3)'
 $body += Numbered -Text 'Copy locked .vhd to secondary destination (Layer 5)'
+$body += Numbered -Text 'Report any protection-layer warnings in the log, event log, and webhook message'
 $body += Numbered -Text 'Write result to Windows Event Log (Source: SecureVaultBackup, EventId: 1001)'
 $body += Numbered -Text 'Send webhook alert (Slack, Teams, Discord, or custom HTTP endpoint)'
 $body += Numbered -Text 'Prune auto-backup log files older than 30 days'
@@ -614,6 +620,8 @@ $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd.dat','Saved 
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd_<profile>.dat','Saved vault password (named profile) — DPAPI-encrypted') -Widths $fCols -Alt $true
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\backup_history.json','Last 25 backup run records') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vault_hash.dat','VHD integrity hash baseline — DPAPI-encrypted') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\source_baseline.json','Default profile pre-open source change baseline (size + LastWriteTimeUtc)') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\source_baseline_<profile>.json','Named profile pre-open source change baseline') -Widths $fCols -Alt $true
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\profiles.json','Saved profile names and last active profile') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\AutoBackup_*.log','Per-run auto-backup logs (30-day retention)') -Widths $fCols -Alt $true
 $body  += Table -Rows $fRows -TotalWidth 9072
@@ -629,9 +637,13 @@ $fnCols  = @('2800','6272')
 $fnRows  = TableHeaderRow -Headers @('Function','Description') -Widths $fnCols
 
 $functions = @(
-    @('New-VaultVHD',             'Creates a fixed-size VHD file using diskpart scripting, formats as NTFS, assigns drive letter'),
+    @('Invoke-DiskpartScript',     'Runs diskpart with a unique temp script file and cleans it up in finally; returns exit code and output'),
+    @('Test-VaultDiskAttached',    'Checks whether a specific .vhd is currently attached using Get-Disk location'),
+    @('Test-DriveLetterInUse',     'Prechecks whether a drive letter is already assigned before create/mount'),
+    @('New-VaultVHD',             'Validates path/letter, creates fixed VHD via diskpart, verifies the new drive letter and volume label, cleans up only this attempt on failure'),
     @('Mount-VaultVHD',           'Attaches an existing VHD, clears read-only attribute, assigns the configured drive letter'),
-    @('Dismount-VaultVHD',        'Locks BitLocker, detaches VHD, removes drive letter assignment'),
+    @('Dismount-VaultVHD',        'Locks BitLocker (skips if unencrypted), detaches VHD, verifies detach and throws if still attached; safe when already offline'),
+    @('Enable-VaultBitLocker',    'Enables BitLocker XtsAes256 with password protector; returns $true/$false so create can warn instead of claiming clean success'),
     @('Start-VaultBackup',        'Full backup pipeline: version snapshot -> Robocopy /MIR (with global + per-source /XF /XD excludes) -> SHA-256 manifest -> anomaly check -> prune'),
     @('Enable-VaultBitLocker',    'Formats the mounted VHD with BitLocker AES-256, sets password and recovery key protectors'),
     @('Unlock-VaultBitLocker',    'Shows styled password dialog (up to 3 attempts), supports DPAPI pre-fill of saved password'),
@@ -642,14 +654,22 @@ $functions = @(
     @('Save-VhdHash',             'Computes SHA-256 of the .vhd file, DPAPI-encrypts with timestamp, stores in vault_hash.dat'),
     @('Test-VhdHash',             'Reads stored hash, recomputes current hash, returns $true if match, $false on mismatch'),
     @('Test-BackupAnomaly',       'Compares current SHA-256 manifest against previous; warns if >40% of files changed (configurable)'),
-    @('Test-CanaryFiles',         'Checks each source directory for presence and content integrity of canary files'),
+    @('Test-CanaryFiles',         'Pre-open check of source canary files (presence for tracked sources and content integrity) before mounting the vault'),
     @('Protect-CanaryFiles',      'Plants hidden _canary_securevault.txt sentinel files in source directories'),
+    @('Get-SourceBaselinePath',   'Returns the per-profile source baseline path next to the config file (source_baseline.json / source_baseline_<profile>.json)'),
+    @('Get-SourceStateMap',       'Walks non-excluded source files and records size + LastWriteTimeUtc metadata per source'),
+    @('Save-SourceBaseline',      'Persists the source metadata baseline after a successful backup'),
+    @('Test-SourceChangeAnomaly', 'Pre-open comparison of live source metadata against the baseline; alerts at >=40% and >=5 changed files; ignores currently excluded files'),
     @('Test-VaultSpace',          'Compares total source file size against available vault space; returns pass/fail'),
-    @('Set-VaultReadOnly',        'Sets/clears read-only attribute with 5-attempt retry, graduated back-off, attrib.exe fallback'),
-    @('Enable-ShadowCopy',        'Creates VSS snapshot via Win32_ShadowCopy WMI, configures 10% shadow storage'),
-    @('Enable-CFA',               'Enables Windows Defender CFA and adds vault directory to protected folders list'),
-    @('Copy-VaultToSecondary',    'Copies locked .vhd file to configured secondary destination (USB/NAS/cloud folder)'),
-    @('Set-WormMode',             'Adds/removes deny-delete ACL for Everyone SID; scoped removal preserves unrelated deny ACEs'),
+    @('Set-VaultReadOnly',        'Sets/clears read-only attribute, verifies actual IsReadOnly, retries with back-off, allowlists attrib.exe through CFA if blocked, returns $true/$false'),
+    @('Enable-ShadowCopy',        'Creates VSS snapshot via Win32_ShadowCopy WMI, configures 10% shadow storage; returns $true/$false'),
+    @('Grant-CFAHostAccess',      'Adds attrib.exe (only) to the Controlled Folder Access allowed-applications list when CFA is enabled'),
+    @('Enable-CFA',               'Enables Windows Defender CFA, adds the vault directory to protected folders, and allowlists attrib.exe'),
+    @('Copy-VaultToSecondary',    'Copies locked .vhd file to configured secondary destination; returns $true/$false'),
+    @('Test-WormDenyAce',         'Identifies the SecureVault Everyone deny-delete ACE while preserving unrelated deny rules'),
+    @('Set-WormMode',             'Adds/removes deny-delete ACL for Everyone SID idempotently; scoped removal preserves unrelated deny ACEs; returns $true/$false'),
+    @('Set-VaultWormProtection',  'Applies or lifts WORM deny-delete across all Backup_* folders on a mounted vault drive'),
+    @('Lock-VaultVHD',            'Shared lock sequence: WORM before detach, BitLocker lock, verified dismount, read-only, VSS, secondary copy; returns Warnings[]'),
     @('Remove-SecureFile',        '3-pass zero-overwrite with try/finally stream close, then Remove-Item; cipher /w for directories'),
     @('Change-VaultPassword',     'Snapshots existing protector IDs before adding new, removes only pre-existing ones — no GUID sort'),
     @('Show-RestoreDialog',       'Point-in-time restore UI: restore point selector, tree-view, checkbox selection, destination choice'),
@@ -717,7 +737,7 @@ $body += Bullet -BoldPrefix 'Single vault per profile:' -Text ' Each profile sup
 $body += PageBreak
 $body += H1 '12. Changelog'
 
-$body += H2 'April 2026 — Latest Release'
+$body += H2 'December 2026 — Latest Release'
 
 $chCols  = @('2268','6804')
 $chRows  = TableHeaderRow -Headers @('Component','Fix Description') -Widths $chCols
@@ -727,6 +747,9 @@ $changes = @(
     @('Change-VaultPassword (GUID)', 'Old BitLocker protectors were identified by sorting all password protectors by KeyProtectorId (a GUID — not chronological). Fixed by snapshotting existing protector IDs before adding the new one, then removing only those pre-captured IDs.'),
     @('Remove-SecureFile (stream)',  'FileStream opened for the 3-pass zero-wipe was not closed when an exception occurred during the write loop. Wrapped in try/finally — stream is now always closed before Remove-Item is called.'),
     @('Set-WormMode OFF (ACL)',      'All Deny ACEs on the folder were removed, not just the one SecureVault added. Fixed to filter specifically on the Everyone (S-1-1-0) deny-delete rule, leaving unrelated deny entries untouched.'),
+    @('Lock vault hardening',        'LOCK VAULT now uses one shared Lock-VaultVHD sequence. WORM is applied before BitLocker lock and detach, dismount failure throws instead of claiming success, read-only is verified and can use CFA-allowlisted attrib.exe, and layer failures are shown as warnings rather than a clean success dialog.'),
+    @('Create vault hardening',      'CREATE VAULT validates drive-letter input, existing files and in-use letters before diskpart, verifies the new drive and label, cleans up only its own partial VHD on failure, and warns clearly when BitLocker encryption fails.'),
+    @('Pre-open source checks',      'GUI OPEN+BACKUP and AutoBackup now verify canary files and compare source metadata against a per-profile baseline (source_baseline.json) before mounting/unlocking the vault. A Source Change Alert (>=40% and at least 5 files changed) lets the GUI abort with the vault still closed; AutoBackup aborts with exit code 4. Excluded files are ignored, brand-new sources no longer raise a missing-canary false alarm, and the baseline is refreshed after each successful backup.'),
     @('Auto-backup log pruning',     'AutoBackup_*.log files accumulated indefinitely (730+ files/year at twice-daily). A pruning step now runs at the start of each auto-backup and removes logs older than 30 days.')
 )
 $alt = $false
