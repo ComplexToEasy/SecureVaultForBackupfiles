@@ -6,10 +6,10 @@
 
 ## Current Position
 
-- **Current baseline:** lock/create hardening complete and verified.
-- **Roadmap progress:** 0 of 12 enhancements started.
-- **Latest test baseline:** parse 0 errors; exclude 33/33; source engine 22/22; source UI 15/15; schedule 7/7; profile all passed; vault lock/create test all passed.
-- **Recommended next:** `ADV-01` (restore experience) and `ADV-02` (integrity verification).
+- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, and `ADV-03` Continuous Ransomware Monitoring complete and verified.
+- **Roadmap progress:** 3 of 12 enhancements complete (`ADV-01`, `ADV-02`, `ADV-03`).
+- **Latest test baseline:** parse 0 errors; ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed.
+- **Recommended next:** `ADV-04` multiple vaults per profile, then `ADV-05` stronger authentication.
 
 ### Status Legend
 
@@ -33,38 +33,46 @@
 - [x] Explicit "Vault Created — Encryption Failed" warning when BitLocker fails
 - [x] Lock/create verification test, existing regression suites, and documentation updated
 
+## Bug Fixes (2026-12-28)
+
+- [x] Fixed `"Backup error: Vault was attached but drive W: did not appear"` when opening/backing up a vault whose VHD was already attached and BitLocker-locked (filesystem `Test-Path` is false until unlock)
+- [x] Made `Mount-VaultVHD` idempotent: skips duplicate attach/assign, accepts locked volumes via `Test-VaultVolumeAssigned`, and reports an actionable error if the vault is attached on a different drive letter
+- [x] Unlock waits for the drive filesystem path (`Wait-VaultDrivePath`); AutoBackup waits after unlock and checks accessibility before copying
+- [x] Skip offline VHD hash check when the disk is already attached in OPEN+BACKUP, OPEN VAULT ONLY, and AutoBackup
+- [x] Regression coverage added: mount/attach tests 20/20 in PowerShell 5.1 and pwsh
+
 ---
 
 ## High Priority
 
-### [ ] ADV-01 — Restore Experience 2.0
+### [x] ADV-01 — Restore Experience 2.0
 **Priority:** P0 · **Effort:** L · **Depends on:** none
 
-- [ ] Add file/folder search inside restore points
-- [ ] Add file preview for common text/image types before restore
-- [ ] Add side-by-side comparison between backup points
-- [ ] Store original drive/path metadata and restore correctly to `D:\`, `E:\`, etc.
-- [ ] Add conflict handling when a restore target already exists
-- [ ] Add optional post-restore verification (size + SHA-256 check)
+- [x] Add file/folder search inside restore points
+- [x] Add file preview for common text/image types before restore
+- [x] Add side-by-side comparison between backup points
+- [x] Store original drive/path metadata and restore correctly to `D:\`, `E:\`, etc.
+- [x] Add conflict handling when a restore target already exists
+- [x] Add optional post-restore verification (size + SHA-256 check)
 
-### [ ] ADV-02 — Integrity Verification & Self-Healing
+### [x] ADV-02 — Integrity Verification & Self-Healing
 **Priority:** P0 · **Effort:** L · **Depends on:** none
 
-- [ ] Add scheduled full-vault scrub/verification
-- [ ] Compare manifest entries against actual files in `Backup_Current`
-- [ ] Add signed or chained integrity manifest history
-- [ ] Add one-click repair from secondary copy or VSS snapshot
-- [ ] Add guided restore drill to verify backups are usable
-- [ ] Record verification and restore-drill results in backup history/report
+- [x] Add scheduled full-vault scrub/verification
+- [x] Compare manifest entries against actual files in `Backup_Current`
+- [x] Add signed or chained integrity manifest history
+- [x] Add one-click repair from secondary copy or VSS snapshot
+- [x] Add guided restore drill to verify backups are usable
+- [x] Record verification and restore-drill results in backup history/report
 
-### [ ] ADV-03 — Continuous Ransomware Monitoring
+### [x] ADV-03 — Continuous Ransomware Monitoring
 **Priority:** P1 · **Effort:** L · **Depends on:** canary and manifest engine
 
-- [ ] Watch canary files continuously while the app is running
-- [ ] Detect mass file rename/change/delete bursts in source folders
-- [ ] Pause active backup and raise an alert on suspicious activity
-- [ ] Add optional allowed-process/application policy while vault is open
-- [ ] Optionally trigger a Defender quick scan on detection
+- [x] Watch canary files continuously while the app is running
+- [x] Detect mass file rename/change/delete bursts in source folders
+- [x] Pause active backup and raise an alert on suspicious activity
+- [x] Add optional allowed-process/application policy while vault is open
+- [x] Optionally trigger a Defender quick scan on detection
 
 ### [ ] ADV-04 — Multiple Vaults per Profile
 **Priority:** P1 · **Effort:** M · **Depends on:** profile/config migration

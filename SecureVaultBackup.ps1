@@ -1,7 +1,9 @@
 ﻿#Requires -Version 5.1
 param(
     [switch]$AutoBackup,        # run silently (no GUI) — used by Task Scheduler
-    [string]$ProfileName = ""   # profile to use with -AutoBackup (defaults to Default)
+    [string]$ProfileName = "",  # profile to use with -AutoBackup (defaults to Default)
+    [string]$VaultId = "",      # ADV-04: optional vault id for -AutoBackup
+    [string]$VaultName = ""     # ADV-04: optional vault name for -AutoBackup
 )
 <#
 .SYNOPSIS
@@ -53,6 +55,12 @@ $script:SilentMode        = $false  # Set to $true in AutoBackup mode
 $script:LockInProgress    = $false  # Guard against overlapping LOCK VAULT clicks
 $script:lblDashboard     = $null
 $script:CurrentProfile   = "Default"
+$script:ProfileVaults    = @()          # ADV-04: vault records for the active profile
+$script:SelectedVaultId  = "primary"    # stable key used for vault-scoped files/tasks
+$script:SelectedVaultName = "Main Vault"
+$script:LegacyVaultConfig = $false      # true while a one-vault legacy config is loaded
+$script:SuppressVaultEvents = $false
+$script:cmbVault         = $null
 $script:lvSchedules      = $null
 $script:lbl321_1         = $null
 $script:lbl321_2         = $null
@@ -62,6 +70,7 @@ $script:rdoNew           = $null
 $script:rdoExist         = $null
 $script:chkEncrypt       = $null
 $script:chkIncremental   = $null
+$script:chkVerifyAfter   = $null
 $script:chkWorm          = $null
 $script:txtSecondary     = $null
 $script:txtExclude       = $null
@@ -72,6 +81,45 @@ $script:txtPreScript     = $null
 $script:txtPostScript    = $null
 $script:txtWebhook       = $null
 $script:txtVhdPath       = $null
+
+# ─── CONTINUOUS RANSOMWARE MONITOR (ADV-03) ──────────────────────────────────
+$script:chkMonitor              = $null
+$script:chkMonitorDefender      = $null
+$script:chkMonitorProcessPolicy = $null
+$script:txtMonitorAllowed       = $null
+$script:lblMonitor              = $null
+$script:SuppressMonitorEvents   = $false
+$script:MonitorRunning          = $false
+$script:MonitorTimer            = $null
+$script:MonitorBuffer           = $null
+$script:MonitorWatchers         = [System.Collections.Generic.List[object]]::new()
+$script:MonitorSourceRules      = @{}
+$script:MonitorSourcePaths      = @()
+$script:MonitorEvents           = [System.Collections.Generic.List[object]]::new()
+$script:MonitorOptions          = @{
+    Enabled             = $true
+    DefenderScan        = $false
+    ProcessPolicy       = $false
+    AllowedProcesses    = @('explorer.exe','powershell.exe','pwsh.exe')
+    BurstThreshold      = 20
+    BurstWindowSeconds  = 10
+    CanaryIntervalSeconds = 2
+    ProcessIntervalSeconds = 5
+    AlertCooldownSeconds = 60
+}
+$script:MonitorBurstThreshold       = 20
+$script:MonitorBurstWindowSeconds   = 10
+$script:MonitorAlertCooldown        = @{}
+$script:MonitorBackupPaused         = $false
+$script:MonitorPauseReason          = ""
+$script:MonitorLastCanaryCheck      = [DateTime]::MinValue
+$script:MonitorLastProcessCheck     = [DateTime]::MinValue
+$script:MonitorCanaryDirty          = $true
+$script:MonitorCanaryCacheStamp     = $null
+$script:MonitorTrackedCanaryRoots   = $null
+$script:MonitorLastAlert            = $null
+$script:MonitorAlertCount           = 0
+$script:MonitorTickInProgress       = $false
 
 # ─── HELPER: Write to log box ────────────────────────────────────────────────
 function Write-Log {
@@ -176,6 +224,57 @@ function Test-DriveLetterInUse {
         if (Get-Volume -DriveLetter $DriveLetter -ErrorAction Stop) { return $true }
     } catch { }
     return $false
+}
+
+# ─── HELPER: Is the drive letter assigned to the (possibly BitLocker-locked) volume? ──
+# Test-Path returns false for a BitLocker-locked volume even though Windows has
+# already assigned the drive letter to the partition. Check the partition/volume
+# mapping so mounting an encrypted vault does not fail before the unlock step.
+function Test-VaultVolumeAssigned {
+    param(
+        [string]$DriveLetter,
+        [string]$VhdPath = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return $false }
+    $DriveLetter = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+    if (Test-Path -LiteralPath "${DriveLetter}:\") { return $true }
+    try {
+        $part = Get-Partition -DriveLetter $DriveLetter -ErrorAction Stop | Select-Object -First 1
+        if ($part) {
+            if (-not [string]::IsNullOrWhiteSpace($VhdPath)) {
+                try {
+                    $disk  = Get-Disk -Number $part.DiskNumber -ErrorAction Stop
+                    $loc   = ([string]$disk.Location -replace '^\\\\\?\\', '').TrimEnd('\')
+                    $target = [System.IO.Path]::GetFullPath($VhdPath).TrimEnd('\')
+                    if ($loc -and ($loc -ine $target)) { return $false }
+                    if (-not $loc) { return $false }
+                } catch { return $true }
+            }
+            return $true
+        }
+    } catch { }
+    if (-not [string]::IsNullOrWhiteSpace($VhdPath)) {
+        if ((Test-VaultDiskAttached -VhdPath $VhdPath) -ne $true) { return $false }
+    }
+    try {
+        if (Get-Volume -DriveLetter $DriveLetter -ErrorAction Stop) { return $true }
+    } catch { }
+    return $false
+}
+
+# ─── HELPER: Wait until the filesystem path (e.g. W:\) is accessible ─────────
+function Wait-VaultDrivePath {
+    param(
+        [string]$DriveLetter,
+        [int]$TimeoutSeconds = 15
+    )
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return $false }
+    $loops = [Math]::Max($TimeoutSeconds * 2, 1)
+    for ($i = 0; $i -lt $loops; $i++) {
+        if (Test-Path -LiteralPath "${DriveLetter}:\") { return $true }
+        Start-Sleep -Milliseconds 500
+    }
+    return (Test-Path -LiteralPath "${DriveLetter}:\")
 }
 
 function New-VaultVHD {
@@ -308,55 +407,96 @@ function Mount-VaultVHD {
 
     Write-Log "Attaching existing VHD: $VhdPath"
 
+    $skipAttach = $false
+    $skipAssign = $false
+    $conflictLetter = ''
+    try {
+        $targetPath = [System.IO.Path]::GetFullPath($VhdPath).TrimEnd('\')
+        $vd = @(Get-Disk -ErrorAction Stop | Where-Object {
+                    $l = ([string]$_.Location -replace '^\\\\\?\\', '').TrimEnd('\')
+                    $l -and ($l -ieq $targetPath)
+              }) | Select-Object -First 1
+        if ($vd) {
+            $skipAttach = $true
+            Write-Log "VHD is already attached (Disk $($vd.Number)) — skipping attach." "WARN"
+            $existingPart = @(Get-Partition -DiskNumber $vd.Number -ErrorAction SilentlyContinue |
+                              Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_.DriveLetter) }) |
+                            Select-Object -First 1
+            if ($existingPart) {
+                $existingLetter = ([string]$existingPart.DriveLetter).Trim().TrimEnd(':')
+                if ($existingLetter -ieq $DriveLetter) {
+                    $skipAssign = $true
+                    Write-Log "Drive letter ${DriveLetter}: already assigned to the vault — skipping assign." "WARN"
+                } else {
+                    $conflictLetter = $existingLetter
+                }
+            }
+        }
+    } catch { }
+
+    if ($conflictLetter) {
+        throw "Vault is already attached as drive ${conflictLetter}: but SecureVault is configured to use ${DriveLetter}:.`n`nClick LOCK VAULT to detach the vault, or select drive ${conflictLetter}: and try again."
+    }
+
     # ── Step 1: Attach vdisk (tolerate "already attached") ──────────────────
-    $dpAttach = @"
+    if (-not $skipAttach) {
+        $dpAttach = @"
 select vdisk file="$VhdPath"
 attach vdisk
 exit
 "@
-    $r1  = Invoke-DiskpartScript -ScriptText $dpAttach
-    $out1 = $r1.Output
-    if ($r1.ExitCode -ne 0 -and $out1 -notmatch 'already attached') {
-        throw "diskpart mount failed: $out1"
-    }
-    if ($out1 -match 'already attached') {
-        Write-Log "VHD was already attached to Windows — assigning drive letter only." "WARN"
+        $r1  = Invoke-DiskpartScript -ScriptText $dpAttach
+        $out1 = $r1.Output
+        if ($r1.ExitCode -ne 0 -and $out1 -notmatch 'already attached') {
+            throw "diskpart mount failed: $out1"
+        }
+        if ($out1 -match 'already attached') {
+            Write-Log "VHD was already attached to Windows — assigning drive letter only." "WARN"
+        }
     }
 
     # ── Step 2: Assign drive letter (tolerate "already assigned") ───────────
-    $dpAssign = @"
+    if (-not $skipAssign) {
+        $dpAssign = @"
 select vdisk file="$VhdPath"
 select partition 1
 assign letter=$DriveLetter
 exit
 "@
-    $r2   = Invoke-DiskpartScript -ScriptText $dpAssign
-    $out2 = $r2.Output
-    if ($r2.ExitCode -ne 0 -and $out2 -notmatch 'already been assigned|parameter is incorrect') {
-        throw "diskpart assign failed: $out2"
-    }
-    if ($out2 -match 'already been assigned|parameter is incorrect') {
-        Write-Log "Drive letter ${DriveLetter}: already assigned — continuing." "WARN"
-    }
-    if ($out2 -match 'not free to be assigned') {
-        throw "Drive letter ${DriveLetter}: is already in use by another volume. Choose a different letter or close the other volume."
+        $r2   = Invoke-DiskpartScript -ScriptText $dpAssign
+        $out2 = $r2.Output
+        if ($r2.ExitCode -ne 0 -and $out2 -notmatch 'already been assigned|parameter is incorrect') {
+            throw "diskpart assign failed: $out2"
+        }
+        if ($out2 -match 'already been assigned|parameter is incorrect') {
+            Write-Log "Drive letter ${DriveLetter}: already assigned — continuing." "WARN"
+        }
+        if ($out2 -match 'not free to be assigned') {
+            throw "Drive letter ${DriveLetter}: is already in use by another volume. Choose a different letter or close the other volume."
+        }
     }
 
-    # Make sure the drive letter is actually available before continuing
-    $mounted = $false
-    for ($i = 0; $i -lt 10; $i++) {
-        if (Test-Path "${DriveLetter}:\") { $mounted = $true; break }
+    # Make sure the drive letter is actually assigned to the volume. A BitLocker-
+    # locked volume has a valid partition + letter but Test-Path is false until
+    # the unlock step runs, so check partition/volume assignment rather than only
+    # the filesystem path.
+    $assigned = $false
+    for ($i = 0; $i -lt 20; $i++) {
+        if (Test-VaultVolumeAssigned -DriveLetter $DriveLetter -VhdPath $VhdPath) { $assigned = $true; break }
         Start-Sleep -Milliseconds 500
     }
-    if (-not $mounted) {
+    if (-not $assigned) {
         throw "Vault was attached but drive ${DriveLetter}: did not appear. The drive letter may be in use by another volume."
     }
 
-    Write-Log "VHD mounted as ${DriveLetter}:\" "OK"
-    Start-Sleep -Seconds 2
-
-    # Vault health check (background — non-blocking)
-    try { Test-VaultHealth -DriveLetter $DriveLetter | Out-Null } catch { }
+    if (Test-Path -LiteralPath "${DriveLetter}:\") {
+        Write-Log "VHD mounted as ${DriveLetter}:\" "OK"
+        Start-Sleep -Seconds 2
+        # Vault health check (background — non-blocking)
+        try { Test-VaultHealth -DriveLetter $DriveLetter | Out-Null } catch { }
+    } else {
+        Write-Log "Vault volume assigned to ${DriveLetter}: — filesystem not accessible yet (BitLocker may be locked); unlock step continues." "INFO"
+    }
 }
 
 # ─── CORE: Dismount VHD vault ────────────────────────────────────────────────
@@ -503,6 +643,16 @@ function Start-VaultBackup {
     $versionsDir = "${VaultDrive}:\Backup_Versions"
     $isFirst     = -not (Test-Path $currentDir)
     $snapDir     = $null
+    # Continuous ransomware monitor pause points (ADV-03). Guarded so isolated
+    # function tests that do not extract the monitor module still work.
+    $monitorPauseCheck = {
+        param([string]$Stage)
+        if (Get-Command Test-MonitorBackupPausePoint -ErrorAction SilentlyContinue) {
+            Test-MonitorBackupPausePoint -Stage $Stage
+        }
+    }
+    if (Get-Command Reset-MonitorBackupPause -ErrorAction SilentlyContinue) { Reset-MonitorBackupPause }
+    & $monitorPauseCheck 'backup start'
     if ($null -eq $SourceExcludePatterns) { $SourceExcludePatterns = @{} }
     $activeRules = @($ExcludePatterns | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
     if ($activeRules.Count -gt 0) {
@@ -541,6 +691,7 @@ function Start-VaultBackup {
 
         foreach ($src in $SourcePaths) {
             if (-not (Test-Path $src -PathType Container)) { continue }
+            & $monitorPauseCheck 'version snapshot'
             # Build a unique destination name from the full path to avoid collisions
             # when multiple sources share the same leaf name (e.g. two users' Documents folders).
             # e.g.  C:\Users\Alice\Documents  ->  Users_Alice_Documents
@@ -550,7 +701,7 @@ function Start-VaultBackup {
             $curSub  = Join-Path $currentDir $srcName
             if (-not (Test-Path $curSub)) { continue }
 
-            Get-ChildItem $curSub -Recurse -File -ErrorAction SilentlyContinue | ForEach-Object {
+            Get-ChildItem -LiteralPath $curSub -Recurse -File -Force -ErrorAction SilentlyContinue | ForEach-Object {
                 $rel     = $_.FullName.Substring($curSub.Length + 1)
                 $sourceRules = @($rulesBySource[$src])
                 # Never snapshot files that are excluded by this source's rules
@@ -586,6 +737,12 @@ function Start-VaultBackup {
             Write-Log "No changes detected — version snapshot not needed." "OK"
         } else {
             Write-Log "Version snapshot: $snapCount changed/deleted file(s) preserved → $(Split-Path $snapDir -Leaf)" "OK"
+            # Save the pre-backup full manifest with the snapshot so point comparisons
+            # and previews know the complete state represented by this restore point.
+            $prevManifestPath = Join-Path $currentDir "_backup_manifest_sha256.json"
+            if ($snapDir -and (Test-Path -LiteralPath $prevManifestPath -PathType Leaf)) {
+                Copy-Item -LiteralPath $prevManifestPath -Destination (Join-Path $snapDir "_manifest_before.json") -Force -ErrorAction SilentlyContinue
+            }
         }
     } elseif ($isFirst) {
         Write-Log "First backup — creating initial full copy in Backup_Current." "OK"
@@ -597,6 +754,7 @@ function Start-VaultBackup {
     $done      = 0
 
     foreach ($src in $SourcePaths) {
+        & $monitorPauseCheck 'before source mirror'
         if (-not (Test-Path $src)) {
             Write-Log "Source not found, skipping: $src" "WARN"
             $done++; continue
@@ -646,16 +804,39 @@ function Start-VaultBackup {
             }
         }
 
+        & $monitorPauseCheck 'after source mirror'
         $done++
         if ($script:ProgressBar) { $script:ProgressBar.Value = $done; [System.Windows.Forms.Application]::DoEvents() }
     }
 
+    # ── Step 2b: Store source path metadata for accurate original-location restores ──
+    # Maps the flattened backup folder name (e.g. Users_Alice_Documents) back to the
+    # original source path (e.g. D:\Users\Alice\Documents) so restoration can target
+    # the right drive/folder instead of guessing.
+    try {
+        $srcMap = @{}
+        foreach ($src in $SourcePaths) {
+            if ([string]::IsNullOrWhiteSpace($src)) { continue }
+            $metaName = ($src -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
+            if ([string]::IsNullOrWhiteSpace($metaName)) { $metaName = Split-Path $src -Leaf }
+            $srcMap[$metaName] = $src
+        }
+        $srcMetaJson = ConvertTo-Json -InputObject $srcMap -Depth 3
+        $srcMetaJson | Set-Content -LiteralPath (Join-Path $currentDir "_backup_sources.json") -Encoding UTF8
+        if ($snapDir -and (Test-Path -LiteralPath $snapDir)) {
+            $srcMetaJson | Set-Content -LiteralPath (Join-Path $snapDir "_backup_sources.json") -Encoding UTF8
+        }
+    } catch {
+        Write-Log "Source path metadata error: $_" "WARN"
+    }
+
     # ── Step 3: SHA-256 integrity manifest on Backup_Current ─────────────────
+    & $monitorPauseCheck 'before manifest'
     Write-Log "Generating SHA-256 integrity manifest..."
     try {
         $manifest = @{}
-        Get-ChildItem $currentDir -Recurse -File -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -ne "_backup_manifest_sha256.json" } |
+        Get-ChildItem -LiteralPath $currentDir -Recurse -File -Force -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -notin @("_backup_manifest_sha256.json", "_manifest_after.json", "_manifest_before.json", "_backup_sources.json") } |
             ForEach-Object {
                 $rel = $_.FullName.Substring($currentDir.Length + 1)
                 $manifest[$rel] = (Get-FileHash $_.FullName -Algorithm SHA256).Hash
@@ -667,9 +848,21 @@ function Start-VaultBackup {
             $manifestJson | Set-Content (Join-Path $snapDir "_manifest_after.json") -Encoding UTF8
         }
         Write-Log "Integrity manifest saved — $($manifest.Count) files hashed (SHA-256)." "OK"
+
+        # Append the manifest hash to the tamper-evident hash chain (when available)
+        if (Get-Command Add-ManifestChainEntry -ErrorAction SilentlyContinue) {
+            try {
+                $null = Add-ManifestChainEntry -VaultDrive $VaultDrive `
+                            -ManifestPath (Join-Path $currentDir "_backup_manifest_sha256.json") -Note "Backup"
+            } catch {
+                Write-Log "Manifest chain entry failed: $_" "WARN"
+            }
+        }
     } catch {
         Write-Log "Manifest error: $_" "WARN"
     }
+
+    & $monitorPauseCheck 'after manifest'
 
     # ── Step 4: Anomaly detection (compare current manifest vs previous run) ──
     $anomaly = Test-BackupAnomaly -VaultDrive $VaultDrive
@@ -696,6 +889,8 @@ function Start-VaultBackup {
             }
         } catch { Write-Log "Pruning error: $_" "WARN" }
     }
+
+    & $monitorPauseCheck 'before completion'
 
     $duration = [Math]::Round(((Get-Date) - $startTime).TotalSeconds)
 
@@ -796,7 +991,11 @@ function Unlock-VaultBitLocker {
     }
 
     if ($vol.LockStatus -eq "Unlocked") {
-        Write-Log "BitLocker drive ${DriveLetter}: already unlocked." "OK"
+        if (-not (Wait-VaultDrivePath -DriveLetter $DriveLetter -TimeoutSeconds 10)) {
+            Write-Log "BitLocker drive ${DriveLetter}: is unlocked but its filesystem is not accessible yet." "WARN"
+        } else {
+            Write-Log "BitLocker drive ${DriveLetter}: already unlocked." "OK"
+        }
         return $true
     }
 
@@ -914,6 +1113,15 @@ function Unlock-VaultBitLocker {
         try {
             $secPwd = ConvertTo-SecureString $enteredPwd -AsPlainText -Force
             Unlock-BitLocker -MountPoint "${DriveLetter}:" -Password $secPwd -ErrorAction Stop
+            if (-not (Wait-VaultDrivePath -DriveLetter $DriveLetter -TimeoutSeconds 20)) {
+                Write-Log "BitLocker unlocked but drive ${DriveLetter}:\ did not become accessible." "ERR"
+                Show-MessageBox (
+                    "BitLocker accepted the password, but drive ${DriveLetter}:\ did not become accessible.`n`nWait a moment and try OPEN+BACKUP again.",
+                    "Vault Not Accessible",
+                    [System.Windows.Forms.MessageBoxButtons]::OK,
+                    [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                return $false
+            }
             Write-Log "BitLocker drive ${DriveLetter}: unlocked successfully." "OK"
             if ($chkSave.Checked) { Save-VaultPassword -PlainPassword $enteredPwd }
             return $true
@@ -930,34 +1138,803 @@ function Unlock-VaultBitLocker {
 }
 
 # ─── CONFIG: Save / Load last-used settings ──────────────────────────────────
+# ??? ADV-04: VAULT LIST / SCOPED STORAGE HELPERS ?????????????????????????
+$script:VaultDriveLetters = @("V","W","X","Y","Z","B","Q")
+
+function Get-ProfileStorageToken {
+    param([string]$ProfileName = $script:CurrentProfile)
+    if ([string]::IsNullOrWhiteSpace($ProfileName) -or $ProfileName -eq "Default") { return "" }
+    return "_" + ($ProfileName -replace '[^A-Za-z0-9_]', '_')
+}
+
+# Resolve vault-scoped file locations. Legacy one-vault configs keep the exact
+# old filenames (global history/hash, profile password, config-leaf baseline).
+function Get-VaultStoragePaths {
+    param(
+        [string]$ProfileName = $script:CurrentProfile,
+        [string]$VaultId = $script:SelectedVaultId,
+        [switch]$Legacy
+    )
+    $baseDir = Join-Path $env:APPDATA "SecureVaultTool"
+    $profTok = Get-ProfileStorageToken -ProfileName $ProfileName
+    $vid = [string]$VaultId
+    if ([string]::IsNullOrWhiteSpace($vid)) { $vid = "primary" }
+    if ($Legacy) {
+        return @{
+            Pwd      = Join-Path $baseDir ("vaultpwd$profTok.dat")
+            History  = Join-Path $baseDir "backup_history.json"
+            Hash     = Join-Path $baseDir "vault_hash.dat"
+            Baseline = Join-Path $baseDir ("source_baseline$profTok.json")
+        }
+    }
+    if ($vid -eq "primary") {
+        $histName = if ($profTok) { "backup_history$profTok.json" } else { "backup_history.json" }
+        $hashName = if ($profTok) { "vault_hash$profTok.dat" } else { "vault_hash.dat" }
+        return @{
+            Pwd      = Join-Path $baseDir ("vaultpwd$profTok.dat")
+            History  = Join-Path $baseDir $histName
+            Hash     = Join-Path $baseDir $hashName
+            Baseline = Join-Path $baseDir ("source_baseline$profTok.json")
+        }
+    }
+    $vtok = "_" + ($vid -replace '[^A-Za-z0-9_]', '_')
+    return @{
+        Pwd      = Join-Path $baseDir ("vaultpwd$profTok$vtok.dat")
+        History  = Join-Path $baseDir ("backup_history$profTok$vtok.json")
+        Hash     = Join-Path $baseDir ("vault_hash$profTok$vtok.dat")
+        Baseline = Join-Path $baseDir ("source_baseline$profTok$vtok.json")
+    }
+}
+
+function Update-VaultStoragePaths {
+    param([switch]$Legacy)
+    $paths = Get-VaultStoragePaths -ProfileName $script:CurrentProfile -VaultId $script:SelectedVaultId -Legacy:$Legacy
+    $script:PwdFile     = [string]$paths.Pwd
+    $script:HistoryPath = [string]$paths.History
+    $script:VhdHashPath = [string]$paths.Hash
+}
+
+# Migrate a legacy one-vault config's global history/hash into profile-scoped
+# primary vault files before switching the config to the multi-vault format.
+function ConvertTo-ScopedVaultStorage {
+    if (-not [bool]$script:LegacyVaultConfig) { return }
+    try {
+        $oldPaths = Get-VaultStoragePaths -ProfileName $script:CurrentProfile -VaultId 'primary' -Legacy
+        $newPaths = Get-VaultStoragePaths -ProfileName $script:CurrentProfile -VaultId 'primary'
+        foreach ($pair in @(@($oldPaths.History, $newPaths.History), @($oldPaths.Hash, $newPaths.Hash))) {
+            if ($pair[0] -ne $pair[1] -and (Test-Path -LiteralPath $pair[0]) -and -not (Test-Path -LiteralPath $pair[1])) {
+                Copy-Item -LiteralPath $pair[0] -Destination $pair[1] -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } catch { }
+    $script:LegacyVaultConfig = $false
+}
+
+function Get-VaultEntryField {
+    param($Entry, [string]$Name, $Default = $null)
+    if ($null -eq $Entry) { return $Default }
+    if ($Entry -is [hashtable]) {
+        if ($Entry.ContainsKey($Name)) {
+            $v = $Entry[$Name]
+            if ($null -ne $v) { return $v }
+        }
+        return $Default
+    }
+    $matches = $Entry.PSObject.Properties.Match($Name)
+    if ($matches.Count -gt 0) {
+        $v = $Entry.$Name
+        if ($null -ne $v) { return $v }
+    }
+    return $Default
+}
+
+function Get-DefaultVaultSettings {
+    return @{
+        VhdPath        = ""
+        SizeMB         = "5120"
+        DriveLetterIdx = 0
+        VaultLabel     = "SecureVault"
+        SecondaryPath  = ""
+        ChkEncrypt     = $true
+        ChkReadOnly    = $true
+        ChkVSS         = $true
+        ChkCFA         = $true
+        Sources        = @()
+        SourceExcludes = @()
+        KeepBackups    = 5
+        Incremental    = $true
+        VerifyAfterBackup = $false
+        ExcludePatterns = '*.tmp  *.log  ~$*  Thumbs.db'
+        PreScript      = ""
+        PostScript     = ""
+        WebhookUrl     = ""
+        ChkWorm        = $false
+        MonitorEnabled = $true
+        MonitorDefenderScan = $false
+        MonitorProcessPolicy = $false
+        MonitorAllowedProcesses = 'explorer.exe, powershell.exe, pwsh.exe'
+        MonitorBurstThreshold = 20
+        MonitorBurstWindowSeconds = 10
+    }
+}
+
+function Get-VaultSettingsFromUI {
+    Sync-SelectedSourceRules
+    return @{
+        VhdPath        = $script:txtVhdPath.Text.Trim()
+        SizeMB         = $script:txtSize.Text.Trim()
+        DriveLetterIdx = $script:cmbLetter.SelectedIndex
+        VaultLabel     = $script:txtLabel.Text.Trim()
+        SecondaryPath  = $script:txtSecondary.Text.Trim()
+        ChkEncrypt     = $script:chkEncrypt.Checked
+        ChkReadOnly    = $script:chkReadOnly.Checked
+        ChkVSS         = $script:chkVSS.Checked
+        ChkCFA         = $script:chkCFA.Checked
+        Sources        = @($script:lstSources.Items)
+        SourceExcludes = @(Get-SourceExcludeEntries)
+        KeepBackups    = [int]$script:numKeep.Value
+        Incremental    = $script:chkIncremental.Checked
+        VerifyAfterBackup = if ($script:chkVerifyAfter) { [bool]$script:chkVerifyAfter.Checked } else { $false }
+        ExcludePatterns = $script:txtExclude.Text.Trim()
+        PreScript      = $script:txtPreScript.Text.Trim()
+        PostScript     = $script:txtPostScript.Text.Trim()
+        WebhookUrl     = $script:txtWebhook.Text.Trim()
+        ChkWorm        = $script:chkWorm.Checked
+        MonitorEnabled        = if ($script:chkMonitor) { [bool]$script:chkMonitor.Checked } else { $true }
+        MonitorDefenderScan   = if ($script:chkMonitorDefender) { [bool]$script:chkMonitorDefender.Checked } else { $false }
+        MonitorProcessPolicy  = if ($script:chkMonitorProcessPolicy) { [bool]$script:chkMonitorProcessPolicy.Checked } else { $false }
+        MonitorAllowedProcesses = if ($script:txtMonitorAllowed) { $script:txtMonitorAllowed.Text.Trim() } else { "" }
+        MonitorBurstThreshold = [int]$script:MonitorBurstThreshold
+        MonitorBurstWindowSeconds = [int]$script:MonitorBurstWindowSeconds
+    }
+}
+
+function ConvertTo-VaultEntryHashtable {
+    param($Entry, [string]$DefaultId = "primary", [string]$FallbackName = "")
+    $h = @{}
+    if ($null -ne $Entry) {
+        if ($Entry -is [System.Collections.IDictionary]) {
+            foreach ($k in @($Entry.Keys)) { $h[[string]$k] = $Entry[$k] }
+        } else {
+            foreach ($p in $Entry.PSObject.Properties) { $h[$p.Name] = $p.Value }
+        }
+    }
+    $id = [string](Get-VaultEntryField $h 'Id' '')
+    if ([string]::IsNullOrWhiteSpace($id)) { $id = $DefaultId }
+    $name = [string](Get-VaultEntryField $h 'Name' '')
+    if ([string]::IsNullOrWhiteSpace($name)) {
+        $vp = [string](Get-VaultEntryField $h 'VhdPath' '')
+        if (-not [string]::IsNullOrWhiteSpace($vp)) {
+            try { $name = [System.IO.Path]::GetFileNameWithoutExtension($vp) } catch { }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = $FallbackName }
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = "Main Vault" }
+    $h['Id']   = $id.Trim()
+    $h['Name'] = $name.Trim()
+
+    $letters = @($script:VaultDriveLetters)
+    $idx = -1
+    $rawIdx = Get-VaultEntryField $h 'DriveLetterIdx' $null
+    if ($null -ne $rawIdx -and "$rawIdx" -match '^\d+$' -and [int]$rawIdx -ge 0 -and [int]$rawIdx -lt $letters.Count) {
+        $idx = [int]$rawIdx
+    }
+    if ($idx -lt 0) {
+        $ml = [string](Get-VaultEntryField $h 'MountLetter' '')
+        if (-not [string]::IsNullOrWhiteSpace($ml)) {
+            $ml = $ml.Trim().TrimEnd(':').ToUpper()
+            for ($i = 0; $i -lt $letters.Count; $i++) {
+                if ($letters[$i] -eq $ml) { $idx = $i; break }
+            }
+        }
+    }
+    if ($idx -lt 0) { $idx = 0 }
+    $h['DriveLetterIdx'] = $idx
+    $h['MountLetter'] = $letters[$idx]
+    return $h
+}
+
+function Get-NormalizedVaultList {
+    param($RawVaults, $LegacyConfig = $null)
+    $list = New-Object System.Collections.Generic.List[object]
+    $seenIds = @{}
+    $seenNames = @{}
+    $rawArr = @()
+    if ($null -ne $RawVaults) { $rawArr = @($RawVaults) }
+    $i = 0
+    foreach ($raw in $rawArr) {
+        if ($null -eq $raw) { continue }
+        $defaultId = if ($i -eq 0) { "primary" } else { "v_" + [guid]::NewGuid().ToString('N').Substring(0,8) }
+        $h = ConvertTo-VaultEntryHashtable -Entry $raw -DefaultId $defaultId
+        while ($seenIds.ContainsKey($h['Id'].ToLowerInvariant())) {
+            $h['Id'] = "v_" + [guid]::NewGuid().ToString('N').Substring(0,8)
+        }
+        $baseName = [string]$h['Name']
+        $cand = $baseName
+        $n = 2
+        while ($seenNames.ContainsKey($cand.ToLowerInvariant())) {
+            $cand = "$baseName ($n)"
+            $n++
+        }
+        $h['Name'] = $cand
+        $seenIds[$h['Id'].ToLowerInvariant()] = $true
+        $seenNames[$cand.ToLowerInvariant()] = $true
+        $list.Add($h)
+        $i++
+    }
+    if ($list.Count -eq 0) {
+        $h = @{}
+        if ($null -ne $LegacyConfig) {
+            if ($LegacyConfig -is [System.Collections.IDictionary]) {
+                foreach ($k in @($LegacyConfig.Keys)) { $h[[string]$k] = $LegacyConfig[$k] }
+            } else {
+                foreach ($p in $LegacyConfig.PSObject.Properties) { $h[$p.Name] = $p.Value }
+            }
+        } else {
+            $defs = Get-DefaultVaultSettings
+            foreach ($k in @($defs.Keys)) { $h[$k] = $defs[$k] }
+        }
+        $h = ConvertTo-VaultEntryHashtable -Entry $h -DefaultId "primary" -FallbackName "Main Vault"
+        $list.Add($h)
+    }
+    return @($list.ToArray())
+}
+
+function Merge-VaultIntoConfig {
+    param($Config, $Entry)
+    $ht = [ordered]@{}
+    if ($null -ne $Config) {
+        foreach ($p in $Config.PSObject.Properties) { $ht[$p.Name] = $p.Value }
+    }
+    if ($null -ne $Entry) {
+        if ($Entry -is [System.Collections.IDictionary]) {
+            foreach ($k in @($Entry.Keys)) {
+                if ($k -in @('Id','Name','MountLetter')) { continue }
+                $ht[[string]$k] = $Entry[$k]
+            }
+        } else {
+            foreach ($p in $Entry.PSObject.Properties) {
+                if ($p.Name -in @('Id','Name','MountLetter')) { continue }
+                $ht[$p.Name] = $p.Value
+            }
+        }
+    }
+    return [PSCustomObject]$ht
+}
+
+function ConvertTo-VaultConfigObject {
+    param($Entry)
+    $ht = [ordered]@{}
+    if ($null -ne $Entry) {
+        if ($Entry -is [System.Collections.IDictionary]) {
+            foreach ($k in @($Entry.Keys)) { $ht[[string]$k] = $Entry[$k] }
+        } else {
+            foreach ($p in $Entry.PSObject.Properties) { $ht[$p.Name] = $p.Value }
+        }
+    }
+    return [PSCustomObject]$ht
+}
+
+function Find-VaultEntry {
+    param([string]$Id = "", [string]$Name = "")
+    $pv = Get-Variable -Name ProfileVaults -Scope Script -ErrorAction SilentlyContinue
+    $allVaults = @()
+    if ($pv -and $null -ne $pv.Value) { $allVaults = @($pv.Value) }
+    if (-not [string]::IsNullOrWhiteSpace($Id)) {
+        foreach ($v in $allVaults) {
+            if ([string](Get-VaultEntryField $v 'Id' '') -eq $Id) { return $v }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Name)) {
+        foreach ($v in $allVaults) {
+            if ([string](Get-VaultEntryField $v 'Name' '') -ieq $Name) { return $v }
+        }
+    }
+    return $null
+}
+
+function Update-VaultSelector {
+    if (-not $script:cmbVault) { return }
+    $was = $script:SuppressVaultEvents
+    $script:SuppressVaultEvents = $true
+    try {
+        $script:cmbVault.Items.Clear()
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($v in @($script:ProfileVaults)) {
+            $n = [string](Get-VaultEntryField $v 'Name' '')
+            if (-not [string]::IsNullOrWhiteSpace($n)) { $names.Add($n) }
+        }
+        if ($names.Count -eq 0) {
+            $fallback = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { $script:SelectedVaultName } else { "Main Vault" }
+            $names.Add($fallback)
+        }
+        foreach ($n in $names) { $script:cmbVault.Items.Add($n) | Out-Null }
+        $selIdx = 0
+        for ($i = 0; $i -lt $names.Count; $i++) {
+            if ($names[$i] -ieq [string]$script:SelectedVaultName) { $selIdx = $i; break }
+        }
+        if ($script:cmbVault.Items.Count -gt 0) { $script:cmbVault.SelectedIndex = $selIdx }
+    } finally {
+        $script:SuppressVaultEvents = $was
+    }
+}
+
+function Sync-CurrentVaultEntry {
+    $settings = Get-VaultSettingsFromUI
+    $vid  = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultId)) { [string]$script:SelectedVaultId } else { "primary" }
+    $vname = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { [string]$script:SelectedVaultName } else { "Main Vault" }
+    $letters = @($script:VaultDriveLetters)
+    $idx = [int]$settings['DriveLetterIdx']
+    if ($idx -lt 0 -or $idx -ge $letters.Count) { $idx = 0 }
+    $settings['DriveLetterIdx'] = $idx
+
+    $existing = @($script:ProfileVaults)
+    $newList = New-Object System.Collections.Generic.List[object]
+    $found = $false
+    foreach ($raw in $existing) {
+        $h = ConvertTo-VaultEntryHashtable -Entry $raw -DefaultId $vid -FallbackName $vname
+        if (-not $found -and [string]$h['Id'] -eq $vid) {
+            foreach ($k in @($settings.Keys)) { $h[$k] = $settings[$k] }
+            $h['Id'] = $vid
+            $h['Name'] = $vname
+            $h['MountLetter'] = $letters[$idx]
+            $newList.Add($h)
+            $found = $true
+        } else {
+            $newList.Add($h)
+        }
+    }
+    if (-not $found) {
+        $h = @{}
+        foreach ($k in @($settings.Keys)) { $h[$k] = $settings[$k] }
+        $h['Id'] = $vid
+        $h['Name'] = $vname
+        $h['MountLetter'] = $letters[$idx]
+        $newList.Add($h)
+    }
+    $script:ProfileVaults = @($newList.ToArray())
+    return $settings
+}
+
+function Test-VaultNameValid {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $false }
+    $trim = $Name.Trim()
+    if ($trim.Length -gt 60) { return $false }
+    # Keep vault names safe for task descriptions and scheduled-task arguments
+    # (no quotes, pipes, path separators, control chars or shell metacharacters).
+    if ($trim -notmatch '^[A-Za-z0-9 _.\-()+@#]+$') { return $false }
+    return $true
+}
+
+function Test-VaultNameExists {
+    param([string]$Name, [string]$IgnoreId = "")
+    $target = $Name.Trim()
+    foreach ($v in @($script:ProfileVaults)) {
+        $vid = [string](Get-VaultEntryField $v 'Id' '')
+        if ($IgnoreId -and $vid -eq $IgnoreId) { continue }
+        if ([string](Get-VaultEntryField $v 'Name' '') -ieq $target) { return $true }
+    }
+    if (@($script:ProfileVaults).Count -eq 0) {
+        $implicitId = if ([string]::IsNullOrWhiteSpace($script:SelectedVaultId)) { "primary" } else { [string]$script:SelectedVaultId }
+        if ($IgnoreId -and $implicitId -eq $IgnoreId) { return $false }
+        if ([string]$script:SelectedVaultName -ieq $target) { return $true }
+    }
+    return $false
+}
+
+function New-ProfileVaultRecord {
+    param([string]$Name)
+    $letters = @($script:VaultDriveLetters)
+    $used = @{}
+    foreach ($v in @($script:ProfileVaults)) {
+        $rawIdx = Get-VaultEntryField $v 'DriveLetterIdx' $null
+        if ($null -ne $rawIdx -and "$rawIdx" -match '^\d+$') { $used[[int]$rawIdx] = $true }
+    }
+    $pick = 0
+    for ($i = 0; $i -lt $letters.Count; $i++) {
+        if (-not $used.ContainsKey($i)) { $pick = $i; break }
+    }
+    $id = "v_" + [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $defs = Get-DefaultVaultSettings
+    $h = @{}
+    foreach ($k in @($defs.Keys)) { $h[$k] = $defs[$k] }
+    $h['Sources'] = @()
+    $h['SourceExcludes'] = @()
+    $h['DriveLetterIdx'] = $pick
+    $h['MountLetter'] = $letters[$pick]
+    $h['Id'] = $id
+    $h['Name'] = $Name.Trim()
+    return $h
+}
+
+function Add-ProfileVaultEntry {
+    param([string]$Name)
+    $trim = if ($null -eq $Name) { "" } else { $Name.Trim() }
+    if (-not (Test-VaultNameValid $trim)) { throw "Invalid vault name. Use 1-60 characters without quotes or pipes." }
+    if (Test-VaultNameExists -Name $trim) { throw "A vault named '$trim' already exists in this profile." }
+    $null = Sync-CurrentVaultEntry
+    if (Test-VaultNameExists -Name $trim) { throw "A vault named '$trim' already exists in this profile." }
+
+    # If the profile still only has the untouched implicit primary placeholder,
+    # name that placeholder instead of leaving a blank extra vault behind.
+    $existing = @($script:ProfileVaults)
+    if ($existing.Count -eq 1) {
+        $only = $existing[0]
+        $onlyId = [string](Get-VaultEntryField $only 'Id' '')
+        $onlyName = [string](Get-VaultEntryField $only 'Name' '')
+        $onlyPath = [string](Get-VaultEntryField $only 'VhdPath' '')
+        $onlySrc = @(Get-VaultEntryField $only 'Sources' @())
+        if ($onlyId -eq 'primary' -and $onlyName -ieq 'Main Vault' -and [string]::IsNullOrWhiteSpace($onlyPath) -and $onlySrc.Count -eq 0) {
+            $rec = ConvertTo-VaultEntryHashtable -Entry $only -DefaultId 'primary' -FallbackName $trim
+            $rec['Id'] = 'primary'
+            $rec['Name'] = $trim
+            $script:ProfileVaults = @($rec)
+            $script:SelectedVaultId = 'primary'
+            $script:SelectedVaultName = $trim
+            ConvertTo-ScopedVaultStorage
+            Update-VaultStoragePaths
+            Update-VaultSelector
+            return $rec
+        }
+    }
+
+    $rec = New-ProfileVaultRecord -Name $trim
+    $script:ProfileVaults = @(@($script:ProfileVaults) + @($rec))
+    $script:SelectedVaultId = [string]$rec['Id']
+    $script:SelectedVaultName = [string]$rec['Name']
+    ConvertTo-ScopedVaultStorage
+    Update-VaultStoragePaths
+    Apply-VaultSettingsToUI -Config (ConvertTo-VaultConfigObject -Entry $rec)
+    Update-VaultSelector
+    return $rec
+}
+
+function Select-ProfileVault {
+    param([string]$Id = "", [string]$Name = "")
+    $target = Find-VaultEntry -Id $Id -Name $Name
+    if ($null -eq $target) { return $false }
+    $tId = [string](Get-VaultEntryField $target 'Id' 'primary')
+    $tName = [string](Get-VaultEntryField $target 'Name' 'Main Vault')
+    if ($tId -eq [string]$script:SelectedVaultId -and $tName -ieq [string]$script:SelectedVaultName) {
+        return $true
+    }
+    $null = Sync-CurrentVaultEntry
+    $target = Find-VaultEntry -Id $tId
+    if ($null -eq $target) { return $false }
+    ConvertTo-ScopedVaultStorage
+    $script:SelectedVaultId = $tId
+    $script:SelectedVaultName = $tName
+    $script:LegacyVaultConfig = $false
+    Update-VaultStoragePaths
+    Apply-VaultSettingsToUI -Config (ConvertTo-VaultConfigObject -Entry $target)
+    Update-VaultSelector
+    return $true
+}
+
+function Rename-SelectedVaultEntry {
+    param([string]$NewName)
+    $trim = if ($null -eq $NewName) { "" } else { $NewName.Trim() }
+    if (-not (Test-VaultNameValid $trim)) { throw "Invalid vault name. Use 1-60 characters without quotes or pipes." }
+    $null = Sync-CurrentVaultEntry
+    $curId = [string]$script:SelectedVaultId
+    if (Test-VaultNameExists -Name $trim -IgnoreId $curId) {
+        throw "A vault named '$trim' already exists in this profile."
+    }
+    $newList = New-Object System.Collections.Generic.List[object]
+    foreach ($raw in @($script:ProfileVaults)) {
+        $h = ConvertTo-VaultEntryHashtable -Entry $raw -DefaultId $curId -FallbackName $script:SelectedVaultName
+        if ([string]$h['Id'] -eq $curId) { $h['Name'] = $trim }
+        $newList.Add($h)
+    }
+    $script:ProfileVaults = @($newList.ToArray())
+    $script:SelectedVaultName = $trim
+    Update-VaultSelector
+    return $true
+}
+
+function Remove-SelectedVaultEntry {
+    $null = Sync-CurrentVaultEntry
+    $curId = [string]$script:SelectedVaultId
+    $list = @($script:ProfileVaults)
+    if ($list.Count -le 1) { return $false }
+    ConvertTo-ScopedVaultStorage
+    $removedIdx = -1
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        if ([string](Get-VaultEntryField $list[$i] 'Id' '') -eq $curId) { $removedIdx = $i; break }
+    }
+    if ($removedIdx -lt 0) { return $false }
+    $kept = New-Object System.Collections.Generic.List[object]
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        if ($i -eq $removedIdx) { continue }
+        $kept.Add((ConvertTo-VaultEntryHashtable -Entry $list[$i] -DefaultId ([string](Get-VaultEntryField $list[$i] 'Id' 'v'))))
+    }
+    if ($kept.Count -eq 0) { return $false }
+    $nextIdx = if ($removedIdx -lt $kept.Count) { $removedIdx } else { $kept.Count - 1 }
+    $next = $kept[$nextIdx]
+    $script:ProfileVaults = @($kept.ToArray())
+    $script:SelectedVaultId = [string](Get-VaultEntryField $next 'Id' 'primary')
+    $script:SelectedVaultName = [string](Get-VaultEntryField $next 'Name' 'Main Vault')
+    $script:LegacyVaultConfig = $false
+    Update-VaultStoragePaths
+    Apply-VaultSettingsToUI -Config (ConvertTo-VaultConfigObject -Entry $next)
+    Update-VaultSelector
+    return $true
+}
+
+function Get-VaultStatusInfo {
+    param($Entry, [string]$ProfileName = $script:CurrentProfile, [bool]$IsSelected = $false)
+    $id = [string](Get-VaultEntryField $Entry 'Id' 'primary')
+    if ([string]::IsNullOrWhiteSpace($id)) { $id = "primary" }
+    $name = [string](Get-VaultEntryField $Entry 'Name' 'Main Vault')
+    if ([string]::IsNullOrWhiteSpace($name)) { $name = "Main Vault" }
+    $vhd = [string](Get-VaultEntryField $Entry 'VhdPath' '')
+    if ($IsSelected -and [string]::IsNullOrWhiteSpace($vhd)) {
+        $tv = Get-Variable -Name txtVhdPath -Scope Script -ErrorAction SilentlyContinue
+        if ($tv -and $tv.Value) { $vhd = [string]$tv.Value.Text.Trim() }
+    }
+    $mount = [string](Get-VaultEntryField $Entry 'MountLetter' '')
+    if ([string]::IsNullOrWhiteSpace($mount)) {
+        $letters = @($script:VaultDriveLetters)
+        $rawIdx = Get-VaultEntryField $Entry 'DriveLetterIdx' 0
+        $idx = 0
+        if ($null -ne $rawIdx -and "$rawIdx" -match '^\d+$' -and [int]$rawIdx -ge 0 -and [int]$rawIdx -lt $letters.Count) { $idx = [int]$rawIdx }
+        $mount = $letters[$idx]
+    }
+    $legacyFor = ($id -eq "primary" -and [bool]$script:LegacyVaultConfig)
+    $paths = Get-VaultStoragePaths -ProfileName $ProfileName -VaultId $id -Legacy:$legacyFor
+    $hist = @()
+    try {
+        if (Test-Path -LiteralPath $paths.History) {
+            $rawHist = Get-Content -LiteralPath $paths.History -Raw -Encoding UTF8
+            if (-not [string]::IsNullOrWhiteSpace($rawHist)) {
+                $parsedHist = $rawHist | ConvertFrom-Json
+                if ($null -ne $parsedHist) { $hist = @($parsedHist) }
+            }
+        }
+    } catch { $hist = @() }
+    $last = "Never"
+    if ($hist.Count -gt 0) {
+        $first = $hist[0]
+        if ($null -ne $first -and ($first.PSObject.Properties.Match('Date')).Count -gt 0 -and $first.Date) {
+            $last = [string]$first.Date
+        }
+    }
+    $exists = (-not [string]::IsNullOrWhiteSpace($vhd)) -and (Test-Path -LiteralPath $vhd)
+    $sizeGB = 0
+    if ($exists) {
+        try { $sizeGB = [Math]::Round((Get-Item -LiteralPath $vhd -ErrorAction Stop).Length / 1GB, 2) } catch { $sizeGB = 0 }
+    }
+    $status = if ($IsSelected -and $script:VaultMountLetter) {
+                  "OPEN ($($script:VaultMountLetter):\)"
+              } elseif ([string]::IsNullOrWhiteSpace($vhd)) {
+                  "Not configured"
+              } elseif (-not $exists) {
+                  "VHD missing"
+              } else {
+                  "LOCKED (offline)"
+              }
+    return [PSCustomObject]@{
+        Id         = $id
+        Name       = $name
+        VhdPath    = $vhd
+        MountLetter = $mount
+        Status     = $status
+        LastBackup = $last
+        SizeGB     = $sizeGB
+        Exists     = $exists
+    }
+}
+
+function Get-ProfileVaultStatuses {
+    $entries = @($script:ProfileVaults)
+    if ($entries.Count -eq 0) {
+        $fallback = @{
+            Id = if ([string]::IsNullOrWhiteSpace($script:SelectedVaultId)) { "primary" } else { $script:SelectedVaultId }
+            Name = if ([string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { "Main Vault" } else { $script:SelectedVaultName }
+            VhdPath = ""
+            DriveLetterIdx = 0
+        }
+        $tv = Get-Variable -Name txtVhdPath -Scope Script -ErrorAction SilentlyContinue
+        if ($tv -and $tv.Value) { $fallback['VhdPath'] = [string]$tv.Value.Text.Trim() }
+        $cl = Get-Variable -Name cmbLetter -Scope Script -ErrorAction SilentlyContinue
+        if ($cl -and $cl.Value -and $cl.Value.SelectedIndex -ge 0) { $fallback['DriveLetterIdx'] = [int]$cl.Value.SelectedIndex }
+        $letters = @($script:VaultDriveLetters)
+        $mi = [int]$fallback['DriveLetterIdx']
+        if ($mi -lt 0 -or $mi -ge $letters.Count) { $mi = 0 }
+        $fallback['MountLetter'] = $letters[$mi]
+        $entries = @($fallback)
+    }
+    $out = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $entries) {
+        if ($null -eq $e) { continue }
+        $eid = [string](Get-VaultEntryField $e 'Id' 'primary')
+        $isSel = ($eid -eq [string]$script:SelectedVaultId)
+        $out.Add((Get-VaultStatusInfo -Entry $e -ProfileName $script:CurrentProfile -IsSelected:$isSel))
+    }
+    return @($out.ToArray())
+}
+
+function Update-VaultRelatedViews {
+    Update-VaultSelector
+    if (Get-Command Update-HistoryList -ErrorAction SilentlyContinue) { Update-HistoryList }
+    if (Get-Command Update-Dashboard -ErrorAction SilentlyContinue) { Update-Dashboard }
+    if (Get-Command Update-ScheduleList -ErrorAction SilentlyContinue) { Update-ScheduleList }
+    if (Get-Command Update-321Status -ErrorAction SilentlyContinue) { Update-321Status }
+    $monVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
+    if ($monVar -and $monVar.Value -and (Get-Command Restart-RansomwareMonitor -ErrorAction SilentlyContinue)) {
+        Restart-RansomwareMonitor
+    }
+}
+
+# Apply a vault settings object to every profile-scoped UI control.
+function Apply-VaultSettingsToUI {
+    param($Config)
+    $cfg = $Config
+    $hasProp = { param($n) ($cfg.PSObject.Properties.Match($n)).Count -gt 0 }
+    $getVal  = {
+        param($n, $default)
+        if (& $hasProp $n) {
+            $v = $cfg.$n
+            if ($null -eq $v) { return $default }
+            return $v
+        }
+        return $default
+    }
+
+    # Restore every field unconditionally so values from a previously
+    # selected profile/vault can never bleed into this one.
+    $script:txtVhdPath.Text    = [string](& $getVal 'VhdPath' '')
+    $script:txtSize.Text       = [string](& $getVal 'SizeMB' '5120')
+    $script:txtLabel.Text      = [string](& $getVal 'VaultLabel' 'SecureVault')
+    $script:txtSecondary.Text  = [string](& $getVal 'SecondaryPath' '')
+
+    $letterIdx = 0
+    $rawIdx = & $getVal 'DriveLetterIdx' 0
+    if ("$rawIdx" -match '^\d+$' -and [int]$rawIdx -ge 0 -and [int]$rawIdx -lt $script:cmbLetter.Items.Count) {
+        $letterIdx = [int]$rawIdx
+    }
+    $script:cmbLetter.SelectedIndex = $letterIdx
+
+    $script:chkEncrypt.Checked  = [bool](& $getVal 'ChkEncrypt' $true)
+    $script:chkReadOnly.Checked = [bool](& $getVal 'ChkReadOnly' $true)
+    $script:chkVSS.Checked      = [bool](& $getVal 'ChkVSS' $true)
+    $script:chkCFA.Checked      = [bool](& $getVal 'ChkCFA' $true)
+
+    $keep = 5
+    $rawKeep = & $getVal 'KeepBackups' 5
+    if ("$rawKeep" -match '^\d+$') { $keep = [int]$rawKeep }
+    $script:numKeep.Value = [Math]::Min([Math]::Max($keep, 1), 20)
+
+    $script:chkIncremental.Checked = [bool](& $getVal 'Incremental' $true)
+    if ($script:chkVerifyAfter) {
+        $script:chkVerifyAfter.Checked = [bool](& $getVal 'VerifyAfterBackup' $false)
+    }
+    $script:txtExclude.Text        = [string](& $getVal 'ExcludePatterns' '*.tmp  *.log  ~$*  Thumbs.db')
+    $script:txtPreScript.Text      = [string](& $getVal 'PreScript' '')
+    $script:txtPostScript.Text     = [string](& $getVal 'PostScript' '')
+    $script:txtWebhook.Text        = [string](& $getVal 'WebhookUrl' '')
+    $script:chkWorm.Checked        = [bool](& $getVal 'ChkWorm' $false)
+
+    # Continuous ransomware monitoring settings (ADV-03)
+    $script:SuppressMonitorEvents = $true
+    try {
+        if ($script:chkMonitor) {
+            $script:chkMonitor.Checked = [bool](& $getVal 'MonitorEnabled' $true)
+        }
+        if ($script:chkMonitorDefender) {
+            $script:chkMonitorDefender.Checked = [bool](& $getVal 'MonitorDefenderScan' $false)
+        }
+        if ($script:chkMonitorProcessPolicy) {
+            $script:chkMonitorProcessPolicy.Checked = [bool](& $getVal 'MonitorProcessPolicy' $false)
+        }
+        if ($script:txtMonitorAllowed) {
+            $allowedRaw = [string](& $getVal 'MonitorAllowedProcesses' 'explorer.exe, powershell.exe, pwsh.exe')
+            if ([string]::IsNullOrWhiteSpace($allowedRaw)) { $allowedRaw = 'explorer.exe, powershell.exe, pwsh.exe' }
+            $script:txtMonitorAllowed.Text = $allowedRaw
+            $script:txtMonitorAllowed.Enabled = [bool]$script:chkMonitorProcessPolicy.Checked
+        }
+        $rawThresh = & $getVal 'MonitorBurstThreshold' 20
+        if ("$rawThresh" -match '^\d+$' -and [int]$rawThresh -ge 3 -and [int]$rawThresh -le 1000) {
+            $script:MonitorBurstThreshold = [int]$rawThresh
+        } else { $script:MonitorBurstThreshold = 20 }
+        $rawWindow = & $getVal 'MonitorBurstWindowSeconds' 10
+        if ("$rawWindow" -match '^\d+$' -and [int]$rawWindow -ge 2 -and [int]$rawWindow -le 300) {
+            $script:MonitorBurstWindowSeconds = [int]$rawWindow
+        } else { $script:MonitorBurstWindowSeconds = 10 }
+    } finally {
+        $script:SuppressMonitorEvents = $false
+    }
+
+    # Passwords are never stored in the config ? clear any half-typed values
+    $script:txtPassword.Text  = ""
+    $script:txtPassword2.Text = ""
+
+    # Restore source paths list and per-source rules (always clear first)
+    $script:SuppressSourceRuleEvents = $true
+    try {
+        $script:SourceExcludeRules = @{}
+        if ($script:lstSources) {
+            $script:lstSources.Items.Clear()
+            foreach ($s in @(& $getVal 'Sources' @())) {
+                if (-not [string]::IsNullOrWhiteSpace($s)) {
+                    $script:lstSources.Items.Add([string]$s) | Out-Null
+                }
+            }
+            foreach ($entry in @(& $getVal 'SourceExcludes' @())) {
+                if ($null -eq $entry) { continue }
+                $sp = [string]$entry.Source
+                $rx = [string]$entry.Rules
+                if (-not [string]::IsNullOrWhiteSpace($sp) -and -not [string]::IsNullOrWhiteSpace($rx)) {
+                    $script:SourceExcludeRules[$sp] = $rx.Trim()
+                }
+            }
+            $validSources = @($script:lstSources.Items | ForEach-Object { [string]$_ })
+            foreach ($k in @($script:SourceExcludeRules.Keys)) {
+                if ($validSources -notcontains $k) { $script:SourceExcludeRules.Remove($k) }
+            }
+            if ($script:lstSources.Items.Count -gt 0) { $script:lstSources.SelectedIndex = 0 }
+        }
+    } finally {
+        $script:SuppressSourceRuleEvents = $false
+    }
+    Update-SourceRulesEditor
+
+    # Auto-select mode based on whether the vault file already exists
+    if ($script:txtVhdPath.Text -and (Test-Path $script:txtVhdPath.Text)) {
+        $script:rdoExist.Checked = $true
+        Update-VaultMode
+        $script:lblStatus.Text      = "Vault found ? ready to OPEN+BACKUP or OPEN VAULT."
+        $script:lblStatus.ForeColor = $clrOrange
+    } else {
+        $script:rdoNew.Checked = $true
+        Update-VaultMode
+    }
+
+    # Keep the active vault path in sync with the selected vault when no vault is open
+    if (-not $script:VaultMountLetter) {
+        $vpNow = $script:txtVhdPath.Text.Trim()
+        $script:VaultVhdPath = if ([string]::IsNullOrWhiteSpace($vpNow)) { $null } else { $vpNow }
+    }
+}
+
 function Save-Config {
     try {
-        Sync-SelectedSourceRules
+        $settings = Sync-CurrentVaultEntry
         $cfgDir = Split-Path $script:ConfigPath
         if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
 
-        $cfg = @{
-            VhdPath        = $script:txtVhdPath.Text.Trim()
-            SizeMB         = $script:txtSize.Text.Trim()
-            DriveLetterIdx = $script:cmbLetter.SelectedIndex
-            VaultLabel     = $script:txtLabel.Text.Trim()
-            SecondaryPath  = $script:txtSecondary.Text.Trim()
-            ChkEncrypt     = $script:chkEncrypt.Checked
-            ChkReadOnly    = $script:chkReadOnly.Checked
-            ChkVSS         = $script:chkVSS.Checked
-            ChkCFA         = $script:chkCFA.Checked
-            Sources        = @($script:lstSources.Items)
-            SourceExcludes = @(Get-SourceExcludeEntries)
-            KeepBackups    = [int]$script:numKeep.Value
-            Incremental    = $script:chkIncremental.Checked
-            ExcludePatterns= $script:txtExclude.Text.Trim()
-            PreScript      = $script:txtPreScript.Text.Trim()
-            PostScript     = $script:txtPostScript.Text.Trim()
-            WebhookUrl     = $script:txtWebhook.Text.Trim()
-            Profile        = $script:CurrentProfile
-            ChkWorm        = $script:chkWorm.Checked
+        # Migrate legacy profile-level history/hash into the new primary vault scope
+        if ($script:LegacyVaultConfig) {
+            ConvertTo-ScopedVaultStorage
+            Update-VaultStoragePaths
         }
-        $json  = $cfg | ConvertTo-Json -Depth 3
+
+        $selEntry = Find-VaultEntry -Id $script:SelectedVaultId -Name $script:SelectedVaultName
+        if ($null -eq $selEntry) {
+            $allVaults = @(Get-NormalizedVaultList -RawVaults $script:ProfileVaults)
+            if ($allVaults.Count -gt 0) { $selEntry = $allVaults[0] }
+        }
+        $selId   = [string](Get-VaultEntryField $selEntry 'Id' $script:SelectedVaultId)
+        $selName = [string](Get-VaultEntryField $selEntry 'Name' $script:SelectedVaultName)
+        $script:SelectedVaultId = $selId
+        $script:SelectedVaultName = $selName
+
+        $cfg = @{}
+        foreach ($k in @($settings.Keys)) { $cfg[$k] = $settings[$k] }
+        $cfg['Profile'] = $script:CurrentProfile
+        $cfg['SelectedVault'] = $selName
+        $cfg['SelectedVaultId'] = $selId
+        $vaultList = @()
+        foreach ($v in @($script:ProfileVaults)) {
+            $vh = ConvertTo-VaultEntryHashtable -Entry $v -DefaultId $selId
+            $vout = @{}
+            foreach ($k in @($vh.Keys)) { $vout[$k] = $vh[$k] }
+            $vaultList += $vout
+        }
+        $cfg['Vaults'] = @($vaultList)
+
+        $json  = $cfg | ConvertTo-Json -Depth 6
         $bytes = [System.Text.Encoding]::UTF8.GetBytes($json)
         $enc   = [System.Security.Cryptography.ProtectedData]::Protect(
                      $bytes, $null,
@@ -972,10 +1949,11 @@ function Save-Config {
 function Load-Config {
     try {
         if (-not (Test-Path $script:ConfigPath)) {
-            # Missing config (new profile or deleted file) → clean defaults, never
+            # Missing config (new profile or deleted file) ? clean defaults, never
             # leave the previous profile's values showing under the new context.
             Reset-ProfileFields
-            Write-Log "No saved config yet for profile '$($script:CurrentProfile)' — starting with clean defaults." "INFO"
+            Update-VaultSelector
+            Write-Log "No saved config yet for profile '$($script:CurrentProfile)' ? starting with clean defaults." "INFO"
             return
         }
         # Try DPAPI decrypt; fall back to plain JSON (migration from older versions)
@@ -987,7 +1965,7 @@ function Load-Config {
                          [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
             $cfg = [System.Text.Encoding]::UTF8.GetString($bytes) | ConvertFrom-Json
         } catch {
-            # Legacy plain JSON — load then immediately re-save encrypted
+            # Legacy plain JSON ? load then immediately re-save encrypted
             $rawJson = Get-Content $script:ConfigPath -Raw -Encoding UTF8
             $cfg = $rawJson | ConvertFrom-Json
             try {
@@ -998,105 +1976,56 @@ function Load-Config {
                 [System.IO.File]::WriteAllBytes($script:ConfigPath, $reEnc)
                 Write-Log "Config migrated to DPAPI-encrypted format." "INFO"
             } catch {
-                Write-Log "Config migration to DPAPI failed — file remains as plain JSON: $_" "WARN"
+                Write-Log "Config migration to DPAPI failed ? file remains as plain JSON: $_" "WARN"
             }
         }
 
-        # Property-safe accessor for configs written by older versions
-        $hasProp = { param($n) ($cfg.PSObject.Properties.Match($n)).Count -gt 0 }
-        $getVal  = {
-            param($n, $default)
-            if (& $hasProp $n) {
-                $v = $cfg.$n
-                if ($null -eq $v) { return $default }
-                return $v
-            }
-            return $default
-        }
-
-        # Restore every field unconditionally so values from a previously
-        # selected profile can never bleed into this one.
-        $script:txtVhdPath.Text    = [string](& $getVal 'VhdPath' '')
-        $script:txtSize.Text       = [string](& $getVal 'SizeMB' '5120')
-        $script:txtLabel.Text      = [string](& $getVal 'VaultLabel' 'SecureVault')
-        $script:txtSecondary.Text  = [string](& $getVal 'SecondaryPath' '')
-
-        $letterIdx = 0
-        $rawIdx = & $getVal 'DriveLetterIdx' 0
-        if ("$rawIdx" -match '^\d+$' -and [int]$rawIdx -ge 0 -and [int]$rawIdx -lt $script:cmbLetter.Items.Count) {
-            $letterIdx = [int]$rawIdx
-        }
-        $script:cmbLetter.SelectedIndex = $letterIdx
-
-        $script:chkEncrypt.Checked  = [bool](& $getVal 'ChkEncrypt' $true)
-        $script:chkReadOnly.Checked = [bool](& $getVal 'ChkReadOnly' $true)
-        $script:chkVSS.Checked      = [bool](& $getVal 'ChkVSS' $true)
-        $script:chkCFA.Checked      = [bool](& $getVal 'ChkCFA' $true)
-
-        $keep = 5
-        $rawKeep = & $getVal 'KeepBackups' 5
-        if ("$rawKeep" -match '^\d+$') { $keep = [int]$rawKeep }
-        $script:numKeep.Value = [Math]::Min([Math]::Max($keep, 1), 20)
-
-        $script:chkIncremental.Checked = [bool](& $getVal 'Incremental' $true)
-        $script:txtExclude.Text        = [string](& $getVal 'ExcludePatterns' '*.tmp  *.log  ~$*  Thumbs.db')
-        $script:txtPreScript.Text      = [string](& $getVal 'PreScript' '')
-        $script:txtPostScript.Text     = [string](& $getVal 'PostScript' '')
-        $script:txtWebhook.Text        = [string](& $getVal 'WebhookUrl' '')
-        $script:chkWorm.Checked        = [bool](& $getVal 'ChkWorm' $false)
-
-        # Passwords are never stored in the config — clear any half-typed values
-        $script:txtPassword.Text  = ""
-        $script:txtPassword2.Text = ""
-
-        # Restore source paths list and per-source rules (always clear first)
-        $script:SuppressSourceRuleEvents = $true
-        try {
-            $script:SourceExcludeRules = @{}
-            if ($script:lstSources) {
-                $script:lstSources.Items.Clear()
-                foreach ($s in @(& $getVal 'Sources' @())) {
-                    if (-not [string]::IsNullOrWhiteSpace($s)) {
-                        $script:lstSources.Items.Add([string]$s) | Out-Null
-                    }
-                }
-                foreach ($entry in @(& $getVal 'SourceExcludes' @())) {
-                    if ($null -eq $entry) { continue }
-                    $sp = [string]$entry.Source
-                    $rx = [string]$entry.Rules
-                    if (-not [string]::IsNullOrWhiteSpace($sp) -and -not [string]::IsNullOrWhiteSpace($rx)) {
-                        $script:SourceExcludeRules[$sp] = $rx.Trim()
-                    }
-                }
-                # Drop rules for sources that are no longer in this profile's list
-                $validSources = @($script:lstSources.Items | ForEach-Object { [string]$_ })
-                foreach ($k in @($script:SourceExcludeRules.Keys)) {
-                    if ($validSources -notcontains $k) { $script:SourceExcludeRules.Remove($k) }
-                }
-                if ($script:lstSources.Items.Count -gt 0) { $script:lstSources.SelectedIndex = 0 }
-            }
-        } finally {
-            $script:SuppressSourceRuleEvents = $false
-        }
-        Update-SourceRulesEditor
-
-        Write-Log "Last session settings restored from config." "OK"
-
-        # Auto-select mode based on whether the vault file already exists
-        if ($script:txtVhdPath.Text -and (Test-Path $script:txtVhdPath.Text)) {
-            $script:rdoExist.Checked = $true   # vault exists → Attach Existing mode
-            Update-VaultMode
-            $script:lblStatus.Text      = "Vault found — ready to OPEN+BACKUP or OPEN VAULT."
-            $script:lblStatus.ForeColor = $clrOrange
+        # ADV-04: load the profile's vault list (or migrate a legacy single-vault config)
+        $hasVaultsProp = ($cfg.PSObject.Properties.Match('Vaults')).Count -gt 0
+        $rawVaults = @()
+        if ($hasVaultsProp) { $rawVaults = @($cfg.Vaults) }
+        $isLegacy = ($rawVaults.Count -eq 0)
+        if ($isLegacy) {
+            $vaults = @(Get-NormalizedVaultList -RawVaults $null -LegacyConfig $cfg)
         } else {
-            $script:rdoNew.Checked = $true     # no vault yet → Create New mode
-            Update-VaultMode
+            $vaults = @(Get-NormalizedVaultList -RawVaults $rawVaults)
         }
+        $script:ProfileVaults = @($vaults)
+        $script:LegacyVaultConfig = $isLegacy
+
+        $sel = $null
+        $wantId = ''
+        $wantName = ''
+        if (($cfg.PSObject.Properties.Match('SelectedVaultId')).Count -gt 0) { $wantId = [string]$cfg.SelectedVaultId }
+        if (($cfg.PSObject.Properties.Match('SelectedVault')).Count -gt 0) { $wantName = [string]$cfg.SelectedVault }
+        if (-not [string]::IsNullOrWhiteSpace($wantId)) {
+            foreach ($v in $vaults) { if ([string](Get-VaultEntryField $v 'Id' '') -eq $wantId) { $sel = $v; break } }
+        }
+        if ($null -eq $sel -and -not [string]::IsNullOrWhiteSpace($wantName)) {
+            foreach ($v in $vaults) { if ([string](Get-VaultEntryField $v 'Name' '') -ieq $wantName) { $sel = $v; break } }
+        }
+        if ($null -eq $sel -and $vaults.Count -gt 0) { $sel = $vaults[0] }
+        if ($null -ne $sel) {
+            $script:SelectedVaultId = [string](Get-VaultEntryField $sel 'Id' 'primary')
+            $script:SelectedVaultName = [string](Get-VaultEntryField $sel 'Name' 'Main Vault')
+        } else {
+            $script:SelectedVaultId = 'primary'
+            $script:SelectedVaultName = 'Main Vault'
+        }
+        Update-VaultStoragePaths -Legacy:$isLegacy
+
+        $rootCfg = $cfg
+        if ($null -ne $sel) { $cfg = Merge-VaultIntoConfig -Config $rootCfg -Entry $sel }
+        Apply-VaultSettingsToUI -Config $cfg
+        Update-VaultSelector
+        Write-Log "Last session settings restored from config." "OK"
     } catch {
         Reset-ProfileFields
-        Write-Log "Could not load config — reset to clean defaults: $_" "WARN"
+        Update-VaultSelector
+        Write-Log "Could not load config ? reset to clean defaults: $_" "WARN"
     }
 }
+
 
 # ─── HELPER: Allow attrib.exe through Controlled Folder Access ───────────────
 # Only the tiny native attrib.exe is whitelisted (not PowerShell), so CFA can
@@ -1275,24 +2204,28 @@ function Protect-CanaryFiles {
 }
 
 function Test-CanaryFiles {
-    param([string[]]$SourcePaths)
+    param([string[]]$SourcePaths, [hashtable]$TrackedRoots = $null)
     $issues = [System.Collections.Generic.List[string]]::new()
     # Sources covered by the last successful backup baseline are expected to still
     # have their canary; brand-new sources (no baseline entries yet) are not.
     $tracked = @{}
-    $baselinePath = Get-SourceBaselinePath
-    if (-not [string]::IsNullOrWhiteSpace($baselinePath) -and (Test-Path -LiteralPath $baselinePath)) {
-        try {
-            $saved = Get-Content -LiteralPath $baselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
-            if ($saved -and $saved.Files) {
-                foreach ($p in $saved.Files.PSObject.Properties) {
-                    $name = [string]$p.Name
-                    $idx = $name.IndexOf('\')
-                    $rootKey = if ($idx -ge 0) { $name.Substring(0, $idx) } else { $name }
-                    $tracked[$rootKey] = $true
+    if ($null -ne $TrackedRoots) {
+        $tracked = $TrackedRoots
+    } else {
+        $baselinePath = Get-SourceBaselinePath
+        if (-not [string]::IsNullOrWhiteSpace($baselinePath) -and (Test-Path -LiteralPath $baselinePath)) {
+            try {
+                $saved = Get-Content -LiteralPath $baselinePath -Raw -Encoding UTF8 | ConvertFrom-Json
+                if ($saved -and $saved.Files) {
+                    foreach ($p in $saved.Files.PSObject.Properties) {
+                        $name = [string]$p.Name
+                        $idx = $name.IndexOf('\')
+                        $rootKey = if ($idx -ge 0) { $name.Substring(0, $idx) } else { $name }
+                        $tracked[$rootKey] = $true
+                    }
                 }
-            }
-        } catch { }
+            } catch { }
+        }
     }
     foreach ($src in $SourcePaths) {
         if (-not (Test-Path $src -PathType Container)) { continue }
@@ -1442,6 +2375,10 @@ function Add-SourcePath {
     if (-not $script:lstSources -or [string]::IsNullOrWhiteSpace($Path)) { return }
     $script:lstSources.Items.Add($Path) | Out-Null
     $script:lstSources.SelectedIndex = $script:lstSources.Items.Count - 1
+    if (Get-Command Restart-RansomwareMonitor -ErrorAction SilentlyContinue) {
+        $monVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
+        if ($monVar -and $monVar.Value) { Restart-RansomwareMonitor }
+    }
 }
 
 function Get-SourceExcludeEntries {
@@ -1595,7 +2532,7 @@ function Test-VaultSpace {
 
 # ─── BACKUP HISTORY ───────────────────────────────────────────────────────────
 function Add-BackupHistory {
-    param([string]$Status, [string]$Dest, [int]$FileCount, [string]$Duration)
+    param([string]$Status, [string]$Dest, [int]$FileCount, [string]$Duration, [string]$Details = "")
     try {
         $entry = [PSCustomObject]@{
             Date     = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
@@ -1603,11 +2540,16 @@ function Add-BackupHistory {
             Files    = $FileCount
             Duration = $Duration
             Dest     = $Dest
+            Details  = $Details
         }
         $history = @()
         if (Test-Path $script:HistoryPath) {
-            $history = @(Get-Content $script:HistoryPath -Raw -Encoding UTF8 |
-                         ConvertFrom-Json -ErrorAction SilentlyContinue)
+            # Assign before wrapping: in Windows PowerShell 5.1, ConvertFrom-Json
+            # emits a JSON array as one object, so @(... | ConvertFrom-Json) would
+            # nest the existing entries instead of flattening them.
+            $parsedHistory = Get-Content $script:HistoryPath -Raw -Encoding UTF8 |
+                             ConvertFrom-Json -ErrorAction SilentlyContinue
+            if ($null -ne $parsedHistory) { $history = @($parsedHistory) }
         }
         $history = @($entry) + $history
         if ($history.Count -gt 25) { $history = $history[0..24] }
@@ -1620,7 +2562,9 @@ function Add-BackupHistory {
 function Get-BackupHistory {
     try {
         if (-not (Test-Path $script:HistoryPath)) { return ,@() }
-        return ,@(Get-Content $script:HistoryPath -Raw -Encoding UTF8 | ConvertFrom-Json)
+        $parsedHistory = Get-Content $script:HistoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -eq $parsedHistory) { return ,@() }
+        return ,@($parsedHistory)
     } catch { return ,@() }
 }
 
@@ -1737,6 +2681,591 @@ function Test-BackupAnomaly {
     }
 }
 
+# ─── INTEGRITY CHAIN & FULL-VAULT VERIFICATION ───────────────────────────────
+function Get-StringSha256 {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes($Text)
+        $hash  = $sha.ComputeHash($bytes)
+        return (($hash | ForEach-Object { $_.ToString('X2') }) -join '')
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-ManifestChainPath {
+    param([string]$VaultDrive)
+    return (Join-Path "${VaultDrive}:\" "Backup_Integrity\manifest_chain.json")
+}
+
+function Add-ManifestChainEntry {
+    param(
+        [string]$VaultDrive,
+        [string]$ManifestPath,
+        [string]$Note = ""
+    )
+    try {
+        if (-not (Test-Path -LiteralPath $ManifestPath)) {
+            Write-Log "Manifest chain: manifest not found at $ManifestPath" "WARN"
+            return $null
+        }
+        $manifestHash = (Get-FileHash -LiteralPath $ManifestPath -Algorithm SHA256).Hash
+        $chainPath = Get-ManifestChainPath -VaultDrive $VaultDrive
+        $chainDir  = Split-Path -Parent $chainPath
+        if (-not (Test-Path -LiteralPath $chainDir)) {
+            New-Item -ItemType Directory -Path $chainDir -Force | Out-Null
+        }
+
+        $entries = @()
+        if (Test-Path -LiteralPath $chainPath) {
+            $raw = Get-Content -LiteralPath $chainPath -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                $parsed = $raw | ConvertFrom-Json
+                if ($null -ne $parsed) { $entries = @($parsed) }
+            }
+        }
+
+        $seq      = $entries.Count + 1
+        $prevHash = if ($entries.Count -gt 0) { [string]$entries[$entries.Count - 1].ChainHash } else { "GENESIS" }
+        $timestamp = (Get-Date).ToUniversalTime().ToString('o')
+        $material  = "$prevHash|$seq|$timestamp|$manifestHash|$Note"
+        $chainHash = Get-StringSha256 -Text $material
+        $entry = [PSCustomObject]@{
+            Seq            = $seq
+            Timestamp      = $timestamp
+            ManifestSha256 = $manifestHash
+            PrevHash       = $prevHash
+            ChainHash      = $chainHash
+            Note           = $Note
+        }
+        $entries = @($entries) + $entry
+        $json = ConvertTo-Json -InputObject @($entries) -Depth 4
+        $json | Set-Content -LiteralPath $chainPath -Encoding UTF8
+        Write-Log "Manifest chain: entry #$seq recorded ($Note)." "INFO"
+        return $entry
+    } catch {
+        Write-Log "Manifest chain error: $_" "WARN"
+        return $null
+    }
+}
+
+function Test-ManifestChain {
+    param(
+        [string]$VaultDrive = "",
+        [string]$ChainPath = ""
+    )
+    $result = [PSCustomObject]@{
+        Valid                = $true
+        Exists               = $false
+        Count                = 0
+        BrokenAt             = 0
+        LatestManifestSha256 = ""
+        Message              = "No manifest chain yet."
+    }
+    try {
+        if ([string]::IsNullOrWhiteSpace($ChainPath)) {
+            if ([string]::IsNullOrWhiteSpace($VaultDrive)) { return $result }
+            $ChainPath = Get-ManifestChainPath -VaultDrive $VaultDrive
+        }
+        if (-not (Test-Path -LiteralPath $ChainPath)) { return $result }
+        $result.Exists = $true
+        $raw = Get-Content -LiteralPath $ChainPath -Raw -Encoding UTF8
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            $result.Valid = $false
+            $result.Message = "Manifest chain file is empty."
+            return $result
+        }
+        $parsed = $raw | ConvertFrom-Json
+        $entries = @()
+        if ($null -ne $parsed) { $entries = @($parsed) }
+        $result.Count = $entries.Count
+        if ($entries.Count -eq 0) {
+            $result.Valid = $false
+            $result.Message = "Manifest chain has no entries."
+            return $result
+        }
+        $prev = "GENESIS"
+        for ($i = 0; $i -lt $entries.Count; $i++) {
+            $e = $entries[$i]
+            $seq = [int]$e.Seq
+            $material  = "$prev|$($e.Seq)|$($e.Timestamp)|$($e.ManifestSha256)|$($e.Note)"
+            $expected  = Get-StringSha256 -Text $material
+            if (($seq -ne ($i + 1)) -or ([string]$e.PrevHash -ne $prev) -or ([string]$e.ChainHash -ne $expected)) {
+                $result.Valid = $false
+                $result.BrokenAt = $i + 1
+                $result.Message = "Manifest chain BROKEN at entry #$($i + 1) — manifest history may have been tampered with."
+                return $result
+            }
+            $prev = [string]$e.ChainHash
+        }
+        $result.Valid = $true
+        $result.LatestManifestSha256 = [string]$entries[$entries.Count - 1].ManifestSha256
+        $result.Message = "Manifest chain valid ($($entries.Count) entries)."
+        return $result
+    } catch {
+        $result.Valid = $false
+        $result.Message = "Manifest chain check error: $_"
+        return $result
+    }
+}
+
+function Get-BackupFiles {
+    param([string]$RootPath)
+    if ([string]::IsNullOrWhiteSpace($RootPath) -or -not (Test-Path -LiteralPath $RootPath)) { return @() }
+    $metaNames = @("_backup_manifest_sha256.json", "_manifest_after.json", "_manifest_before.json", "_backup_sources.json")
+    return @(Get-ChildItem -LiteralPath $RootPath -Recurse -File -Force -ErrorAction SilentlyContinue |
+             Where-Object { $metaNames -notcontains $_.Name })
+}
+
+function Get-BackupPointManifest {
+    param([string]$PointPath)
+    $map = @{}
+    if ([string]::IsNullOrWhiteSpace($PointPath) -or -not (Test-Path -LiteralPath $PointPath)) { return $map }
+
+    $readManifest = {
+        param([string]$FilePath)
+        $out = @{}
+        try {
+            $raw = Get-Content -LiteralPath $FilePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $raw) {
+                foreach ($prop in $raw.PSObject.Properties) { $out[$prop.Name] = [string]$prop.Value }
+            }
+        } catch { }
+        return $out
+    }
+
+    # Full point manifest: Backup_Current uses _backup_manifest_sha256.json; delta
+    # snapshots store the pre-backup state in _manifest_before.json (when present).
+    $directManifest = $null
+    foreach ($cand in @("_backup_manifest_sha256.json", "_manifest_before.json")) {
+        $p = Join-Path $PointPath $cand
+        if (Test-Path -LiteralPath $p -PathType Leaf) { $directManifest = $p; break }
+    }
+    if ($directManifest) {
+        return (& $readManifest $directManifest)
+    }
+
+    $rootItem = Get-Item -LiteralPath $PointPath -Force
+    $rootNorm = $rootItem.FullName.TrimEnd('\')
+
+    # Older snapshots only have _manifest_after.json (post-run full state). Rebuild
+    # the pre-run point state by overlaying hashes of the old files stored in the
+    # snapshot folder (changed + deleted files) on top of the after manifest.
+    $afterPath = Join-Path $PointPath "_manifest_after.json"
+    if (Test-Path -LiteralPath $afterPath -PathType Leaf) {
+        $map = & $readManifest $afterPath
+        foreach ($f in @(Get-BackupFiles -RootPath $PointPath)) {
+            if ($f.FullName.Length -le $rootNorm.Length) { continue }
+            $rel = $f.FullName.Substring($rootNorm.Length + 1)
+            try { $map[$rel] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash } catch { }
+        }
+        return $map
+    }
+
+    foreach ($f in @(Get-BackupFiles -RootPath $PointPath)) {
+        if ($f.FullName.Length -le $rootNorm.Length) { continue }
+        $rel = $f.FullName.Substring($rootNorm.Length + 1)
+        try { $map[$rel] = (Get-FileHash -LiteralPath $f.FullName -Algorithm SHA256).Hash } catch { }
+    }
+    return $map
+}
+
+function Test-FolderIntegrity {
+    param(
+        [string]$RootPath,
+        [hashtable]$Manifest
+    )
+    if ($null -eq $Manifest) { $Manifest = @{} }
+    $missing  = New-Object System.Collections.Generic.List[string]
+    $modified = New-Object System.Collections.Generic.List[string]
+    $extra    = New-Object System.Collections.Generic.List[string]
+    $actual   = @{}
+
+    if (Test-Path -LiteralPath $RootPath) {
+        $rootNorm = (Get-Item -LiteralPath $RootPath -Force).FullName.TrimEnd('\')
+        foreach ($f in @(Get-BackupFiles -RootPath $RootPath)) {
+            if ($f.FullName.Length -le $rootNorm.Length) { continue }
+            $rel = $f.FullName.Substring($rootNorm.Length + 1)
+            $actual[$rel] = $f.FullName
+        }
+    }
+
+    $total = 0
+    foreach ($rel in @($Manifest.Keys)) {
+        $total++
+        if (-not $actual.ContainsKey($rel)) {
+            $missing.Add([string]$rel) | Out-Null
+            continue
+        }
+        try {
+            $actualHash = (Get-FileHash -LiteralPath $actual[$rel] -Algorithm SHA256).Hash
+            if ($actualHash -ne [string]$Manifest[$rel]) { $modified.Add([string]$rel) | Out-Null }
+        } catch {
+            $modified.Add([string]$rel) | Out-Null
+        }
+    }
+    foreach ($rel in @($actual.Keys)) {
+        if (-not $Manifest.ContainsKey($rel)) { $extra.Add([string]$rel) | Out-Null }
+    }
+
+    return [PSCustomObject]@{
+        Total    = $total
+        Missing  = @($missing)
+        Modified = @($modified)
+        Extra    = @($extra)
+    }
+}
+
+function Test-VaultIntegrity {
+    param([string]$VaultDrive)
+    $start    = Get-Date
+    $currentDir   = "${VaultDrive}:\Backup_Current"
+    $manifestPath = Join-Path $currentDir "_backup_manifest_sha256.json"
+    $result = [PSCustomObject]@{
+        Verified       = $false
+        ManifestExists = $false
+        Total          = 0
+        Missing        = @()
+        Modified       = @()
+        Extra          = @()
+        ChainValid     = $false
+        ChainCount     = 0
+        ChainMessage   = ""
+        ManifestSha256 = ""
+        Duration       = 0
+        Message        = ""
+    }
+
+    try {
+        $chain = Test-ManifestChain -VaultDrive $VaultDrive
+        $result.ChainValid   = [bool]$chain.Valid
+        $result.ChainCount   = [int]$chain.Count
+        $result.ChainMessage = [string]$chain.Message
+
+        if (-not (Test-Path -LiteralPath $currentDir)) {
+            $result.Message = "Backup_Current not found in vault."
+            $result.Duration = [int][Math]::Round(((Get-Date) - $start).TotalSeconds)
+            return $result
+        }
+        if (-not (Test-Path -LiteralPath $manifestPath)) {
+            $result.Message = "Integrity manifest not found at $manifestPath."
+            $result.Duration = [int][Math]::Round(((Get-Date) - $start).TotalSeconds)
+            return $result
+        }
+        $result.ManifestExists = $true
+        try { $result.ManifestSha256 = (Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash } catch { }
+
+        # The current manifest must match the hash recorded in the latest chain entry.
+        if ($chain.Exists -and $result.ChainValid -and
+            (-not [string]::IsNullOrWhiteSpace([string]$chain.LatestManifestSha256)) -and
+            $result.ManifestSha256 -and ([string]$chain.LatestManifestSha256 -ne $result.ManifestSha256)) {
+            $result.ChainValid   = $false
+            $result.ChainMessage = "Manifest does not match the latest hash-chain entry — manifest tampering suspected."
+        }
+
+        $manifest = Get-BackupPointManifest -PointPath $currentDir
+        $scan = Test-FolderIntegrity -RootPath $currentDir -Manifest $manifest
+        $result.Total    = [int]$scan.Total
+        $result.Missing  = @($scan.Missing)
+        $result.Modified = @($scan.Modified)
+        $result.Extra    = @($scan.Extra)
+
+        $result.Verified = (($result.Missing.Count -eq 0) -and ($result.Modified.Count -eq 0) -and
+                            ($result.Extra.Count -eq 0) -and $result.ChainValid)
+        if ($result.Verified) {
+            $result.Message = "Integrity OK — $($result.Total) files verified; $($result.ChainMessage)"
+        } else {
+            $parts = @()
+            if (-not $result.ChainValid) { $parts += $result.ChainMessage }
+            if ($result.Missing.Count -gt 0)  { $parts += "$($result.Missing.Count) missing" }
+            if ($result.Modified.Count -gt 0) { $parts += "$($result.Modified.Count) modified" }
+            if ($result.Extra.Count -gt 0)    { $parts += "$($result.Extra.Count) extra/unexpected" }
+            $result.Message = "Integrity FAILED — " + ($parts -join "; ")
+        }
+    } catch {
+        $result.Verified = $false
+        $result.Message  = "Integrity check error: $_"
+    }
+    $result.Duration = [int][Math]::Round(((Get-Date) - $start).TotalSeconds)
+    return $result
+}
+
+function Invoke-VaultVerification {
+    param(
+        [string]$VaultDrive,
+        [string]$Origin = "Manual"
+    )
+    $res = Test-VaultIntegrity -VaultDrive $VaultDrive
+    if ($res.ManifestExists) {
+        $manifestPath = Join-Path "${VaultDrive}:\Backup_Current" "_backup_manifest_sha256.json"
+        $note = "verify:${Origin}:" + $(if ($res.Verified) { "OK" } else { "FAIL" })
+        $null = Add-ManifestChainEntry -VaultDrive $VaultDrive -ManifestPath $manifestPath -Note $note
+    }
+    if ($res.Verified) {
+        Write-Log "Vault integrity verification PASSED — $($res.Total) files verified; $($res.ChainMessage)" "OK"
+    } else {
+        Write-Log "Vault integrity verification FAILED — $($res.Message)" "ERR"
+        if (@($res.Missing).Count -gt 0)  { Write-Log ("Missing: " + (@($res.Missing) -join ", ")) "WARN" }
+        if (@($res.Modified).Count -gt 0) { Write-Log ("Modified: " + (@($res.Modified) -join ", ")) "WARN" }
+        if (@($res.Extra).Count -gt 0)    { Write-Log ("Extra: " + (@($res.Extra) -join ", ")) "WARN" }
+    }
+    $status = if ($res.Verified) { "VERIFY" } else { "VERIFY-FAIL" }
+    $details = if ($res.Verified) {
+        "Integrity OK — $($res.Total) files verified; " + $res.ChainMessage
+    } else {
+        "Integrity FAIL — " + $res.Message
+    }
+    Add-BackupHistory -Status $status -Dest "Vault integrity ($Origin)" -FileCount $res.Total `
+        -Duration "$($res.Duration)s" -Details $details
+    return $res
+}
+
+function Invoke-RestoreDrillFiles {
+    param(
+        [string]$RootPath,
+        [hashtable]$Manifest,
+        [string]$WorkDir,
+        [int]$SampleCount = 5
+    )
+    if ($null -eq $Manifest) { $Manifest = @{} }
+    $paths = @($Manifest.Keys | Sort-Object)
+    if ($SampleCount -gt 0 -and $paths.Count -gt $SampleCount) {
+        $step = [Math]::Max([int][Math]::Floor($paths.Count / $SampleCount), 1)
+        $picked = @()
+        for ($i = 0; $i -lt $paths.Count -and $picked.Count -lt $SampleCount; $i += $step) {
+            $picked += [string]$paths[$i]
+        }
+        $paths = @($picked)
+    }
+    if (-not (Test-Path -LiteralPath $WorkDir)) {
+        New-Item -ItemType Directory -Path $WorkDir -Force | Out-Null
+    }
+    $failures = New-Object System.Collections.Generic.List[string]
+    $checked = 0; $verified = 0
+    $rootNorm = if (Test-Path -LiteralPath $RootPath) { (Get-Item -LiteralPath $RootPath -Force).FullName.TrimEnd('\') } else { $RootPath.TrimEnd('\') }
+    foreach ($rel in $paths) {
+        $checked++
+        try {
+            $src = Join-Path $rootNorm ([string]$rel)
+            if (-not (Test-Path -LiteralPath $src -PathType Leaf)) {
+                $failures.Add("$rel (missing in vault)") | Out-Null
+                continue
+            }
+            $dst = Join-Path $WorkDir ([string]$rel)
+            $dstDir = Split-Path -Parent $dst
+            if ($dstDir -and -not (Test-Path -LiteralPath $dstDir)) {
+                New-Item -ItemType Directory -Path $dstDir -Force | Out-Null
+            }
+            Copy-Item -LiteralPath $src -Destination $dst -Force -ErrorAction Stop
+            $actualHash = (Get-FileHash -LiteralPath $dst -Algorithm SHA256).Hash
+            if ($actualHash -eq [string]$Manifest[$rel]) {
+                $verified++
+            } else {
+                $failures.Add("$rel (hash mismatch)") | Out-Null
+            }
+        } catch {
+            $failures.Add("$rel ($($_.Exception.Message))") | Out-Null
+        }
+    }
+    return [PSCustomObject]@{
+        Checked  = $checked
+        Verified = $verified
+        Failed   = $failures.Count
+        Failures = @($failures)
+    }
+}
+
+function Start-RestoreDrill {
+    param(
+        [string]$VaultDrive,
+        [int]$SampleCount = 5
+    )
+    $start = Get-Date
+    $currentDir   = "${VaultDrive}:\Backup_Current"
+    $manifestPath = Join-Path $currentDir "_backup_manifest_sha256.json"
+    if (-not (Test-Path -LiteralPath $manifestPath)) {
+        $msg = "No backup manifest found in vault — run a backup first."
+        Write-Log "Restore drill FAILED — $msg" "ERR"
+        Add-BackupHistory -Status "DRILL-FAIL" -Dest "Restore drill" -FileCount 0 -Duration "0s" -Details $msg
+        return [PSCustomObject]@{
+            Passed = $false; Checked = 0; VerifiedCount = 0; FailedCount = 0
+            Failures = @("Manifest missing"); Details = $msg; Duration = 0
+        }
+    }
+    $manifest = Get-BackupPointManifest -PointPath $currentDir
+    $tempRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("SecureVault_Drill_" + (Get-Date -Format 'yyyyMMdd_HHmmss') + "_" + [guid]::NewGuid().ToString('N').Substring(0,6))
+    try {
+        $res = Invoke-RestoreDrillFiles -RootPath $currentDir -Manifest $manifest -WorkDir $tempRoot -SampleCount $SampleCount
+        $dur = [int][Math]::Round(((Get-Date) - $start).TotalSeconds)
+        $passed = ($res.Checked -gt 0) -and ($res.Failed -eq 0) -and ($res.Verified -eq $res.Checked)
+        $sampleLabel = if ($SampleCount -gt 0) { "$SampleCount-sample" } else { "full" }
+        $details = "Restore drill: $($res.Verified)/$($res.Checked) files verified"
+        if ($res.Failed -gt 0) { $details += " — FAILURES: " + (@($res.Failures) -join "; ") }
+        if ($passed) {
+            Write-Log "Restore drill PASSED — $details" "OK"
+        } else {
+            Write-Log "Restore drill FAILED — $details" "ERR"
+        }
+        $status = if ($passed) { "DRILL" } else { "DRILL-FAIL" }
+        Add-BackupHistory -Status $status -Dest "Restore drill ($sampleLabel)" -FileCount $res.Checked `
+            -Duration "${dur}s" -Details $details
+        return [PSCustomObject]@{
+            Passed = $passed; Checked = [int]$res.Checked; VerifiedCount = [int]$res.Verified
+            FailedCount = [int]$res.Failed; Failures = @($res.Failures); Details = $details; Duration = $dur
+        }
+    } finally {
+        try { if (Test-Path -LiteralPath $tempRoot) { Remove-Item -LiteralPath $tempRoot -Recurse -Force -ErrorAction SilentlyContinue } } catch { }
+    }
+}
+
+function Test-VhdFileSignature {
+    param([string]$Path)
+    try {
+        if (-not (Test-Path -LiteralPath $Path -PathType Leaf)) { return $false }
+        $fi = Get-Item -LiteralPath $Path -Force
+        if ($fi.Length -lt 512) { return $false }
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open,
+                                    [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+        try {
+            [void]$fs.Seek(-512, [System.IO.SeekOrigin]::End)
+            $buf = New-Object byte[] 8
+            $n = $fs.Read($buf, 0, 8)
+            if ($n -lt 8) { return $false }
+            return ([System.Text.Encoding]::ASCII.GetString($buf) -eq "conectix")
+        } finally {
+            $fs.Close()
+        }
+    } catch { return $false }
+}
+
+function Get-VaultRepairCandidates {
+    param(
+        [string]$VhdPath,
+        [string]$SecondaryPath = ""
+    )
+    $list = New-Object System.Collections.Generic.List[PSCustomObject]
+    if ([string]::IsNullOrWhiteSpace($VhdPath)) { return @() }
+    $vhdLeaf = Split-Path $VhdPath -Leaf
+
+    # 1. Secondary copy (if configured and present)
+    if (-not [string]::IsNullOrWhiteSpace($SecondaryPath)) {
+        try {
+            $secFile = Join-Path $SecondaryPath $vhdLeaf
+            if ((Test-Path -LiteralPath $secFile -PathType Leaf) -and
+                ([System.IO.Path]::GetFullPath($secFile) -ine [System.IO.Path]::GetFullPath($VhdPath))) {
+                $fi = Get-Item -LiteralPath $secFile -Force
+                $list.Add([PSCustomObject]@{
+                    SourceType = "Secondary copy"
+                    Path       = $secFile
+                    Timestamp  = $fi.LastWriteTimeUtc
+                    Size       = $fi.Length
+                })
+            }
+        } catch { Write-Log "Secondary repair candidate scan: $_" "WARN" }
+    }
+
+    # 2. VSS shadow copies of the drive hosting the vault
+    try {
+        $root = [System.IO.Path]::GetPathRoot($VhdPath)
+        if ($root -match '^[A-Za-z]:\\$') {
+            $relPath = $VhdPath.Substring($root.Length)
+            $volName = $null
+            try {
+                $volOut = @(& mountvol $root /L 2>$null)
+                if ($volOut.Count -gt 0) { $volName = (($volOut -join '').Trim()) }
+            } catch { }
+            if ($volName) {
+                $shadows = @(Get-CimInstance -ClassName Win32_ShadowCopy -ErrorAction SilentlyContinue |
+                             Where-Object { $_.VolumeName -and ([string]$_.VolumeName).Trim() -ieq $volName.Trim() })
+                foreach ($sh in $shadows) {
+                    $dev = [string]$sh.DeviceObject
+                    if ([string]::IsNullOrWhiteSpace($dev)) { continue }
+                    $candidate = $dev.TrimEnd('\') + '\' + $relPath
+                    try {
+                        if (Test-Path -LiteralPath $candidate -PathType Leaf) {
+                            $fi = Get-Item -LiteralPath $candidate -Force -ErrorAction Stop
+                            $ts = $fi.LastWriteTimeUtc
+                            try {
+                                if ($sh.InstallDate) {
+                                    $ts = [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$sh.InstallDate).ToUniversalTime()
+                                }
+                            } catch { }
+                            $list.Add([PSCustomObject]@{
+                                SourceType = "VSS snapshot"
+                                Path       = $candidate
+                                Timestamp  = $ts
+                                Size       = $fi.Length
+                            })
+                        }
+                    } catch { }
+                }
+            }
+        }
+    } catch {
+        Write-Log "VSS repair candidate scan failed: $_" "WARN"
+    }
+
+    return @($list | Sort-Object Timestamp -Descending)
+}
+
+function Restore-VaultFromCandidate {
+    param(
+        [string]$VhdPath,
+        [string]$CandidatePath
+    )
+    try {
+        if ([string]::IsNullOrWhiteSpace($VhdPath)) {
+            return [PSCustomObject]@{ Success = $false; Message = "No vault path specified."; ForensicPath = ""; Size = 0 }
+        }
+        if ([string]::IsNullOrWhiteSpace($CandidatePath) -or -not (Test-Path -LiteralPath $CandidatePath -PathType Leaf)) {
+            return [PSCustomObject]@{ Success = $false; Message = "Repair source not found: $CandidatePath"; ForensicPath = ""; Size = 0 }
+        }
+        $attached = Test-VaultDiskAttached -VhdPath $VhdPath
+        if ($attached -eq $true) {
+            return [PSCustomObject]@{ Success = $false; Message = "Vault is still attached/mounted. Click LOCK VAULT before repairing."; ForensicPath = ""; Size = 0 }
+        }
+        if (-not (Test-VhdFileSignature -Path $CandidatePath)) {
+            return [PSCustomObject]@{ Success = $false; Message = "Repair source is not a valid VHD file: $CandidatePath"; ForensicPath = ""; Size = 0 }
+        }
+
+        $forensic = ""
+        if (Test-Path -LiteralPath $VhdPath -PathType Leaf) {
+            $old = Get-Item -LiteralPath $VhdPath -Force
+            if ($old.IsReadOnly) {
+                try { $old.IsReadOnly = $false } catch { & attrib.exe -R $VhdPath | Out-Null }
+            }
+            $forensic = "$VhdPath.damaged_$(Get-Date -Format 'yyyyMMdd_HHmmss')"
+            Copy-Item -LiteralPath $VhdPath -Destination $forensic -Force -ErrorAction Stop
+        } else {
+            $parent = Split-Path -Parent $VhdPath
+            if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+                New-Item -ItemType Directory -Path $parent -Force | Out-Null
+            }
+        }
+
+        if (Test-Path -LiteralPath $VhdPath -PathType Leaf) {
+            $targetItem = Get-Item -LiteralPath $VhdPath -Force
+            if ($targetItem.IsReadOnly) {
+                try { $targetItem.IsReadOnly = $false } catch { & attrib.exe -R $VhdPath | Out-Null }
+            }
+        }
+        Copy-Item -LiteralPath $CandidatePath -Destination $VhdPath -Force -ErrorAction Stop
+        try {
+            $newItem = Get-Item -LiteralPath $VhdPath -Force
+            if (-not $newItem.IsReadOnly) { $newItem.IsReadOnly = $true }
+        } catch { }
+
+        $size = (Get-Item -LiteralPath $VhdPath -Force).Length
+        $msg = "Vault restored from: $CandidatePath"
+        if ($forensic) { $msg += "`nDamaged copy preserved at: $forensic" }
+        Write-Log $msg "OK"
+        return [PSCustomObject]@{ Success = $true; Message = $msg; ForensicPath = $forensic; Size = $size }
+    } catch {
+        return [PSCustomObject]@{ Success = $false; Message = "Repair failed: $_"; ForensicPath = ""; Size = 0 }
+    }
+}
+
 # ─── PRE-OPEN SOURCE CHANGE DETECTION ────────────────────────────────────────
 # Fast metadata baseline (size + LastWriteTimeUtc) stored outside the vault so
 # source changes can be checked BEFORE the vault is mounted or unlocked.
@@ -1744,9 +3273,21 @@ function Get-SourceBaselinePath {
     if ([string]::IsNullOrWhiteSpace($script:ConfigPath)) { return $null }
     $dir  = Split-Path -Path $script:ConfigPath -Parent
     $leaf = Split-Path -Path $script:ConfigPath -Leaf
-    if ($leaf -eq 'config.json') { return (Join-Path $dir 'source_baseline.json') }
-    if ($leaf -match '^config_(.+)\.json$') { return (Join-Path $dir ("source_baseline_" + $Matches[1] + '.json')) }
-    return (Join-Path $dir 'source_baseline.json')
+    $basePath = $null
+    if ($leaf -eq 'config.json') { $basePath = Join-Path $dir 'source_baseline.json' }
+    elseif ($leaf -match '^config_(.+)\.json$') { $basePath = Join-Path $dir ("source_baseline_" + $Matches[1] + '.json') }
+    else { $basePath = Join-Path $dir 'source_baseline.json' }
+    # ADV-04: additional vaults in a profile get their own baseline file.
+    $legacy = $false
+    try { $legacy = [bool]$script:LegacyVaultConfig } catch { $legacy = $false }
+    $vid = ""
+    try { $vid = [string]$script:SelectedVaultId } catch { $vid = "" }
+    if (-not $legacy -and -not [string]::IsNullOrWhiteSpace($vid) -and $vid -ne 'primary') {
+        $safeId = $vid -replace '[^A-Za-z0-9_]', '_'
+        $stem = [System.IO.Path]::GetFileNameWithoutExtension($basePath)
+        return (Join-Path $dir ($stem + '_' + $safeId + '.json'))
+    }
+    return $basePath
 }
 
 function Get-SourceStateMap {
@@ -1883,6 +3424,827 @@ function Test-SourceChangeAnomaly {
     }
 }
 
+# ─── CONTINUOUS RANSOMWARE MONITOR (ADV-03) ──────────────────────────────────
+# A lightweight C# buffer receives FileSystemWatcher events directly on the
+# watcher's own callback thread, so no PowerShell event processing or message
+# pump is required for events to be captured. A WinForms timer drains the buffer
+# on the UI thread while the app is open.
+function Initialize-MonitorEventType {
+    if ('SecureVaultMonitorBuffer' -as [type]) { return }
+    Add-Type -Language CSharp -TypeDefinition @'
+using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
+using System.IO;
+
+public class SecureVaultMonitorEvent {
+    public DateTime Time { get; set; }
+    public string SourcePath { get; set; }
+    public string FullPath { get; set; }
+    public string ChangeType { get; set; }
+    public string OldFullPath { get; set; }
+}
+
+public class SecureVaultMonitorBuffer {
+    private readonly ConcurrentQueue<SecureVaultMonitorEvent> _queue = new ConcurrentQueue<SecureVaultMonitorEvent>();
+
+    public void Enqueue(string sourcePath, string fullPath, string changeType) {
+        Enqueue(sourcePath, fullPath, changeType, null);
+    }
+
+    public void Enqueue(string sourcePath, string fullPath, string changeType, string oldFullPath) {
+        SecureVaultMonitorEvent item = new SecureVaultMonitorEvent();
+        item.Time = DateTime.Now;
+        item.SourcePath = sourcePath;
+        item.FullPath = fullPath;
+        item.ChangeType = changeType;
+        item.OldFullPath = oldFullPath;
+        _queue.Enqueue(item);
+    }
+
+    public void Attach(FileSystemWatcher watcher, string sourcePath) {
+        watcher.Changed += delegate(object s, FileSystemEventArgs e) { Enqueue(sourcePath, e.FullPath, "Changed"); };
+        watcher.Created += delegate(object s, FileSystemEventArgs e) { Enqueue(sourcePath, e.FullPath, "Created"); };
+        watcher.Deleted += delegate(object s, FileSystemEventArgs e) { Enqueue(sourcePath, e.FullPath, "Deleted"); };
+        watcher.Renamed += delegate(object s, RenamedEventArgs e) { Enqueue(sourcePath, e.FullPath, "Renamed", e.OldFullPath); };
+        watcher.Error += delegate(object s, ErrorEventArgs e) {
+            string msg = "";
+            try { msg = e.GetException().Message; } catch { msg = "FileSystemWatcher error"; }
+            Enqueue(sourcePath, "", "Error", msg);
+        };
+    }
+
+    public SecureVaultMonitorEvent[] Drain() {
+        List<SecureVaultMonitorEvent> list = new List<SecureVaultMonitorEvent>();
+        SecureVaultMonitorEvent item;
+        while (_queue.TryDequeue(out item)) { list.Add(item); }
+        return list.ToArray();
+    }
+
+    public int PendingCount { get { return _queue.Count; } }
+}
+'@
+}
+
+function ConvertTo-MonitorProcessList {
+    param([string]$Text = '')
+    $list = [System.Collections.Generic.List[string]]::new()
+    if ([string]::IsNullOrWhiteSpace($Text)) { return $list.ToArray() }
+    $seen = @{}
+    foreach ($part in ($Text -split '[,;\r\n]+')) {
+        $token = ([string]$part).Trim().Trim('"').Trim("'").Trim()
+        if ([string]::IsNullOrWhiteSpace($token)) { continue }
+        $key = $token.ToLowerInvariant()
+        if (-not $seen.ContainsKey($key)) {
+            $seen[$key] = $true
+            $list.Add($token)
+        }
+    }
+    return $list.ToArray()
+}
+
+function Test-MonitorBurstAnomaly {
+    param(
+        [object[]]$Events = @(),
+        [DateTime]$Now = (Get-Date),
+        [int]$WindowSeconds = 10,
+        [int]$Threshold = 20
+    )
+    if ($WindowSeconds -lt 1) { $WindowSeconds = 10 }
+    if ($Threshold -lt 1) { $Threshold = 20 }
+    $cutoff = $Now.AddSeconds(-$WindowSeconds)
+    $pathsSeen = @{}
+    $sourcesSeen = @{}
+    $samples = [System.Collections.Generic.List[string]]::new()
+    $counts = @{ Changed = 0; Created = 0; Deleted = 0; Renamed = 0; Error = 0 }
+    $eventCount = 0
+
+    foreach ($e in @($Events)) {
+        if ($null -eq $e) { continue }
+        $timeProp = $e.PSObject.Properties['Time']
+        if (-not $timeProp -or $null -eq $timeProp.Value) { continue }
+        $eventTime = [DateTime]$timeProp.Value
+        if ($eventTime -lt $cutoff -or $eventTime -gt $Now.AddSeconds(2)) { continue }
+
+        $change = 'Other'
+        $changeProp = $e.PSObject.Properties['ChangeType']
+        if ($changeProp -and $changeProp.Value) { $change = [string]$changeProp.Value }
+        if (-not $counts.ContainsKey($change)) { $counts[$change] = 0 }
+        $counts[$change]++
+        $eventCount++
+
+        $full = ''
+        $fullProp = $e.PSObject.Properties['FullPath']
+        if ($fullProp -and $fullProp.Value) { $full = [string]$fullProp.Value }
+        $src = ''
+        $srcProp = $e.PSObject.Properties['SourcePath']
+        if ($srcProp -and $srcProp.Value) { $src = [string]$srcProp.Value }
+        if ([string]::IsNullOrWhiteSpace($full)) { $full = "$src|unknown" }
+        $pk = $full.ToLowerInvariant()
+        if (-not $pathsSeen.ContainsKey($pk)) {
+            $pathsSeen[$pk] = $true
+            if ($samples.Count -lt 5) { $samples.Add($full) }
+        }
+        if (-not [string]::IsNullOrWhiteSpace($src)) { $sourcesSeen[$src] = $true }
+    }
+
+    $distinct = $pathsSeen.Count
+    $suspicious = ($distinct -ge $Threshold)
+    $breakdown = (($counts.Keys | Sort-Object | ForEach-Object { "$_=$($counts[$_])" }) -join ', ')
+    $message = ''
+    if ($suspicious) {
+        $message = "Mass file activity burst: $distinct files changed/renamed/deleted in $WindowSeconds s (threshold $Threshold) — possible ransomware activity!"
+        if ($sourcesSeen.Count -gt 0) {
+            $message += "`nSources: " + (($sourcesSeen.Keys | Sort-Object) -join ', ')
+        }
+        if ($breakdown) { $message += "`nEvents: $breakdown" }
+        if ($samples.Count -gt 0) { $message += "`nExamples: " + ($samples -join ', ') }
+    }
+
+    return [PSCustomObject]@{
+        Suspicious    = $suspicious
+        DistinctFiles = $distinct
+        EventCount    = $eventCount
+        WindowSeconds = $WindowSeconds
+        Threshold     = $Threshold
+        Breakdown     = $breakdown
+        Sources       = @($sourcesSeen.Keys | Sort-Object)
+        Sample        = @($samples.ToArray())
+        Message       = $message
+    }
+}
+
+function Find-UnauthorizedVaultProcesses {
+    param(
+        [object[]]$Processes = @(),
+        [string]$VaultDrive = '',
+        [string[]]$AllowedProcesses = @(),
+        [int]$CurrentPid = 0
+    )
+    $unauthorized = [System.Collections.Generic.List[object]]::new()
+    if ([string]::IsNullOrWhiteSpace($VaultDrive)) { return $unauthorized.ToArray() }
+    $driveMatch = [regex]::Match($VaultDrive.Trim(), '^([A-Za-z])')
+    if (-not $driveMatch.Success) { return $unauthorized.ToArray() }
+    $driveLetter = $driveMatch.Groups[1].Value.ToUpperInvariant()
+    $drivePrefix = "${driveLetter}:\"
+
+    $allowed = [System.Collections.Generic.List[string]]::new()
+    foreach ($raw in @($AllowedProcesses)) {
+        foreach ($token in @(ConvertTo-MonitorProcessList -Text ([string]$raw))) {
+            $t = ([string]$token).Trim()
+            if (-not [string]::IsNullOrWhiteSpace($t)) { $allowed.Add($t) }
+        }
+    }
+
+    $cmdRegex = New-Object System.Text.RegularExpressions.Regex(
+        ('(?i)(^|[^A-Za-z0-9_])' + [regex]::Escape($drivePrefix)),
+        [System.Text.RegularExpressions.RegexOptions]::None)
+
+    foreach ($proc in @($Processes)) {
+        if ($null -eq $proc) { continue }
+        $procId = 0
+        $idProp = $proc.PSObject.Properties['Id']
+        if (-not $idProp) { $idProp = $proc.PSObject.Properties['ProcessId'] }
+        if ($idProp -and $idProp.Value) { $procId = [int]$idProp.Value }
+        if ($CurrentPid -gt 0 -and $procId -eq $CurrentPid) { continue }
+        if ($procId -le 4) { continue }
+
+        $name = ''
+        $nameProp = $proc.PSObject.Properties['Name']
+        if (-not $nameProp) { $nameProp = $proc.PSObject.Properties['ProcessName'] }
+        if ($nameProp -and $nameProp.Value) { $name = [string]$nameProp.Value }
+
+        $path = ''
+        $pathProp = $proc.PSObject.Properties['ExecutablePath']
+        if (-not $pathProp) { $pathProp = $proc.PSObject.Properties['Path'] }
+        if ($pathProp -and $pathProp.Value) { $path = ([string]$pathProp.Value).Trim().Trim('"') }
+
+        $cmd = ''
+        $cmdProp = $proc.PSObject.Properties['CommandLine']
+        if ($cmdProp -and $cmdProp.Value) { $cmd = [string]$cmdProp.Value }
+
+        $usesVault = $false
+        $reason = ''
+        if ($path -and $path.StartsWith($drivePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+            $usesVault = $true
+            $reason = 'executable is located inside the vault drive'
+        } elseif ($cmd -and $cmdRegex.IsMatch($cmd)) {
+            $usesVault = $true
+            $reason = 'command line references the vault drive'
+        }
+        if (-not $usesVault) { continue }
+
+        $procNameLower = $name.ToLowerInvariant()
+        $procNameBase = $procNameLower -replace '\.exe$', ''
+        $pathLower = $path.ToLowerInvariant()
+        $pathLeaf = ''
+        if ($path) {
+            try { $pathLeaf = (Split-Path -Path $path -Leaf).ToLowerInvariant() } catch { $pathLeaf = '' }
+        }
+        $pathLeafBase = $pathLeaf -replace '\.exe$', ''
+
+        $isAllowed = $false
+        foreach ($token in $allowed) {
+            $tok = $token.Trim().Trim('"').ToLowerInvariant()
+            if ([string]::IsNullOrWhiteSpace($tok)) { continue }
+            if ($tok.Contains('\') -or $tok.Contains('/')) {
+                $normTok = ($tok -replace '/', '\').TrimEnd('\')
+                $normPath = ($pathLower -replace '/', '\').TrimEnd('\')
+                if ($normPath -and $normPath -eq $normTok) { $isAllowed = $true; break }
+            } else {
+                $tokBase = $tok -replace '\.exe$', ''
+                if ($procNameLower -eq $tok -or $procNameBase -eq $tokBase -or
+                    $pathLeaf -eq $tok -or $pathLeafBase -eq $tokBase) {
+                    $isAllowed = $true; break
+                }
+            }
+        }
+        if ($isAllowed) { continue }
+
+        $unauthorized.Add([PSCustomObject]@{
+            Id          = $procId
+            Name        = $name
+            Path        = $path
+            CommandLine = $cmd
+            Reason      = $reason
+        })
+    }
+    return $unauthorized.ToArray()
+}
+
+function Start-DefenderQuickScan {
+    param([string]$Reason = 'Suspicious ransomware activity detected', [switch]$DryRun)
+    $cmd = Get-Command Start-MpScan -ErrorAction SilentlyContinue
+    if (-not $cmd) {
+        Write-Log "Defender quick scan skipped — Start-MpScan is not available on this system." "WARN"
+        return $false
+    }
+    if ($DryRun) {
+        Write-Log "Defender quick scan (dry run) would be triggered: $Reason" "INFO"
+        return $true
+    }
+    try {
+        $scriptText = "Start-MpScan -ScanType QuickScan -ErrorAction SilentlyContinue"
+        $encoded = [Convert]::ToBase64String([System.Text.Encoding]::Unicode.GetBytes($scriptText))
+        Start-Process -FilePath 'powershell.exe' `
+            -ArgumentList @('-NoProfile','-NonInteractive','-WindowStyle','Hidden','-EncodedCommand',$encoded) `
+            -WindowStyle Hidden -ErrorAction Stop | Out-Null
+        Write-Log "Windows Defender quick scan triggered: $Reason" "WARN"
+        return $true
+    } catch {
+        Write-Log "Could not start Defender quick scan: $_" "WARN"
+        return $false
+    }
+}
+
+function Get-MonitorTrackedCanaryRoots {
+    $tracked = @{}
+    $path = Get-SourceBaselinePath
+    if ([string]::IsNullOrWhiteSpace($path) -or -not (Test-Path -LiteralPath $path)) {
+        $script:MonitorCanaryCacheStamp = $null
+        $script:MonitorTrackedCanaryRoots = $tracked
+        return $tracked
+    }
+    try {
+        $stamp = "$path|$((Get-Item -LiteralPath $path).LastWriteTimeUtc.Ticks)"
+        if ($null -eq $script:MonitorCanaryCacheStamp -or $script:MonitorCanaryCacheStamp -ne $stamp -or
+            $null -eq $script:MonitorTrackedCanaryRoots) {
+            $saved = Get-Content -LiteralPath $path -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($saved -and $saved.Files) {
+                foreach ($p in $saved.Files.PSObject.Properties) {
+                    $name = [string]$p.Name
+                    $idx = $name.IndexOf('\')
+                    $rootKey = if ($idx -ge 0) { $name.Substring(0, $idx) } else { $name }
+                    $tracked[$rootKey] = $true
+                }
+            }
+            $script:MonitorCanaryCacheStamp = $stamp
+            $script:MonitorTrackedCanaryRoots = $tracked
+        }
+    } catch { }
+    if ($script:MonitorTrackedCanaryRoots) { return $script:MonitorTrackedCanaryRoots }
+    return @{}
+}
+
+function Invoke-RansomwareAlert {
+    param(
+        [string]$Kind = 'Suspicious',
+        [string]$Message,
+        [string[]]$SourcePaths = @(),
+        [int]$CooldownSeconds = -1,
+        [switch]$DuringBackup
+    )
+    if ([string]::IsNullOrWhiteSpace($Kind)) { $Kind = 'Suspicious' }
+    if ([string]::IsNullOrWhiteSpace($Message)) { return $false }
+    if (-not (Get-Variable -Name MonitorAlertCooldown -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:MonitorAlertCooldown = @{}
+    }
+    if ($CooldownSeconds -lt 0) {
+        $CooldownSeconds = 60
+        $optsVar = Get-Variable -Name MonitorOptions -Scope Script -ErrorAction SilentlyContinue
+        if ($optsVar -and $optsVar.Value -and $optsVar.Value.ContainsKey('AlertCooldownSeconds')) {
+            $CooldownSeconds = [int]$optsVar.Value.AlertCooldownSeconds
+        }
+    }
+    $backupActive = $false
+    $backupVar = Get-Variable -Name BackupInProgress -Scope Script -ErrorAction SilentlyContinue
+    if ($backupVar -and $backupVar.Value) { $backupActive = $true }
+
+    $key = $Kind + '|' + $Message
+    $now = Get-Date
+    if ($script:MonitorAlertCooldown.ContainsKey($key)) {
+        $last = [DateTime]$script:MonitorAlertCooldown[$key]
+        if (($now - $last).TotalSeconds -lt $CooldownSeconds) {
+            if ($backupActive -or $DuringBackup) {
+                $script:MonitorBackupPaused = $true
+                $script:MonitorPauseReason = $Message
+            }
+            return $false
+        }
+    }
+    $script:MonitorAlertCooldown[$key] = $now
+
+    Write-Log "RANSOMWARE MONITOR ALERT [$Kind]: $Message" "ERR"
+    if (-not (Get-Variable -Name MonitorAlertCount -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:MonitorAlertCount = 0
+    }
+    $script:MonitorAlertCount = [int]$script:MonitorAlertCount + 1
+    $script:MonitorLastAlert = [PSCustomObject]@{
+        Time    = $now
+        Kind    = $Kind
+        Message = $Message
+        Sources = @($SourcePaths)
+    }
+
+    if ($backupActive -or $DuringBackup) {
+        $script:MonitorBackupPaused = $true
+        $script:MonitorPauseReason = $Message
+        Write-Log "Active backup PAUSED by ransomware monitor — vault should be locked after review." "ERR"
+    }
+
+    if (Get-Command Add-BackupHistory -ErrorAction SilentlyContinue) {
+        try {
+            Add-BackupHistory -Status "ALERT" -Dest $Kind -FileCount 0 -Duration "0s" `
+                -Details (($Message -replace "`r?`n", ' | '))
+        } catch { }
+    }
+    if (Get-Command Update-HistoryList -ErrorAction SilentlyContinue) {
+        try { Update-HistoryList } catch { }
+    }
+    if (Get-Command Write-EventNotification -ErrorAction SilentlyContinue) {
+        try { Write-EventNotification "SecureVault ransomware monitor alert [$Kind]: $Message" "Warning" } catch { }
+    }
+    $url = ''
+    $webVar = Get-Variable -Name txtWebhook -Scope Script -ErrorAction SilentlyContinue
+    if ($webVar -and $webVar.Value) { $url = [string]$webVar.Value.Text.Trim() }
+    if ($url -and (Get-Command Send-WebhookAlert -ErrorAction SilentlyContinue)) {
+        try { Send-WebhookAlert -Url $url -Message "SecureVault ALERT [$Kind]: $Message" } catch { }
+    }
+    if (Get-Command Show-BalloonTip -ErrorAction SilentlyContinue) {
+        try { Show-BalloonTip "Ransomware Monitor Alert" $Message "Error" } catch { }
+    }
+
+    $defender = $false
+    $optsVar = Get-Variable -Name MonitorOptions -Scope Script -ErrorAction SilentlyContinue
+    if ($optsVar -and $optsVar.Value -and $optsVar.Value.ContainsKey('DefenderScan')) {
+        $defender = [bool]$optsVar.Value.DefenderScan
+    }
+    if ($defender -and (Get-Command Start-DefenderQuickScan -ErrorAction SilentlyContinue)) {
+        try { $null = Start-DefenderQuickScan -Reason $Kind } catch { }
+    }
+
+    $statusVar = Get-Variable -Name lblStatus -Scope Script -ErrorAction SilentlyContinue
+    if ($statusVar -and $statusVar.Value) {
+        try {
+            $statusVar.Value.Text = "RANSOMWARE ALERT ($Kind) — review sources; LOCK VAULT when safe"
+            $colorVar = Get-Variable -Name clrAccent2 -Scope Script -ErrorAction SilentlyContinue
+            if ($colorVar -and $colorVar.Value) { $statusVar.Value.ForeColor = $colorVar.Value }
+        } catch { }
+    }
+
+    $silent = $false
+    $silentVar = Get-Variable -Name SilentMode -Scope Script -ErrorAction SilentlyContinue
+    if ($silentVar -and $silentVar.Value) { $silent = $true }
+    $formVar = Get-Variable -Name form -Scope Script -ErrorAction SilentlyContinue
+    $formVisible = ($formVar -and $formVar.Value -and $formVar.Value.Visible)
+    if (-not $silent -and -not $backupActive -and -not $DuringBackup -and $formVisible -and (Get-Command Show-MessageBox -ErrorAction SilentlyContinue)) {
+        try {
+            Show-MessageBox (
+                "RANSOMWARE MONITOR ALERT [$Kind]`n`n$Message`n`n" +
+                "The backup was paused/alerted for your protection. Review your source folders and lock the vault if suspicious activity continues.",
+                "Ransomware Monitor Alert",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        } catch { }
+    }
+    return $true
+}
+
+function Get-RansomwareMonitorOptions {
+    $enabled = $true
+    $defender = $false
+    $processPolicy = $false
+    $allowedText = 'explorer.exe, powershell.exe, pwsh.exe'
+
+    $v = Get-Variable -Name chkMonitor -Scope Script -ErrorAction SilentlyContinue
+    if ($v -and $v.Value) { $enabled = [bool]$v.Value.Checked }
+    $v = Get-Variable -Name chkMonitorDefender -Scope Script -ErrorAction SilentlyContinue
+    if ($v -and $v.Value) { $defender = [bool]$v.Value.Checked }
+    $v = Get-Variable -Name chkMonitorProcessPolicy -Scope Script -ErrorAction SilentlyContinue
+    if ($v -and $v.Value) { $processPolicy = [bool]$v.Value.Checked }
+    $v = Get-Variable -Name txtMonitorAllowed -Scope Script -ErrorAction SilentlyContinue
+    if ($v -and $v.Value) {
+        $allowedText = [string]$v.Value.Text
+        if ([string]::IsNullOrWhiteSpace($allowedText)) { $allowedText = '' }
+    }
+
+    $threshold = 20
+    $window = 10
+    $v = Get-Variable -Name MonitorBurstThreshold -Scope Script -ErrorAction SilentlyContinue
+    if ($v -and $v.Value -and [int]$v.Value -gt 0) { $threshold = [int]$v.Value }
+    $v = Get-Variable -Name MonitorBurstWindowSeconds -Scope Script -ErrorAction SilentlyContinue
+    if ($v -and $v.Value -and [int]$v.Value -gt 0) { $window = [int]$v.Value }
+
+    return @{
+        Enabled                = $enabled
+        DefenderScan           = $defender
+        ProcessPolicy          = $processPolicy
+        AllowedProcesses       = @(ConvertTo-MonitorProcessList -Text $allowedText)
+        BurstThreshold         = $threshold
+        BurstWindowSeconds     = $window
+        CanaryIntervalSeconds  = 2
+        ProcessIntervalSeconds = 5
+        AlertCooldownSeconds   = 60
+    }
+}
+
+function Update-MonitorStatusLabel {
+    $lblVar = Get-Variable -Name lblMonitor -Scope Script -ErrorAction SilentlyContinue
+    if (-not $lblVar -or -not $lblVar.Value) { return }
+    $lbl = $lblVar.Value
+    $running = $false
+    $runVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
+    if ($runVar -and $runVar.Value) { $running = $true }
+    $optsVar = Get-Variable -Name MonitorOptions -Scope Script -ErrorAction SilentlyContinue
+    $opts = if ($optsVar -and $optsVar.Value) { $optsVar.Value } else { @{} }
+    $color = $null
+    $colorVar = Get-Variable -Name clrMuted -Scope Script -ErrorAction SilentlyContinue
+    if ($colorVar) { $color = $colorVar.Value }
+    if ($running) {
+        $watchCount = 0
+        $wVar = Get-Variable -Name MonitorWatchers -Scope Script -ErrorAction SilentlyContinue
+        if ($wVar -and $wVar.Value) { $watchCount = @($wVar.Value).Count }
+        $threshold = if ($opts.ContainsKey('BurstThreshold')) { $opts.BurstThreshold } else { 20 }
+        $window = if ($opts.ContainsKey('BurstWindowSeconds')) { $opts.BurstWindowSeconds } else { 10 }
+        $defOn = if ($opts.ContainsKey('DefenderScan') -and $opts.DefenderScan) { 'ON' } else { 'off' }
+        $polOn = if ($opts.ContainsKey('ProcessPolicy') -and $opts.ProcessPolicy) { 'ON' } else { 'off' }
+        $lbl.Text = "Monitor: ACTIVE — watching $watchCount source(s) | burst >= $threshold files/${window}s | Defender scan: $defOn | process policy: $polOn"
+        $greenVar = Get-Variable -Name clrGreen -Scope Script -ErrorAction SilentlyContinue
+        if ($greenVar) { $color = $greenVar.Value }
+    } else {
+        $lbl.Text = "Monitor: disabled — no live canary or burst monitoring"
+    }
+    if ($color) {
+        try { $lbl.ForeColor = $color } catch { }
+    }
+}
+
+function Update-RansomwareMonitorOptions {
+    $suppressVar = Get-Variable -Name SuppressMonitorEvents -Scope Script -ErrorAction SilentlyContinue
+    if ($suppressVar -and $suppressVar.Value) { return }
+    $script:MonitorOptions = Get-RansomwareMonitorOptions
+    Update-MonitorStatusLabel
+}
+
+function Stop-RansomwareMonitor {
+    if (-not (Get-Variable -Name MonitorWatchers -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:MonitorWatchers = [System.Collections.Generic.List[object]]::new()
+    }
+    if (-not (Get-Variable -Name MonitorEvents -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:MonitorEvents = [System.Collections.Generic.List[object]]::new()
+    }
+    $timerVar = Get-Variable -Name MonitorTimer -Scope Script -ErrorAction SilentlyContinue
+    if ($timerVar -and $timerVar.Value) {
+        try { $timerVar.Value.Stop(); $timerVar.Value.Dispose() } catch { }
+        $script:MonitorTimer = $null
+    }
+    if ($script:MonitorWatchers) {
+        foreach ($entry in @($script:MonitorWatchers)) {
+            if ($null -eq $entry) { continue }
+            try { $entry.Watcher.EnableRaisingEvents = $false } catch { }
+            try { $entry.Watcher.Dispose() } catch { }
+        }
+        $script:MonitorWatchers.Clear()
+    }
+    $script:MonitorBuffer = $null
+    $script:MonitorRunning = $false
+    $script:MonitorEvents = [System.Collections.Generic.List[object]]::new()
+    $script:MonitorSourcePaths = @()
+    $script:MonitorSourceRules = @{}
+    $script:MonitorCanaryDirty = $true
+    $script:MonitorCanaryCacheStamp = $null
+    $script:MonitorTrackedCanaryRoots = $null
+    $script:MonitorLastCanaryCheck = [DateTime]::MinValue
+    $script:MonitorLastProcessCheck = [DateTime]::MinValue
+}
+
+function Start-RansomwareMonitor {
+    param(
+        [string[]]$SourcePaths = @(),
+        [string[]]$ExcludePatterns = @(),
+        [hashtable]$SourceExcludePatterns = @{},
+        [hashtable]$Options = $null
+    )
+    Stop-RansomwareMonitor
+    Initialize-MonitorEventType
+    if ($null -eq $Options) { $Options = Get-RansomwareMonitorOptions }
+    if ($null -eq $SourceExcludePatterns) { $SourceExcludePatterns = @{} }
+
+    $defaultThreshold = 20
+    $defaultWindow = 10
+    $thVar = Get-Variable -Name MonitorBurstThreshold -Scope Script -ErrorAction SilentlyContinue
+    if ($thVar -and $thVar.Value -and [int]$thVar.Value -gt 0) { $defaultThreshold = [int]$thVar.Value }
+    $winVar = Get-Variable -Name MonitorBurstWindowSeconds -Scope Script -ErrorAction SilentlyContinue
+    if ($winVar -and $winVar.Value -and [int]$winVar.Value -gt 0) { $defaultWindow = [int]$winVar.Value }
+
+    $normalized = @{
+        Enabled                = if ($Options.ContainsKey('Enabled')) { [bool]$Options.Enabled } else { $true }
+        DefenderScan           = if ($Options.ContainsKey('DefenderScan')) { [bool]$Options.DefenderScan } else { $false }
+        ProcessPolicy          = if ($Options.ContainsKey('ProcessPolicy')) { [bool]$Options.ProcessPolicy } else { $false }
+        AllowedProcesses       = @()
+        BurstThreshold         = if ($Options.ContainsKey('BurstThreshold') -and [int]$Options.BurstThreshold -gt 0) { [int]$Options.BurstThreshold } else { $defaultThreshold }
+        BurstWindowSeconds     = if ($Options.ContainsKey('BurstWindowSeconds') -and [int]$Options.BurstWindowSeconds -gt 0) { [int]$Options.BurstWindowSeconds } else { $defaultWindow }
+        CanaryIntervalSeconds  = if ($Options.ContainsKey('CanaryIntervalSeconds') -and [int]$Options.CanaryIntervalSeconds -gt 0) { [int]$Options.CanaryIntervalSeconds } else { 2 }
+        ProcessIntervalSeconds = if ($Options.ContainsKey('ProcessIntervalSeconds') -and [int]$Options.ProcessIntervalSeconds -gt 0) { [int]$Options.ProcessIntervalSeconds } else { 5 }
+        AlertCooldownSeconds   = if ($Options.ContainsKey('AlertCooldownSeconds') -and [int]$Options.AlertCooldownSeconds -ge 0) { [int]$Options.AlertCooldownSeconds } else { 60 }
+    }
+    if ($Options.ContainsKey('AllowedProcesses') -and $null -ne $Options.AllowedProcesses) {
+        $rawAllowed = $Options.AllowedProcesses
+        if ($rawAllowed -is [string]) {
+            $normalized.AllowedProcesses = @(ConvertTo-MonitorProcessList -Text ([string]$rawAllowed))
+        } else {
+            $normalized.AllowedProcesses = @($rawAllowed | ForEach-Object { [string]$_ })
+        }
+    } else {
+        $normalized.AllowedProcesses = @('explorer.exe', 'powershell.exe', 'pwsh.exe')
+    }
+    $script:MonitorOptions = $normalized
+
+    $script:MonitorSourcePaths = @($SourcePaths | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) } | ForEach-Object { [string]$_ })
+    $script:MonitorSourceRules = @{}
+    $script:MonitorAlertCooldown = @{}
+    $script:MonitorEvents = [System.Collections.Generic.List[object]]::new()
+    $script:MonitorWatchers = [System.Collections.Generic.List[object]]::new()
+    $script:MonitorCanaryDirty = $true
+    $script:MonitorCanaryCacheStamp = $null
+    $script:MonitorTrackedCanaryRoots = $null
+    $script:MonitorLastCanaryCheck = [DateTime]::MinValue
+    $script:MonitorLastProcessCheck = [DateTime]::MinValue
+    $script:MonitorBackupPaused = $false
+    $script:MonitorPauseReason = ""
+
+    if (-not $normalized.Enabled) {
+        $script:MonitorRunning = $false
+        Update-MonitorStatusLabel
+        return
+    }
+
+    foreach ($src in $script:MonitorSourcePaths) {
+        $rules = @(Get-EffectiveExcludeRules -SourcePath $src -GlobalRules @($ExcludePatterns) -SourceExcludePatterns $SourceExcludePatterns)
+        $script:MonitorSourceRules[$src] = $rules
+    }
+
+    $script:MonitorBuffer = New-Object SecureVaultMonitorBuffer
+    $script:MonitorRunning = $true
+
+    foreach ($src in $script:MonitorSourcePaths) {
+        if (-not (Test-Path -LiteralPath $src)) { continue }
+        $fsw = $null
+        try {
+            $fsw = New-Object System.IO.FileSystemWatcher
+            if (Test-Path -LiteralPath $src -PathType Container) {
+                $fsw.Path = $src
+                $fsw.Filter = '*'
+                $fsw.IncludeSubdirectories = $true
+            } else {
+                $parent = Split-Path -Path $src -Parent
+                if ([string]::IsNullOrWhiteSpace($parent) -or -not (Test-Path -LiteralPath $parent -PathType Container)) { continue }
+                $fsw.Path = $parent
+                $fsw.Filter = Split-Path -Path $src -Leaf
+                $fsw.IncludeSubdirectories = $false
+            }
+            $fsw.NotifyFilter = [System.IO.NotifyFilters]::FileName -bor
+                                  [System.IO.NotifyFilters]::DirectoryName -bor
+                                  [System.IO.NotifyFilters]::LastWrite -bor
+                                  [System.IO.NotifyFilters]::Size
+            $fsw.InternalBufferSize = 65536
+            $script:MonitorBuffer.Attach($fsw, $src)
+            $fsw.EnableRaisingEvents = $true
+            $script:MonitorWatchers.Add([PSCustomObject]@{ Watcher = $fsw; SourcePath = $src })
+        } catch {
+            if ($fsw) { try { $fsw.Dispose() } catch { } }
+            Write-Log "Ransomware monitor could not watch '$src': $_" "WARN"
+        }
+    }
+
+    $formVar = Get-Variable -Name form -Scope Script -ErrorAction SilentlyContinue
+    if ($formVar -and $formVar.Value) {
+        try {
+            $timer = New-Object System.Windows.Forms.Timer
+            $timer.Interval = 750
+            $timer.Add_Tick({ Invoke-RansomwareMonitorTick })
+            $script:MonitorTimer = $timer
+            $timer.Start()
+        } catch {
+            $script:MonitorTimer = $null
+            Write-Log "Ransomware monitor timer could not start: $_" "WARN"
+        }
+    }
+
+    Write-Log "Continuous ransomware monitor active — watching $($script:MonitorWatchers.Count) source(s); burst threshold $($normalized.BurstThreshold) files/$($normalized.BurstWindowSeconds)s." "OK"
+    Update-MonitorStatusLabel
+}
+
+function Restart-RansomwareMonitor {
+    $opts = Get-RansomwareMonitorOptions
+    if (-not $opts.Enabled) {
+        Stop-RansomwareMonitor
+        $script:MonitorOptions = $opts
+        Update-MonitorStatusLabel
+        return
+    }
+    $sources = @()
+    $srcVar = Get-Variable -Name lstSources -Scope Script -ErrorAction SilentlyContinue
+    if ($srcVar -and $srcVar.Value) {
+        $sources = @($srcVar.Value.Items | ForEach-Object { [string]$_ })
+    }
+    $excludes = @()
+    $exVar = Get-Variable -Name txtExclude -Scope Script -ErrorAction SilentlyContinue
+    if ($exVar -and $exVar.Value) {
+        $excludes = @(ConvertTo-ExcludeRules -Text ([string]$exVar.Value.Text) -LogRejected)
+    }
+    $srcExMap = @{}
+    $rulesVar = Get-Variable -Name SourceExcludeRules -Scope Script -ErrorAction SilentlyContinue
+    if ($rulesVar -and $rulesVar.Value) {
+        try { $srcExMap = ConvertTo-SourceExcludeMap -Entries $rulesVar.Value } catch { $srcExMap = @{} }
+    }
+    Start-RansomwareMonitor -SourcePaths $sources -ExcludePatterns $excludes `
+        -SourceExcludePatterns $srcExMap -Options $opts
+}
+
+function Reset-MonitorBackupPause {
+    $script:MonitorBackupPaused = $false
+    $script:MonitorPauseReason = ""
+}
+
+function Test-MonitorBackupPausePoint {
+    param([string]$Stage = 'backup')
+    if (-not (Get-Variable -Name MonitorBackupPaused -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:MonitorBackupPaused = $false
+        $script:MonitorPauseReason = ""
+    }
+    $runningVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
+    $running = ($runningVar -and $runningVar.Value)
+    if ($running -and -not $script:MonitorBackupPaused) {
+        Invoke-RansomwareMonitorTick -DuringBackup -Force
+    }
+    if ($script:MonitorBackupPaused) {
+        $reason = if (-not [string]::IsNullOrWhiteSpace($script:MonitorPauseReason)) { $script:MonitorPauseReason } else { 'Suspicious activity detected' }
+        Write-Log "BACKUP PAUSED by ransomware monitor at $Stage`: $reason" "ERR"
+        throw "Ransomware monitor paused backup ($Stage): $reason"
+    }
+}
+
+function Invoke-RansomwareMonitorTick {
+    param([switch]$DuringBackup, [switch]$Force)
+    $runningVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
+    if (-not $runningVar -or -not $runningVar.Value) { return }
+    if (-not (Get-Variable -Name MonitorTickInProgress -Scope Script -ErrorAction SilentlyContinue)) {
+        $script:MonitorTickInProgress = $false
+    }
+    if ($script:MonitorTickInProgress) { return }
+    $script:MonitorTickInProgress = $true
+    try {
+        $now = Get-Date
+        $opts = $script:MonitorOptions
+        $window = 10
+        if ($opts -and $opts.ContainsKey('BurstWindowSeconds') -and [int]$opts.BurstWindowSeconds -gt 0) { $window = [int]$opts.BurstWindowSeconds }
+        $threshold = 20
+        if ($opts -and $opts.ContainsKey('BurstThreshold') -and [int]$opts.BurstThreshold -gt 0) { $threshold = [int]$opts.BurstThreshold }
+        $canaryInterval = 2
+        if ($opts -and $opts.ContainsKey('CanaryIntervalSeconds') -and [int]$opts.CanaryIntervalSeconds -gt 0) { $canaryInterval = [int]$opts.CanaryIntervalSeconds }
+        $processInterval = 5
+        if ($opts -and $opts.ContainsKey('ProcessIntervalSeconds') -and [int]$opts.ProcessIntervalSeconds -gt 0) { $processInterval = [int]$opts.ProcessIntervalSeconds }
+
+        $canaryEventSeen = $false
+        if ($script:MonitorBuffer) {
+            $events = @($script:MonitorBuffer.Drain())
+            foreach ($ev in $events) {
+                if ($null -eq $ev) { continue }
+                $change = [string]$ev.ChangeType
+                if ($change -eq 'Error') {
+                    $errDetail = [string]$ev.OldFullPath
+                    $null = Invoke-RansomwareAlert -Kind 'MonitorError' `
+                        -Message "File watcher error/buffer overflow on '$($ev.SourcePath)': $errDetail" -CooldownSeconds 120 -DuringBackup:$DuringBackup
+                    $script:MonitorCanaryDirty = $true
+                    continue
+                }
+                $src = [string]$ev.SourcePath
+                $full = [string]$ev.FullPath
+                $leaf = ''
+                if ($full) { try { $leaf = Split-Path -Path $full -Leaf -ErrorAction SilentlyContinue } catch { $leaf = '' } }
+                if ($leaf -ieq $script:CanaryName) {
+                    $canaryEventSeen = $true
+                    continue
+                }
+                $rules = @()
+                if ($script:MonitorSourceRules -and $script:MonitorSourceRules.ContainsKey($src)) {
+                    $rules = @($script:MonitorSourceRules[$src])
+                }
+                $rel = ''
+                if ($full -and $src) {
+                    if ($full.StartsWith($src, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        if ($full.Length -le $src.Length) {
+                            try { $rel = Split-Path -Path $full -Leaf } catch { $rel = $full }
+                        } else {
+                            $sep = $full[$src.Length]
+                            if ($sep -eq '\' -or $sep -eq '/') { $rel = $full.Substring($src.Length + 1) }
+                            else { $rel = $full }
+                        }
+                    } else {
+                        try { $rel = Split-Path -Path $full -Leaf } catch { $rel = $full }
+                    }
+                }
+                if ($rel -and (Test-PathExcluded -RelativePath $rel -ExcludeRules $rules)) { continue }
+                $script:MonitorEvents.Add($ev)
+            }
+        }
+
+        $pruneCutoff = $now.AddSeconds(-($window * 2))
+        if ($script:MonitorEvents.Count -gt 0) {
+            $kept = [System.Collections.Generic.List[object]]::new()
+            foreach ($ev in $script:MonitorEvents) {
+                if ($ev -and $ev.Time -ge $pruneCutoff) { $kept.Add($ev) }
+            }
+            $script:MonitorEvents = $kept
+        }
+
+        if ($Force -or $canaryEventSeen -or $script:MonitorCanaryDirty -or
+            ($now - $script:MonitorLastCanaryCheck).TotalSeconds -ge $canaryInterval) {
+            $script:MonitorLastCanaryCheck = $now
+            $script:MonitorCanaryDirty = $false
+            $tracked = Get-MonitorTrackedCanaryRoots
+            $issues = Test-CanaryFiles -SourcePaths $script:MonitorSourcePaths -TrackedRoots $tracked
+            if ($issues.Count -gt 0) {
+                $null = Invoke-RansomwareAlert -Kind 'Canary' -Message (@($issues) -join "`n") -SourcePaths $script:MonitorSourcePaths -DuringBackup:$DuringBackup
+            }
+        }
+
+        $burst = Test-MonitorBurstAnomaly -Events @($script:MonitorEvents.ToArray()) -Now (Get-Date) `
+                    -WindowSeconds $window -Threshold $threshold
+        if ($burst.Suspicious) {
+            $null = Invoke-RansomwareAlert -Kind 'Burst' -Message $burst.Message -SourcePaths $burst.Sources -CooldownSeconds 30 -DuringBackup:$DuringBackup
+        }
+
+        if ($opts -and $opts.ContainsKey('ProcessPolicy') -and $opts.ProcessPolicy) {
+            $letter = ''
+            $letterVar = Get-Variable -Name VaultMountLetter -Scope Script -ErrorAction SilentlyContinue
+            if ($letterVar -and $letterVar.Value) { $letter = [string]$letterVar.Value }
+            if (-not [string]::IsNullOrWhiteSpace($letter) -and
+                ($Force -or ((Get-Date) - $script:MonitorLastProcessCheck).TotalSeconds -ge $processInterval)) {
+                $script:MonitorLastProcessCheck = Get-Date
+                try {
+                    $procs = @(Get-CimInstance -ClassName Win32_Process -ErrorAction Stop | ForEach-Object {
+                        [PSCustomObject]@{
+                            Id             = [int]$_.ProcessId
+                            Name           = [string]$_.Name
+                            ExecutablePath = [string]$_.ExecutablePath
+                            CommandLine    = [string]$_.CommandLine
+                        }
+                    })
+                    $allowed = @()
+                    if ($opts.ContainsKey('AllowedProcesses')) { $allowed = @($opts.AllowedProcesses) }
+                    $unauth = @(Find-UnauthorizedVaultProcesses -Processes $procs -VaultDrive $letter `
+                                    -AllowedProcesses $allowed -CurrentPid $PID)
+                    if ($unauth.Count -gt 0) {
+                        $desc = (@($unauth | Select-Object -First 5 | ForEach-Object {
+                            "$($_.Name) (PID $($_.Id)) - $($_.Reason)"
+                        }) -join '; ')
+                        $msg = "Allowed-process policy violation: $($unauth.Count) process(es) accessed the open vault ${letter}: without permission: $desc"
+                        $null = Invoke-RansomwareAlert -Kind 'ProcessPolicy' -Message $msg -CooldownSeconds 30 -DuringBackup:$DuringBackup
+                    }
+                } catch {
+                    Write-Log "Allowed-process policy check failed: $_" "WARN"
+                }
+            }
+        }
+    } catch {
+        Write-Log "Ransomware monitor tick error: $_" "WARN"
+    } finally {
+        $script:MonitorTickInProgress = $false
+    }
+}
+
 # ─── NETWORK ISOLATION WARNING ────────────────────────────────────────────────
 function Test-NetworkConnection {
     try {
@@ -1974,22 +4336,149 @@ function Get-VaultSizeSuggestion {
     return [PSCustomObject]@{ TotalGB = [Math]::Round($totalGB, 2); SuggestedMB = $suggestedMB; SuggestedGB = $suggested }
 }
 
+# ─── RESTORE / COMPARE HELPERS ───────────────────────────────────────────────
+function Test-IsVaultMetadataName {
+    param([string]$Name)
+    return (@("_backup_manifest_sha256.json", "_manifest_after.json", "_manifest_before.json", "_backup_sources.json") -contains $Name)
+}
+
+function Get-BackupSourceName {
+    param([string]$SourcePath)
+    $srcName = ($SourcePath -replace '^[A-Za-z]:\\', '' -replace '[\\/:*?"<>|]+', '_').TrimEnd('_')
+    if ([string]::IsNullOrWhiteSpace($srcName)) { $srcName = Split-Path $SourcePath -Leaf }
+    return $srcName
+}
+
+function Get-BackupSourceMap {
+    param(
+        [string]$VaultDrive = "",
+        [string]$MetadataPath = ""
+    )
+    $map = @{}
+    if ([string]::IsNullOrWhiteSpace($MetadataPath)) {
+        if ([string]::IsNullOrWhiteSpace($VaultDrive)) { return $map }
+        $MetadataPath = Join-Path "${VaultDrive}:\Backup_Current" "_backup_sources.json"
+    }
+    if (-not (Test-Path -LiteralPath $MetadataPath -PathType Leaf)) { return $map }
+    try {
+        $raw = Get-Content -LiteralPath $MetadataPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        if ($null -ne $raw) {
+            foreach ($p in $raw.PSObject.Properties) {
+                $map[[string]$p.Name] = [string]$p.Value
+            }
+        }
+    } catch { }
+    return $map
+}
+
+function Resolve-OriginalRestorePath {
+    param(
+        [string]$RelativePath,
+        [hashtable]$SourceMap
+    )
+    if ([string]::IsNullOrWhiteSpace($RelativePath) -or $null -eq $SourceMap) { return $null }
+    $norm = $RelativePath -replace '/', '\'
+    $parts = @($norm -split '\\' | Where-Object { $_ -ne '' })
+    if ($parts.Count -eq 0) { return $null }
+    foreach ($part in $parts) {
+        if ($part -eq '.' -or $part -eq '..') { return $null }
+    }
+    $srcName = [string]$parts[0]
+    if (-not $SourceMap.ContainsKey($srcName)) { return $null }
+    $origRoot = [string]$SourceMap[$srcName]
+    if ([string]::IsNullOrWhiteSpace($origRoot) -or -not [System.IO.Path]::IsPathRooted($origRoot)) { return $null }
+    if ($parts.Count -eq 1) { return $origRoot }
+    $sub = ($parts[1..($parts.Count - 1)] -join '\')
+    return (Join-Path $origRoot $sub)
+}
+
+function Get-NonConflictingPath {
+    param([string]$Path)
+    $dir  = Split-Path -Parent $Path
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($Path)
+    $ext  = [System.IO.Path]::GetExtension($Path)
+    if ([string]::IsNullOrWhiteSpace($dir)) { $dir = "." }
+    $candidate = Join-Path $dir ("$base (restored)$ext")
+    $n = 2
+    while (Test-Path -LiteralPath $candidate) {
+        $candidate = Join-Path $dir ("$base (restored $n)$ext")
+        $n++
+    }
+    return $candidate
+}
+
+function Test-RestoredFile {
+    param(
+        [string]$SourcePath,
+        [string]$DestinationPath
+    )
+    try {
+        if (-not (Test-Path -LiteralPath $SourcePath -PathType Leaf)) { return $false }
+        if (-not (Test-Path -LiteralPath $DestinationPath -PathType Leaf)) { return $false }
+        $s = Get-Item -LiteralPath $SourcePath -Force
+        $d = Get-Item -LiteralPath $DestinationPath -Force
+        if ($s.Length -ne $d.Length) { return $false }
+        $sh = (Get-FileHash -LiteralPath $SourcePath -Algorithm SHA256).Hash
+        $dh = (Get-FileHash -LiteralPath $DestinationPath -Algorithm SHA256).Hash
+        return ($sh -eq $dh)
+    } catch { return $false }
+}
+
+function Compare-BackupPoints {
+    param(
+        [string]$PathA,
+        [string]$PathB
+    )
+    $mapA = Get-BackupPointManifest -PointPath $PathA
+    $mapB = Get-BackupPointManifest -PointPath $PathB
+    $keys = @(@($mapA.Keys) + @($mapB.Keys) | Sort-Object -Unique)
+    $out = New-Object System.Collections.Generic.List[PSCustomObject]
+    foreach ($rel in $keys) {
+        $inA = $mapA.ContainsKey($rel)
+        $inB = $mapB.ContainsKey($rel)
+        $status = if ($inA -and $inB) {
+            if ([string]$mapA[$rel] -eq [string]$mapB[$rel]) { "Unchanged" } else { "Changed" }
+        } elseif ($inA) { "Removed" } else { "Added" }
+
+        $sizeA = $null; $sizeB = $null
+        if ($inA) {
+            try {
+                $fa = Join-Path $PathA ([string]$rel)
+                if (Test-Path -LiteralPath $fa -PathType Leaf) { $sizeA = (Get-Item -LiteralPath $fa -Force).Length }
+            } catch { }
+        }
+        if ($inB) {
+            try {
+                $fb = Join-Path $PathB ([string]$rel)
+                if (Test-Path -LiteralPath $fb -PathType Leaf) { $sizeB = (Get-Item -LiteralPath $fb -Force).Length }
+            } catch { }
+        }
+        $out.Add([PSCustomObject]@{
+            Path   = [string]$rel
+            Status = $status
+            SizeA  = $sizeA
+            SizeB  = $sizeB
+            HashA  = if ($inA) { [string]$mapA[$rel] } else { "" }
+            HashB  = if ($inB) { [string]$mapB[$rel] } else { "" }
+        }) | Out-Null
+    }
+    return @($out | Sort-Object Path)
+}
+
 # ─── ONE-CLICK FILE RESTORE ───────────────────────────────────────────────────
 function Show-RestoreDialog {
     param([string]$VaultDrive)
 
-    # Build ordered list: latest current first, then version snapshots newest→oldest
-    $snapList = [System.Collections.Generic.List[PSCustomObject]]::new()
     $currentDir  = "${VaultDrive}:\Backup_Current"
     $versionsDir = "${VaultDrive}:\Backup_Versions"
+    $snapList = [System.Collections.Generic.List[PSCustomObject]]::new()
 
-    if (Test-Path $currentDir) {
+    if (Test-Path -LiteralPath $currentDir) {
         $snapList.Add([PSCustomObject]@{ Label = "Latest (Backup_Current)"; Path = $currentDir })
     }
-    if (Test-Path $versionsDir) {
-        @(Get-ChildItem $versionsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending) |
+    if (Test-Path -LiteralPath $versionsDir) {
+        @(Get-ChildItem -LiteralPath $versionsDir -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending) |
         ForEach-Object {
-            # Format label: v20260407_220000 → "2026-04-07  22:00:00  (changed files)"
             $label = $_.Name
             if ($_.Name -match '^v(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$') {
                 $label = "Version: $($matches[1])-$($matches[2])-$($matches[3])  $($matches[4]):$($matches[5]):$($matches[6])  (changed files)"
@@ -1997,106 +4486,532 @@ function Show-RestoreDialog {
             $snapList.Add([PSCustomObject]@{ Label = $label; Path = $_.FullName })
         }
     }
-
     if ($snapList.Count -eq 0) {
         Show-MessageBox ("No backup found in vault.`n`nRun at least one backup first.", "No Backups") | Out-Null; return
     }
 
+    $clrDialogBg   = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $clrDialogPnl  = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $clrDialogInp  = [System.Drawing.Color]::FromArgb(30, 35, 55)
+    $clrDialogTxt  = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $clrDialogMut  = [System.Drawing.Color]::FromArgb(110, 120, 155)
+    $clrDialogAcc  = [System.Drawing.Color]::FromArgb(0, 200, 160)
+
     $dlg = New-Object System.Windows.Forms.Form
-    $dlg.Text = "Restore Files from Vault"
-    $dlg.Size = New-Object System.Drawing.Size(760, 520)
+    $dlg.Text = "Restore Files from Vault — Complex To Easy"
+    $dlg.ClientSize = New-Object System.Drawing.Size(1086, 680)
     $dlg.StartPosition = "CenterScreen"
-    $dlg.BackColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
-    $dlg.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.BackColor = $clrDialogBg
+    $dlg.ForeColor = $clrDialogTxt
     $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
 
-    $lblPick = New-Object System.Windows.Forms.Label
-    $lblPick.Text="Select restore point:"; $lblPick.Location=New-Object System.Drawing.Point(10,10)
-    $lblPick.Size=New-Object System.Drawing.Size(500,18); $lblPick.ForeColor=[System.Drawing.Color]::FromArgb(0,200,160)
-    $dlg.Controls.Add($lblPick)
+    $mkLbl = {
+        param([string]$t, [int]$x, [int]$y, [int]$w = 200, [System.Drawing.Color]$c = $clrDialogMut, [float]$sz = 8.5)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $t
+        $l.Location = New-Object System.Drawing.Point($x, $y)
+        $l.Size = New-Object System.Drawing.Size($w, 18)
+        $l.ForeColor = $c
+        $l.Font = New-Object System.Drawing.Font("Segoe UI", $sz)
+        $l.BackColor = [System.Drawing.Color]::Transparent
+        return $l
+    }
 
+    # ── Top row: restore point selector ──────────────────────────────────────
+    $dlg.Controls.Add((& $mkLbl "Restore point:" 12 12 120 $clrDialogAcc))
     $cmbSnap = New-Object System.Windows.Forms.ComboBox
-    $cmbSnap.Location=New-Object System.Drawing.Point(10,32); $cmbSnap.Size=New-Object System.Drawing.Size(730,24)
-    $cmbSnap.BackColor=[System.Drawing.Color]::FromArgb(30,35,55); $cmbSnap.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240)
-    $cmbSnap.DropDownStyle="DropDownList"; $dlg.Controls.Add($cmbSnap)
+    $cmbSnap.Location = New-Object System.Drawing.Point(12, 32)
+    $cmbSnap.Size = New-Object System.Drawing.Size(800, 24)
+    $cmbSnap.BackColor = $clrDialogInp; $cmbSnap.ForeColor = $clrDialogTxt
+    $cmbSnap.DropDownStyle = "DropDownList"
+    $dlg.Controls.Add($cmbSnap)
     foreach ($s in $snapList) { $cmbSnap.Items.Add($s.Label) | Out-Null }
-    $cmbSnap.SelectedIndex = 0
 
-    $tv = New-Object System.Windows.Forms.TreeView; $tv.Location=New-Object System.Drawing.Point(10,66);$tv.Size=New-Object System.Drawing.Size(360,360);$tv.BackColor=[System.Drawing.Color]::FromArgb(25,29,45);$tv.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$tv.BorderStyle="FixedSingle";$tv.CheckBoxes=$true;$dlg.Controls.Add($tv)
+    # ── Search row ───────────────────────────────────────────────────────────
+    $dlg.Controls.Add((& $mkLbl "Search:" 12 66 60 $clrDialogTxt))
+    $txtSearch = New-Object System.Windows.Forms.TextBox
+    $txtSearch.Location = New-Object System.Drawing.Point(70, 62); $txtSearch.Size = New-Object System.Drawing.Size(320, 24)
+    $txtSearch.BackColor = $clrDialogInp; $txtSearch.ForeColor = $clrDialogTxt; $txtSearch.BorderStyle = "FixedSingle"
+    $dlg.Controls.Add($txtSearch)
+    $lblCount = New-Object System.Windows.Forms.Label
+    $lblCount.Location = New-Object System.Drawing.Point(402, 66); $lblCount.Size = New-Object System.Drawing.Size(180, 18)
+    $lblCount.ForeColor = $clrDialogMut; $lblCount.BackColor = [System.Drawing.Color]::Transparent
+    $dlg.Controls.Add($lblCount)
 
-    $lblDest = New-Object System.Windows.Forms.Label; $lblDest.Text="Restore to:";$lblDest.Location=New-Object System.Drawing.Point(385,68);$lblDest.Size=New-Object System.Drawing.Size(100,18);$lblDest.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$dlg.Controls.Add($lblDest)
-    $txtDest = New-Object System.Windows.Forms.TextBox; $txtDest.Location=New-Object System.Drawing.Point(385,88);$txtDest.Size=New-Object System.Drawing.Size(270,24);$txtDest.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtDest.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtDest.BorderStyle="FixedSingle";$dlg.Controls.Add($txtDest)
-    $btnDestBr = New-Object System.Windows.Forms.Button; $btnDestBr.Text="Browse";$btnDestBr.Location=New-Object System.Drawing.Point(665,86);$btnDestBr.Size=New-Object System.Drawing.Size(70,26);$btnDestBr.BackColor=[System.Drawing.Color]::FromArgb(45,52,80);$btnDestBr.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$btnDestBr.FlatStyle="Flat";$btnDestBr.FlatAppearance.BorderSize=0;$dlg.Controls.Add($btnDestBr)
-    $btnDestBr.Add_Click({ $fb=New-Object System.Windows.Forms.FolderBrowserDialog; if($fb.ShowDialog()-eq"OK"){$txtDest.Text=$fb.SelectedPath} })
+    $tv = New-Object System.Windows.Forms.TreeView
+    $tv.Location = New-Object System.Drawing.Point(12, 90); $tv.Size = New-Object System.Drawing.Size(520, 398)
+    $tv.BackColor = $clrDialogPnl; $tv.ForeColor = $clrDialogTxt; $tv.BorderStyle = "FixedSingle"
+    $tv.CheckBoxes = $true; $tv.HideSelection = $false
+    $dlg.Controls.Add($tv)
 
-    $chkOrig = New-Object System.Windows.Forms.CheckBox; $chkOrig.Text="Restore to original location";$chkOrig.Location=New-Object System.Drawing.Point(385,120);$chkOrig.Size=New-Object System.Drawing.Size(340,18);$chkOrig.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$chkOrig.BackColor=[System.Drawing.Color]::Transparent;$dlg.Controls.Add($chkOrig)
-    $lblLog = New-Object System.Windows.Forms.RichTextBox; $lblLog.Location=New-Object System.Drawing.Point(385,148);$lblLog.Size=New-Object System.Drawing.Size(350,278);$lblLog.BackColor=[System.Drawing.Color]::FromArgb(10,12,20);$lblLog.ForeColor=[System.Drawing.Color]::FromArgb(0,200,160);$lblLog.Font=New-Object System.Drawing.Font("Consolas",8);$lblLog.ReadOnly=$true;$dlg.Controls.Add($lblLog)
+    # ── Destination / options ────────────────────────────────────────────────
+    $dlg.Controls.Add((& $mkLbl "Restore to folder:" 544 88 200 $clrDialogMut))
+    $txtDest = New-Object System.Windows.Forms.TextBox
+    $txtDest.Location = New-Object System.Drawing.Point(544, 108); $txtDest.Size = New-Object System.Drawing.Size(430, 24)
+    $txtDest.BackColor = $clrDialogInp; $txtDest.ForeColor = $clrDialogTxt; $txtDest.BorderStyle = "FixedSingle"
+    $dlg.Controls.Add($txtDest)
+    $btnDestBr = New-Object System.Windows.Forms.Button
+    $btnDestBr.Text = "Browse"; $btnDestBr.Location = New-Object System.Drawing.Point(982, 106); $btnDestBr.Size = New-Object System.Drawing.Size(90, 26)
+    $btnDestBr.BackColor = [System.Drawing.Color]::FromArgb(45, 52, 80); $btnDestBr.ForeColor = $clrDialogTxt
+    $btnDestBr.FlatStyle = "Flat"; $btnDestBr.FlatAppearance.BorderSize = 0
+    $dlg.Controls.Add($btnDestBr)
+    $btnDestBr.Add_Click({
+        $fb = New-Object System.Windows.Forms.FolderBrowserDialog
+        if ($fb.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $txtDest.Text = $fb.SelectedPath }
+    })
 
-    $loadTree = {
-        $tv.Nodes.Clear()
-        $idx     = $cmbSnap.SelectedIndex
-        if ($idx -lt 0 -or $idx -ge $snapList.Count) { return }
-        $browseDir = $snapList[$idx].Path
-        if (-not (Test-Path $browseDir)) { return }
-        Get-ChildItem $browseDir -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -ne "_backup_manifest_sha256.json" -and $_.Name -ne "_manifest_after.json" } |
-            ForEach-Object {
-                $node = New-Object System.Windows.Forms.TreeNode($_.Name)
-                $node.Tag = $_.FullName
-                if ($_.PSIsContainer) {
-                    Get-ChildItem $_.FullName -Recurse -ErrorAction SilentlyContinue | ForEach-Object {
-                        $child = New-Object System.Windows.Forms.TreeNode($_.Name)
-                        $child.Tag = $_.FullName
-                        $node.Nodes.Add($child) | Out-Null
+    $chkOrig = New-Object System.Windows.Forms.CheckBox
+    $chkOrig.Text = "Restore to original location (uses stored source path metadata)"
+    $chkOrig.Location = New-Object System.Drawing.Point(544, 138); $chkOrig.Size = New-Object System.Drawing.Size(520, 20)
+    $chkOrig.ForeColor = $clrDialogMut; $chkOrig.BackColor = [System.Drawing.Color]::Transparent
+    $dlg.Controls.Add($chkOrig)
+
+    $dlg.Controls.Add((& $mkLbl "If file exists:" 544 166 100 $clrDialogMut))
+    $cmbConflict = New-Object System.Windows.Forms.ComboBox
+    $cmbConflict.Location = New-Object System.Drawing.Point(648, 162); $cmbConflict.Size = New-Object System.Drawing.Size(190, 24)
+    $cmbConflict.BackColor = $clrDialogInp; $cmbConflict.ForeColor = $clrDialogTxt; $cmbConflict.DropDownStyle = "DropDownList"
+    @("Ask each time", "Overwrite all", "Skip existing", "Keep both (rename)") | ForEach-Object { $cmbConflict.Items.Add($_) | Out-Null }
+    $cmbConflict.SelectedIndex = 0
+    $dlg.Controls.Add($cmbConflict)
+
+    $chkVerify = New-Object System.Windows.Forms.CheckBox
+    $chkVerify.Text = "Verify after restore (SHA-256)"
+    $chkVerify.Location = New-Object System.Drawing.Point(856, 164); $chkVerify.Size = New-Object System.Drawing.Size(220, 20)
+    $chkVerify.ForeColor = $clrDialogMut; $chkVerify.BackColor = [System.Drawing.Color]::Transparent
+    $chkVerify.Checked = $true
+    $dlg.Controls.Add($chkVerify)
+
+    # ── Tabs: preview and point comparison ───────────────────────────────────
+    $tabs = New-Object System.Windows.Forms.TabControl
+    $tabs.Location = New-Object System.Drawing.Point(544, 194); $tabs.Size = New-Object System.Drawing.Size(530, 290)
+    $tabPreview = New-Object System.Windows.Forms.TabPage
+    $tabPreview.Text = "Preview"; $tabPreview.BackColor = $clrDialogPnl
+    $tabCompare = New-Object System.Windows.Forms.TabPage
+    $tabCompare.Text = "Compare Points"; $tabCompare.BackColor = $clrDialogPnl
+
+    $picPreview = New-Object System.Windows.Forms.PictureBox
+    $picPreview.Location = New-Object System.Drawing.Point(8, 8); $picPreview.Size = New-Object System.Drawing.Size(506, 128)
+    $picPreview.BackColor = [System.Drawing.Color]::FromArgb(10, 12, 20); $picPreview.SizeMode = "Zoom"
+    $picPreview.BorderStyle = "FixedSingle"; $picPreview.Visible = $false
+    $tabPreview.Controls.Add($picPreview)
+
+    $txtPreview = New-Object System.Windows.Forms.TextBox
+    $txtPreview.Location = New-Object System.Drawing.Point(8, 8); $txtPreview.Size = New-Object System.Drawing.Size(506, 244)
+    $txtPreview.Multiline = $true; $txtPreview.ReadOnly = $true; $txtPreview.ScrollBars = "Vertical"
+    $txtPreview.BackColor = [System.Drawing.Color]::FromArgb(10, 12, 20); $txtPreview.ForeColor = $clrDialogAcc
+    $txtPreview.Font = New-Object System.Drawing.Font("Consolas", 8)
+    $tabPreview.Controls.Add($txtPreview)
+
+    $cmbA = New-Object System.Windows.Forms.ComboBox
+    $cmbA.Location = New-Object System.Drawing.Point(8, 10); $cmbA.Size = New-Object System.Drawing.Size(506, 24)
+    $cmbA.BackColor = $clrDialogInp; $cmbA.ForeColor = $clrDialogTxt; $cmbA.DropDownStyle = "DropDownList"
+    $tabCompare.Controls.Add($cmbA)
+    $cmbB = New-Object System.Windows.Forms.ComboBox
+    $cmbB.Location = New-Object System.Drawing.Point(8, 42); $cmbB.Size = New-Object System.Drawing.Size(506, 24)
+    $cmbB.BackColor = $clrDialogInp; $cmbB.ForeColor = $clrDialogTxt; $cmbB.DropDownStyle = "DropDownList"
+    $tabCompare.Controls.Add($cmbB)
+    foreach ($s in $snapList) {
+        $cmbA.Items.Add($s.Label) | Out-Null
+        $cmbB.Items.Add($s.Label) | Out-Null
+    }
+    $cmbA.SelectedIndex = 0
+    $cmbB.SelectedIndex = if ($snapList.Count -gt 1) { 1 } else { 0 }
+
+    $btnComparePoints = New-Object System.Windows.Forms.Button
+    $btnComparePoints.Text = "Compare"; $btnComparePoints.Location = New-Object System.Drawing.Point(8, 74)
+    $btnComparePoints.Size = New-Object System.Drawing.Size(120, 26)
+    $btnComparePoints.BackColor = $clrDialogAcc; $btnComparePoints.ForeColor = $clrDialogBg
+    $btnComparePoints.FlatStyle = "Flat"; $btnComparePoints.FlatAppearance.BorderSize = 0
+    $btnComparePoints.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5, [System.Drawing.FontStyle]::Bold)
+    $tabCompare.Controls.Add($btnComparePoints)
+    $lblCompareSummary = New-Object System.Windows.Forms.Label
+    $lblCompareSummary.Location = New-Object System.Drawing.Point(138, 78); $lblCompareSummary.Size = New-Object System.Drawing.Size(376, 18)
+    $lblCompareSummary.ForeColor = $clrDialogMut; $lblCompareSummary.BackColor = [System.Drawing.Color]::Transparent
+    $tabCompare.Controls.Add($lblCompareSummary)
+    $lvCompare = New-Object System.Windows.Forms.ListView
+    $lvCompare.Location = New-Object System.Drawing.Point(8, 106); $lvCompare.Size = New-Object System.Drawing.Size(506, 144)
+    $lvCompare.BackColor = [System.Drawing.Color]::FromArgb(10, 12, 20); $lvCompare.ForeColor = $clrDialogTxt
+    $lvCompare.Font = New-Object System.Drawing.Font("Consolas", 8); $lvCompare.FullRowSelect = $true
+    $lvCompare.View = "Details"; $lvCompare.BorderStyle = "FixedSingle"; $lvCompare.HeaderStyle = "Nonclickable"
+    foreach ($col in @(@("Status", 80), @("Path", 300), @("Size A", 58), @("Size B", 58))) {
+        $c = New-Object System.Windows.Forms.ColumnHeader
+        $c.Text = $col[0]; $c.Width = $col[1]
+        $lvCompare.Columns.Add($c) | Out-Null
+    }
+    $tabCompare.Controls.Add($lvCompare)
+
+    $tabs.TabPages.Add($tabPreview)
+    $tabs.TabPages.Add($tabCompare)
+    $dlg.Controls.Add($tabs)
+
+    # ── Log + buttons ────────────────────────────────────────────────────────
+    $lblLog = New-Object System.Windows.Forms.RichTextBox
+    $lblLog.Location = New-Object System.Drawing.Point(12, 498); $lblLog.Size = New-Object System.Drawing.Size(1062, 122)
+    $lblLog.BackColor = [System.Drawing.Color]::FromArgb(10, 12, 20); $lblLog.ForeColor = $clrDialogAcc
+    $lblLog.Font = New-Object System.Drawing.Font("Consolas", 8); $lblLog.ReadOnly = $true
+    $lblLog.BorderStyle = "FixedSingle"
+    $dlg.Controls.Add($lblLog)
+
+    $btnRestore = New-Object System.Windows.Forms.Button
+    $btnRestore.Text = "Restore Selected"; $btnRestore.Location = New-Object System.Drawing.Point(12, 628)
+    $btnRestore.Size = New-Object System.Drawing.Size(170, 34)
+    $btnRestore.BackColor = $clrDialogAcc; $btnRestore.ForeColor = $clrDialogBg
+    $btnRestore.FlatStyle = "Flat"; $btnRestore.FlatAppearance.BorderSize = 0
+    $btnRestore.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($btnRestore)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = "Close"; $btnClose.Location = New-Object System.Drawing.Point(190, 628)
+    $btnClose.Size = New-Object System.Drawing.Size(90, 34)
+    $btnClose.BackColor = [System.Drawing.Color]::FromArgb(45, 52, 80); $btnClose.ForeColor = $clrDialogTxt
+    $btnClose.FlatStyle = "Flat"; $btnClose.FlatAppearance.BorderSize = 0
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnClose
+    $dlg.Controls.Add($btnClose)
+
+    $lblRestoreSummary = New-Object System.Windows.Forms.Label
+    $lblRestoreSummary.Location = New-Object System.Drawing.Point(292, 638); $lblRestoreSummary.Size = New-Object System.Drawing.Size(780, 18)
+    $lblRestoreSummary.ForeColor = $clrDialogMut; $lblRestoreSummary.BackColor = [System.Drawing.Color]::Transparent
+    $dlg.Controls.Add($lblRestoreSummary)
+
+    $checkedStore = New-Object 'System.Collections.Generic.HashSet[string]'
+    $matchCount   = [PSCustomObject]@{ Value = 0 }
+    $buildNodes = $null
+    $buildNodes = {
+        param($dirPath, $nodes, [string]$relPrefix, [string]$term)
+        $items = @(Get-ChildItem -LiteralPath $dirPath -Force -ErrorAction SilentlyContinue |
+                   Where-Object { -not (Test-IsVaultMetadataName $_.Name) } |
+                   Sort-Object @{Expression = { if ($_.PSIsContainer) { 0 } else { 1 } }}, Name)
+        foreach ($item in $items) {
+            $rel = if ($relPrefix) { $relPrefix + '\' + $item.Name } else { $item.Name }
+            $childTerm = $term
+            if ($term) {
+                $selfMatch = ($item.Name.IndexOf($term, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) -or
+                             ($rel.IndexOf($term, [System.StringComparison]::OrdinalIgnoreCase) -ge 0)
+                $match = $selfMatch
+                if (-not $match -and $item.PSIsContainer) {
+                    $desc = @(Get-ChildItem -LiteralPath $item.FullName -Recurse -File -Force -ErrorAction SilentlyContinue |
+                              Where-Object { -not (Test-IsVaultMetadataName $_.Name) })
+                    foreach ($df in $desc) {
+                        if ($df.Name.IndexOf($term, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $match = $true; break }
+                        $relInside = $df.FullName.Substring($item.FullName.Length + 1)
+                        $drel = $rel + '\' + $relInside
+                        if ($drel.IndexOf($term, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) { $match = $true; break }
                     }
                 }
-                $tv.Nodes.Add($node) | Out-Null
+                if (-not $match) { continue }
+                if ($item.PSIsContainer -and $selfMatch) { $childTerm = "" }
             }
+            $node = New-Object System.Windows.Forms.TreeNode($item.Name)
+            $node.Tag = $rel
+            $nodes.Add($node) | Out-Null
+            if (-not $item.PSIsContainer) { $matchCount.Value++ }
+            if ($checkedStore.Contains($rel)) { $node.Checked = $true }
+            if ($item.PSIsContainer) { & $buildNodes $item.FullName $node.Nodes $rel $childTerm }
+        }
     }
-    & $loadTree
-    $cmbSnap.Add_SelectedIndexChanged({ & $loadTree })
 
-    $btnRestore = New-Object System.Windows.Forms.Button; $btnRestore.Text="Restore Selected";$btnRestore.Location=New-Object System.Drawing.Point(10,440);$btnRestore.Size=New-Object System.Drawing.Size(150,30);$btnRestore.BackColor=[System.Drawing.Color]::FromArgb(0,200,160);$btnRestore.ForeColor=[System.Drawing.Color]::FromArgb(15,17,26);$btnRestore.FlatStyle="Flat";$btnRestore.FlatAppearance.BorderSize=0;$btnRestore.Font=New-Object System.Drawing.Font("Segoe UI Semibold",9,[System.Drawing.FontStyle]::Bold);$dlg.Controls.Add($btnRestore)
-    $btnClose = New-Object System.Windows.Forms.Button; $btnClose.Text="Close";$btnClose.Location=New-Object System.Drawing.Point(170,440);$btnClose.Size=New-Object System.Drawing.Size(80,30);$btnClose.BackColor=[System.Drawing.Color]::FromArgb(45,52,80);$btnClose.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$btnClose.FlatStyle="Flat";$btnClose.FlatAppearance.BorderSize=0;$btnClose.DialogResult=[System.Windows.Forms.DialogResult]::Cancel;$dlg.CancelButton=$btnClose;$dlg.Controls.Add($btnClose)
+    $tv.Add_AfterCheck({
+        param($sender, $e)
+        if ($e.Node -and $e.Node.Tag) {
+            $rel = [string]$e.Node.Tag
+            if ($e.Node.Checked) { [void]$checkedStore.Add($rel) } else { [void]$checkedStore.Remove($rel) }
+        }
+    })
+
+    $loadTree = {
+        param([bool]$ClearChecks = $false)
+        if ($ClearChecks) { $checkedStore.Clear() }
+        $tv.Nodes.Clear()
+        $idx = $cmbSnap.SelectedIndex
+        if ($idx -lt 0 -or $idx -ge $snapList.Count) { return }
+        $root = $snapList[$idx].Path
+        if (-not (Test-Path -LiteralPath $root)) { return }
+        $term = $txtSearch.Text.Trim()
+        $matchCount.Value = 0
+        & $buildNodes $root $tv.Nodes "" $term
+        if ($term) { $tv.ExpandAll() }
+        $fileCount = @(Get-BackupFiles -RootPath $root).Count
+        if ($term) { $lblCount.Text = "Matches: $($matchCount.Value) of $fileCount files" }
+        else { $lblCount.Text = "$fileCount files" }
+    }
+
+    $tv.Add_AfterSelect({
+        param($sender, $e)
+        if ($picPreview.Image) { try { $picPreview.Image.Dispose() } catch { } }
+        $picPreview.Image = $null
+        $picPreview.Visible = $false
+        $txtPreview.Location = New-Object System.Drawing.Point(8, 8)
+        $txtPreview.Size = New-Object System.Drawing.Size(506, 244)
+        $node = $e.Node
+        if ($null -eq $node -or $null -eq $node.Tag) { $txtPreview.Text = ""; return }
+        $idx = $cmbSnap.SelectedIndex
+        if ($idx -lt 0 -or $idx -ge $snapList.Count) { return }
+        $root = $snapList[$idx].Path
+        $rel = [string]$node.Tag
+        $full = Join-Path $root $rel
+        try {
+            if (Test-Path -LiteralPath $full -PathType Container) {
+                $files = @(Get-ChildItem -LiteralPath $full -Recurse -File -Force -ErrorAction SilentlyContinue |
+                           Where-Object { -not (Test-IsVaultMetadataName $_.Name) })
+                $totalBytes = ($files | Measure-Object -Property Length -Sum).Sum
+                if ($null -eq $totalBytes) { $totalBytes = 0 }
+                $txtPreview.Text = "Folder: $rel`r`nFiles: $($files.Count)`r`nTotal size: $([Math]::Round($totalBytes / 1KB, 1)) KB"
+                return
+            }
+            $fi = Get-Item -LiteralPath $full -Force
+            $pointManifest = Get-BackupPointManifest -PointPath $root
+            $hash = if ($pointManifest.ContainsKey($rel)) { [string]$pointManifest[$rel] } else { "(not in point manifest)" }
+            $info = "File: $($fi.Name)`r`nPath in point: $rel`r`nSize: $($fi.Length) bytes`r`nModified: $($fi.LastWriteTime)`r`nSHA-256: $hash"
+            $ext = $fi.Extension.ToLowerInvariant()
+            $imgExts = @('.png', '.jpg', '.jpeg', '.bmp', '.gif', '.ico', '.tif', '.tiff')
+            $txtExts = @('.txt', '.log', '.md', '.json', '.xml', '.csv', '.ini', '.cfg', '.conf', '.ps1', '.bat', '.cmd', '.html', '.htm', '.css', '.js', '.ts', '.py', '.sql', '.yaml', '.yml')
+            if (($imgExts -contains $ext) -and ($fi.Length -le 10MB)) {
+                try {
+                    $fs = [System.IO.File]::Open($full, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+                    try {
+                        $img = [System.Drawing.Image]::FromStream($fs)
+                        $picPreview.Image = New-Object System.Drawing.Bitmap($img)
+                        $img.Dispose()
+                    } finally { $fs.Close() }
+                    $picPreview.Visible = $true
+                    $txtPreview.Location = New-Object System.Drawing.Point(8, 142)
+                    $txtPreview.Size = New-Object System.Drawing.Size(506, 110)
+                    $txtPreview.Text = $info
+                    return
+                } catch { }
+            }
+            if (($txtExts -contains $ext) -and ($fi.Length -le 512KB)) {
+                $content = Get-Content -LiteralPath $full -Raw -Encoding UTF8 -ErrorAction SilentlyContinue
+                if ($null -eq $content) { $content = "" }
+                if ($content.Length -gt 12000) { $content = $content.Substring(0, 12000) + "`r`n... (truncated preview)" }
+                $txtPreview.Text = $content + "`r`n`r`n---`r`n$info"
+                return
+            }
+            $txtPreview.Text = $info + "`r`n`r`n(Preview not available for this file type.)"
+        } catch {
+            $txtPreview.Text = "Preview error: $_"
+        }
+    })
+
+    $btnComparePoints.Add_Click({
+        $ia = $cmbA.SelectedIndex; $ib = $cmbB.SelectedIndex
+        if ($ia -lt 0 -or $ib -lt 0) { return }
+        $lblCompareSummary.Text = "Comparing..."
+        [System.Windows.Forms.Application]::DoEvents()
+        $cmp = @(Compare-BackupPoints -PathA $snapList[$ia].Path -PathB $snapList[$ib].Path)
+        $lvCompare.Items.Clear()
+        $added = 0; $removed = 0; $changed = 0; $same = 0
+        foreach ($row in $cmp) {
+            if ($row.Status -eq 'Added') { $added++ }
+            elseif ($row.Status -eq 'Removed') { $removed++ }
+            elseif ($row.Status -eq 'Changed') { $changed++ }
+            else { $same++; continue }
+            $sa = if ($null -ne $row.SizeA) { "$($row.SizeA)" } else { "—" }
+            $sb = if ($null -ne $row.SizeB) { "$($row.SizeB)" } else { "—" }
+            $item = New-Object System.Windows.Forms.ListViewItem([string]$row.Status)
+            $item.SubItems.Add([string]$row.Path) | Out-Null
+            $item.SubItems.Add($sa) | Out-Null
+            $item.SubItems.Add($sb) | Out-Null
+            $clrRow = if ($row.Status -eq 'Added') { [System.Drawing.Color]::FromArgb(0, 210, 140) }
+                      elseif ($row.Status -eq 'Removed') { [System.Drawing.Color]::FromArgb(255, 90, 100) }
+                      else { [System.Drawing.Color]::FromArgb(255, 180, 60) }
+            $item.ForeColor = $clrRow
+            $lvCompare.Items.Add($item) | Out-Null
+        }
+        $lblCompareSummary.Text = "Added $added · Removed $removed · Changed $changed · Unchanged $same"
+    })
 
     $btnRestore.Add_Click({
-        $destRoot = if ($txtDest.Text.Trim()) { $txtDest.Text.Trim() } else { $null }
-        $collected = [System.Collections.Generic.List[string]]::new()
-        foreach ($node in $tv.Nodes) {
-            if ($node.Checked) { $collected.Add($node.Tag) }
-            foreach ($child in $node.Nodes) { if ($child.Checked) { $collected.Add($child.Tag) } }
+        $idx = $cmbSnap.SelectedIndex
+        if ($idx -lt 0 -or $idx -ge $snapList.Count) { return }
+        $root = $snapList[$idx].Path
+
+        $allChecked = New-Object System.Collections.Generic.List[string]
+        $stack = New-Object System.Collections.Stack
+        foreach ($n in $tv.Nodes) { $stack.Push($n) }
+        while ($stack.Count -gt 0) {
+            $n = $stack.Pop()
+            if ($n.Checked -and $n.Tag) { $allChecked.Add([string]$n.Tag) }
+            foreach ($c in $n.Nodes) { $stack.Push($c) }
         }
-        if ($collected.Count -eq 0) {
-            Show-MessageBox ("Check at least one item to restore.", "Nothing Selected") | Out-Null; return
+        foreach ($s in $checkedStore) {
+            if (-not $allChecked.Contains($s)) { $allChecked.Add($s) }
         }
-        $restoredCount = 0
-        foreach ($src in $collected) {
-            try {
-                if ($chkOrig.Checked) {
-                    # strip vault path prefix to get relative path then restore to C:\
-                    $snapDir = $snapList[$cmbSnap.SelectedIndex].Path
-                    $rel = $src.Substring($snapDir.Length).TrimStart('\')
-                    $origParts = $rel.Split('\')
-                    $origDest = if ($origParts.Count -gt 1) { Join-Path "C:\" ($origParts[1..($origParts.Count-1)] -join '\') } else { "C:\" }
-                    $dstDir = Split-Path $origDest -Parent
-                    if (-not (Test-Path $dstDir)) { New-Item -ItemType Directory -Path $dstDir -Force | Out-Null }
-                    Copy-Item -Path $src -Destination $origDest -Force -Recurse
-                } elseif ($destRoot) {
-                    $dstFile = Join-Path $destRoot (Split-Path $src -Leaf)
-                    Copy-Item -Path $src -Destination $dstFile -Force -Recurse
-                } else {
-                    $lblLog.AppendText("ERROR: No destination set.`n"); continue
+        $selected = New-Object System.Collections.Generic.List[string]
+        $sortedSel = @($allChecked | Sort-Object { $_.Length })
+        foreach ($rel in $sortedSel) {
+            $covered = $false
+            foreach ($existing in $selected) {
+                if ($rel -eq $existing -or $rel.StartsWith($existing + '\', [System.StringComparison]::OrdinalIgnoreCase)) { $covered = $true; break }
+            }
+            if (-not $covered) { $selected.Add($rel) }
+        }
+        if ($selected.Count -eq 0) {
+            Show-MessageBox ("Check at least one file or folder to restore.", "Nothing Selected") | Out-Null; return
+        }
+
+        $useOrig = $chkOrig.Checked
+        $destRoot = $txtDest.Text.Trim()
+        if (-not $useOrig -and [string]::IsNullOrWhiteSpace($destRoot)) {
+            Show-MessageBox ("Choose a destination folder or tick 'Restore to original location'.", "No Destination") | Out-Null; return
+        }
+        $policy = "Ask"
+        if ($cmbConflict.SelectedIndex -eq 1) { $policy = "Overwrite" }
+        elseif ($cmbConflict.SelectedIndex -eq 2) { $policy = "Skip" }
+        elseif ($cmbConflict.SelectedIndex -eq 3) { $policy = "KeepBoth" }
+        $verify = $chkVerify.Checked
+
+        $mapFile = Join-Path $root "_backup_sources.json"
+        if (-not (Test-Path -LiteralPath $mapFile)) { $mapFile = Join-Path $currentDir "_backup_sources.json" }
+        $sourceMap = Get-BackupSourceMap -MetadataPath $mapFile
+
+        $restored = 0; $skipped = 0; $failed = 0; $verified = 0; $aborted = $false
+        $startRestore = Get-Date
+        $lblLog.Clear()
+        $lblLog.AppendText("Restoring from: $($snapList[$idx].Label)`r`n")
+
+        $tasks = New-Object System.Collections.Generic.List[PSCustomObject]
+        $rootNorm = $root.TrimEnd('\')
+        foreach ($rel in $selected) {
+            $srcItem = Join-Path $root $rel
+            if (-not (Test-Path -LiteralPath $srcItem)) {
+                $lblLog.AppendText("MISSING in restore point: $rel`r`n"); $failed++; continue
+            }
+            if (Test-Path -LiteralPath $srcItem -PathType Container) {
+                $files = @(Get-ChildItem -LiteralPath $srcItem -Recurse -File -Force -ErrorAction SilentlyContinue |
+                           Where-Object { -not (Test-IsVaultMetadataName $_.Name) })
+                if ($files.Count -eq 0) {
+                    $targetDir = $null
+                    if ($useOrig) { $targetDir = Resolve-OriginalRestorePath -RelativePath $rel -SourceMap $sourceMap }
+                    else { $targetDir = Join-Path $destRoot $rel }
+                    if ($targetDir) {
+                        try {
+                            if (-not (Test-Path -LiteralPath $targetDir)) { New-Item -ItemType Directory -Path $targetDir -Force | Out-Null }
+                            $lblLog.AppendText("Created folder: $targetDir`r`n"); $restored++
+                        } catch { $lblLog.AppendText("FAIL folder: $targetDir — $_`r`n"); $failed++ }
+                    } else { $lblLog.AppendText("FAIL (no stored original path): $rel`r`n"); $failed++ }
+                    continue
                 }
-                $lblLog.AppendText("Restored: $(Split-Path $src -Leaf)`n")
-                $restoredCount++
-            } catch {
-                $lblLog.AppendText("FAIL: $(Split-Path $src -Leaf) — $_`n")
+                foreach ($f in $files) {
+                    $fileRel = $f.FullName.Substring($rootNorm.Length + 1)
+                    $tasks.Add([PSCustomObject]@{ Rel = $fileRel; Source = $f.FullName }) | Out-Null
+                }
+            } else {
+                $tasks.Add([PSCustomObject]@{ Rel = $rel; Source = $srcItem }) | Out-Null
             }
         }
-        $lblLog.AppendText("Done — $restoredCount item(s) restored.`n")
-        Write-Log "Restore complete — $restoredCount item(s) restored." "OK"
+
+        # Hash manifest for the selected restore point (used for post-restore verification)
+        $pointManifest = Get-BackupPointManifest -PointPath $root
+
+        foreach ($t in $tasks) {
+            if ($aborted) { break }
+            $target = $null
+            if ($useOrig) {
+                $target = Resolve-OriginalRestorePath -RelativePath $t.Rel -SourceMap $sourceMap
+                if (-not $target) {
+                    $lblLog.AppendText("FAIL (no stored original path): $($t.Rel)`r`n")
+                    $failed++
+                    continue
+                }
+            } else {
+                $target = Join-Path $destRoot ([string]$t.Rel)
+            }
+
+            if (Test-Path -LiteralPath $target -PathType Container) {
+                $lblLog.AppendText("SKIP (target is a folder): $target`r`n"); $skipped++; continue
+            }
+            if (Test-Path -LiteralPath $target) {
+                $action = $null
+                if ($policy -eq 'Overwrite') { $action = 'Overwrite' }
+                elseif ($policy -eq 'Skip') { $action = 'Skip' }
+                elseif ($policy -eq 'KeepBoth') { $action = 'KeepBoth' }
+                else {
+                    $ans = Show-MessageBox (
+                        "Destination already exists:`n$target`n`nYes = Overwrite   No = Skip   Cancel = Abort restore",
+                        "Restore Conflict",
+                        [System.Windows.Forms.MessageBoxButtons]::YesNoCancel,
+                        [System.Windows.Forms.MessageBoxIcon]::Warning)
+                    if ($ans -eq [System.Windows.Forms.DialogResult]::Cancel) { $aborted = $true; $action = 'Abort' }
+                    elseif ($ans -eq [System.Windows.Forms.DialogResult]::No) { $action = 'Skip' }
+                    else { $action = 'Overwrite' }
+                }
+                if ($action -eq 'Abort') {
+                    $lblLog.AppendText("ABORTED by user at: $target`r`n"); break
+                }
+                if ($action -eq 'Skip') {
+                    $lblLog.AppendText("Skipped (exists): $target`r`n"); $skipped++; continue
+                }
+                if ($action -eq 'KeepBoth') {
+                    $target = Get-NonConflictingPath -Path $target
+                } else {
+                    try {
+                        $existing = Get-Item -LiteralPath $target -Force
+                        if ($existing.IsReadOnly) { $existing.IsReadOnly = $false }
+                    } catch { }
+                }
+            }
+            try {
+                $parent = Split-Path -Parent $target
+                if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Path $parent -Force | Out-Null }
+                Copy-Item -LiteralPath $t.Source -Destination $target -Force -ErrorAction Stop
+                $restored++
+                if ($verify) {
+                    $ok = $false
+                    if ($pointManifest.ContainsKey([string]$t.Rel)) {
+                        try {
+                            $got = (Get-FileHash -LiteralPath $target -Algorithm SHA256).Hash
+                            $ok = ($got -eq [string]$pointManifest[[string]$t.Rel])
+                        } catch { $ok = $false }
+                    } else {
+                        $ok = Test-RestoredFile -SourcePath $t.Source -DestinationPath $target
+                    }
+                    if ($ok) {
+                        $verified++
+                        $lblLog.AppendText("Restored + verified (SHA-256): $target`r`n")
+                    } else {
+                        $failed++
+                        $lblLog.AppendText("FAIL verify (SHA-256 mismatch): $target`r`n")
+                    }
+                } else {
+                    $lblLog.AppendText("Restored: $target`r`n")
+                }
+            } catch {
+                $failed++
+                $lblLog.AppendText("FAIL: $target — $_`r`n")
+            }
+            [System.Windows.Forms.Application]::DoEvents()
+        }
+
+        $dur = [int][Math]::Round(((Get-Date) - $startRestore).TotalSeconds)
+        $verifyText = if ($verify) { ", verified $verified" } else { "" }
+        $summary = "Restored $restored, skipped $skipped, failed $failed$verifyText (${dur}s)"
+        $lblRestoreSummary.Text = $summary
+        $lblLog.AppendText("Done — $summary`r`n")
+        Write-Log "Restore complete — $summary" $(if ($failed -gt 0) { "WARN" } else { "OK" })
+        $status = if ($failed -gt 0) { "RESTORE-WARN" } else { "RESTORE" }
+        $destLabel = if ($useOrig) { "Original locations" } else { $destRoot }
+        try {
+            Add-BackupHistory -Status $status -Dest $destLabel -FileCount $restored -Duration "${dur}s" -Details $summary
+            if ($script:lvHistory) { Update-HistoryList }
+        } catch { }
+        $resIcon = if ($failed -gt 0) { [System.Windows.Forms.MessageBoxIcon]::Warning } else { [System.Windows.Forms.MessageBoxIcon]::Information }
+        Show-MessageBox ("Restore finished.`n`n$summary", "Restore Complete",
+            [System.Windows.Forms.MessageBoxButtons]::OK, $resIcon) | Out-Null
     })
+
+    $cmbSnap.Add_SelectedIndexChanged({ & $loadTree $true })
+    $txtSearch.Add_TextChanged({ & $loadTree $false })
+    $cmbSnap.SelectedIndex = 0
+    & $loadTree $false
+
     $dlg.ShowDialog() | Out-Null
+    if ($picPreview.Image) { try { $picPreview.Image.Dispose() } catch { } }
+    $dlg.Dispose()
 }
 
 # ─── VAULT HEALTH CHECK ───────────────────────────────────────────────────────
@@ -2313,11 +5228,51 @@ function New-BackupReport {
     param([string]$SaveTo)
     $history = Get-BackupHistory
     $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { "N/A" }
+    if ($vhdPath -eq "N/A" -and $script:txtVhdPath) {
+        $tv = $script:txtVhdPath.Text.Trim()
+        if (-not [string]::IsNullOrWhiteSpace($tv)) { $vhdPath = $tv }
+    }
     $task    = Get-BackupTaskStatus
+    $selVaultId   = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultId)) { [string]$script:SelectedVaultId } else { 'primary' }
+    $selVaultName = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { [string]$script:SelectedVaultName } else { 'Main Vault' }
+    $enc = { param($v) [System.Net.WebUtility]::HtmlEncode([string]$v) }
+    $encSelName = & $enc $selVaultName
+    $encSelId = & $enc $selVaultId
+    $encVhdPath = & $enc $vhdPath
+    $encProfile = & $enc $script:CurrentProfile
+    $vaultRowsHtml = ''
+    try {
+        $vaultStatuses = @(Get-ProfileVaultStatuses)
+        if ($vaultStatuses.Count -gt 0) {
+            $rowParts = foreach ($st in $vaultStatuses) {
+                $mark = if ([string]$st.Id -eq $selVaultId) { ' *' } else { '' }
+                $sName = & $enc ([string]$st.Name + $mark)
+                $sPath = & $enc $st.VhdPath
+                $sMount = & $enc $st.MountLetter
+                $sStatus = & $enc $st.Status
+                $sLast = & $enc $st.LastBackup
+                $sSize = & $enc ("{0} GB" -f $st.SizeGB)
+                "<tr><td>$sName</td><td style='font-size:11px'>$sPath</td><td>$sMount</td><td>$sStatus</td><td>$sLast</td><td>$sSize</td></tr>"
+            }
+            $vaultRowsHtml = ($rowParts -join "`n")
+        } else {
+            $vaultRowsHtml = "<tr><td colspan='6'>No vaults configured</td></tr>"
+        }
+    } catch {
+        $vaultRowsHtml = "<tr><td colspan='6'>Vault status unavailable</td></tr>"
+    }
     $rows = ($history | ForEach-Object {
-        $clr = if ($_.Status -eq "OK") { "#00d278" } else { "#ff5064" }
-        "<tr><td>$($_.Date)</td><td style='color:$clr'>$($_.Status)</td><td>$($_.Files)</td><td>$($_.Duration)</td><td style='font-size:11px'>$($_.Dest)</td></tr>"
+        $clr = if ("$($_.Status)" -match 'FAIL|ERR|ABORT|WARN|ALERT') { "#ff5064" } else { "#00d278" }
+        $props = $_.PSObject.Properties
+        $det = if ($props.Match('Details').Count -gt 0) { [string]$_.Details } else { "" }
+        "<tr><td>$($_.Date)</td><td style='color:$clr'>$($_.Status)</td><td>$($_.Files)</td><td>$($_.Duration)</td><td style='font-size:11px'>$($_.Dest)</td><td style='font-size:11px'>$det</td></tr>"
     }) -join "`n"
+    $lastVerify = @($history | Where-Object { "$($_.Status)" -like 'VERIFY*' } | Select-Object -First 1)
+    $lastDrill  = @($history | Where-Object { "$($_.Status)" -like 'DRILL*' }  | Select-Object -First 1)
+    $lastAlert  = @($history | Where-Object { "$($_.Status)" -eq 'ALERT' } | Select-Object -First 1)
+    $vSummary = if ($lastVerify.Count -gt 0) { "$($lastVerify[0].Status) — $($lastVerify[0].Date)" } else { "Not yet verified" }
+    $dSummary = if ($lastDrill.Count -gt 0)  { "$($lastDrill[0].Status) — $($lastDrill[0].Date)" } else { "No restore drill yet" }
+    $aSummary = if ($lastAlert.Count -gt 0)  { "$($lastAlert[0].Dest) — $($lastAlert[0].Date)" } else { "No ransomware monitor alerts" }
 
     $html = @"
 <!DOCTYPE html><html><head><meta charset="UTF-8">
@@ -2332,10 +5287,13 @@ td{padding:7px 10px;border-bottom:1px solid #2d3450;font-size:12px}
 </style></head><body>
 <h1>SecureVault Backup Report</h1>
 <span class='badge'>Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm')</span>
-<span class='badge'>Vault: $vhdPath</span>
+<span class='badge'>Vault: $encSelName ($encSelId)</span>
+<span class='badge'>Vault file: $encVhdPath</span>
+<span class='badge'>Profile: $encProfile</span>
 <span class='badge'>Schedule: $task</span>
+<span class='badge'>Complex To Easy — Aarif Rashid</span>
 <h2>Backup History (last 25 runs)</h2>
-<table><tr><th>Date/Time</th><th>Status</th><th>Files</th><th>Duration</th><th>Destination</th></tr>
+<table><tr><th>Date/Time</th><th>Status</th><th>Files</th><th>Duration</th><th>Destination</th><th>Details</th></tr>
 $rows
 </table>
 <h2>Protection Layers</h2>
@@ -2347,6 +5305,15 @@ $rows
 <tr><td>Secondary Copy</td><td>See config</td></tr>
 <tr><td>VHD Integrity Hash</td><td class='ok'>Active</td></tr>
 <tr><td>Canary Files</td><td class='ok'>Active</td></tr>
+<tr><td>Continuous ransomware monitor</td><td>Canary watch + burst detection</td></tr>
+<tr><td>Last monitor alert</td><td>$aSummary</td></tr>
+<tr><td>Manifest hash chain</td><td>Chained history (use Verify Vault)</td></tr>
+<tr><td>Last verification</td><td>$vSummary</td></tr>
+<tr><td>Last restore drill</td><td>$dSummary</td></tr>
+</table>
+<h2>Profile Vaults ($encProfile)</h2>
+<table><tr><th>Name</th><th>VHD Path</th><th>Mount Letter</th><th>Status</th><th>Last Backup</th><th>Size</th></tr>
+$vaultRowsHtml
 </table>
 </body></html>
 "@
@@ -2418,17 +5385,25 @@ function Set-ProfileContext {
     $script:CurrentProfile = $NewProfile
     if ($NewProfile -eq "Default") {
         $script:ConfigPath = Join-Path $baseDir "config.json"
-        $script:PwdFile    = Join-Path $baseDir "vaultpwd.dat"
     } else {
         $safeCfg = $NewProfile -replace '[^A-Za-z0-9_\-]', '_'
-        $safePwd = $NewProfile -replace '[^A-Za-z0-9_]', '_'
         $script:ConfigPath = Join-Path $baseDir "config_$safeCfg.json"
-        $script:PwdFile    = Join-Path $baseDir "vaultpwd_$safePwd.dat"
     }
+    $script:ProfileVaults = @()
+    $script:SelectedVaultId = "primary"
+    $script:SelectedVaultName = "Main Vault"
+    $script:LegacyVaultConfig = $false
+    Update-VaultStoragePaths
 }
 
 # Reset all profile-scoped fields to their fresh-start defaults.
 function Reset-ProfileFields {
+    $script:ProfileVaults          = @()
+    $script:SelectedVaultId        = "primary"
+    $script:SelectedVaultName      = "Main Vault"
+    $script:LegacyVaultConfig      = $false
+    $script:VaultVhdPath           = $null
+    Update-VaultStoragePaths
     $script:txtVhdPath.Text        = ""
     $script:txtSize.Text           = "5120"
     $script:cmbLetter.SelectedIndex = 0
@@ -2450,14 +5425,30 @@ function Reset-ProfileFields {
         $script:txtSourceExclude.Enabled = $false
     }
     $script:chkIncremental.Checked = $true
+    if ($script:chkVerifyAfter) { $script:chkVerifyAfter.Checked = $false }
     $script:txtExclude.Text        = '*.tmp  *.log  ~$*  Thumbs.db'
     $script:txtWebhook.Text        = ""
     $script:chkWorm.Checked        = $false
+    $script:SuppressMonitorEvents  = $true
+    try {
+        if ($script:chkMonitor) { $script:chkMonitor.Checked = $true }
+        if ($script:chkMonitorDefender) { $script:chkMonitorDefender.Checked = $false }
+        if ($script:chkMonitorProcessPolicy) { $script:chkMonitorProcessPolicy.Checked = $false }
+        if ($script:txtMonitorAllowed) {
+            $script:txtMonitorAllowed.Text = 'explorer.exe, powershell.exe, pwsh.exe'
+            $script:txtMonitorAllowed.Enabled = $false
+        }
+        $script:MonitorBurstThreshold = 20
+        $script:MonitorBurstWindowSeconds = 10
+    } finally {
+        $script:SuppressMonitorEvents = $false
+    }
     $script:numKeep.Value          = 5
     $script:txtPreScript.Text      = ""
     $script:txtPostScript.Text     = ""
     $script:txtPassword.Text       = ""
     $script:txtPassword2.Text      = ""
+    Update-VaultSelector
     $script:rdoNew.Checked         = $true
     Update-VaultMode
 }
@@ -2501,28 +5492,99 @@ function Unregister-UsbWatcher {
 }
 
 # ─── VAULT DASHBOARD ──────────────────────────────────────────────────────────
+function Get-BackupTaskMeta {
+    param($Task)
+    $profileLabel = 'Default'
+    $vaultLabel = ''
+    $vaultId = ''
+    try {
+        $desc = ''
+        if ($Task -and (($Task.PSObject.Properties.Match('Description')).Count -gt 0)) {
+            $desc = [string]$Task.Description
+        }
+        if ($desc -match '^SecureVault profile:\s*(.+?)\s*\|\s*vault:\s*(.+?)\s*\|\s*id:\s*([^\s|]+)\s*$') {
+            $profileLabel = $Matches[1].Trim()
+            $vaultLabel = $Matches[2].Trim()
+            $vaultId = $Matches[3].Trim()
+        } elseif ($desc -match '^SecureVault profile:\s*(.+)$') {
+            $profileLabel = $Matches[1].Trim()
+        }
+    } catch { }
+    $hasExplicitVault = -not [string]::IsNullOrWhiteSpace($vaultId)
+    if (-not $hasExplicitVault) { $vaultId = 'primary' }
+    if ($profileLabel -ieq [string]$script:CurrentProfile) {
+        if ($hasExplicitVault) { $vaultLabel = '' }
+        $ve = Find-VaultEntry -Id $vaultId
+        if ($ve) {
+            $vaultLabel = [string](Get-VaultEntryField $ve 'Name' $vaultLabel)
+        } elseif (-not $hasExplicitVault) {
+            $pvVar = Get-Variable -Name ProfileVaults -Scope Script -ErrorAction SilentlyContinue
+            $profVaults = @()
+            if ($pvVar -and $null -ne $pvVar.Value) { $profVaults = @($pvVar.Value) }
+            if ($profVaults.Count -eq 1) {
+                $vaultLabel = [string](Get-VaultEntryField $profVaults[0] 'Name' 'Main Vault')
+            }
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($vaultLabel)) {
+        $vaultLabel = if ($hasExplicitVault) { 'Unknown vault' } else { 'Main Vault' }
+    }
+    return [PSCustomObject]@{
+        Profile          = $profileLabel
+        VaultId          = $vaultId
+        VaultName        = $vaultLabel
+        HasExplicitVault = $hasExplicitVault
+    }
+}
+
 function Update-Dashboard {
     if (-not $script:lblDashboard) { return }
     try {
-        $vhdPath = $script:txtVhdPath.Text.Trim()
-        if ([string]::IsNullOrWhiteSpace($vhdPath) -or -not (Test-Path $vhdPath)) {
-            $script:lblDashboard.Text = "Vault: Not configured"; return
+        $selId = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultId)) { [string]$script:SelectedVaultId } else { 'primary' }
+        $selName = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { [string]$script:SelectedVaultName } else { 'Main Vault' }
+        $statuses = @()
+        try { $statuses = @(Get-ProfileVaultStatuses) } catch { $statuses = @() }
+        $selIdx = 0
+        for ($i = 0; $i -lt $statuses.Count; $i++) {
+            if ([string]$statuses[$i].Id -eq $selId) { $selIdx = $i; $selName = [string]$statuses[$i].Name; break }
         }
-        $vhdSize = [Math]::Round((Get-Item $vhdPath).Length / 1GB, 2)
+        $vaultCount = [Math]::Max($statuses.Count, 1)
+        $tipLines = New-Object System.Collections.Generic.List[string]
+        [void]$tipLines.Add("Profile: $($script:CurrentProfile) ? $vaultCount vault(s)")
+        foreach ($st in $statuses) {
+            [void]$tipLines.Add("$($st.Name) [$($st.Id)] ? $($st.Status) ? mount $($st.MountLetter): ? $($st.VhdPath)")
+        }
+        $tipVar = Get-Variable -Name dashboardTip -Scope Script -ErrorAction SilentlyContinue
+        if ($tipVar -and $tipVar.Value) { $tipVar.Value.SetToolTip($script:lblDashboard, ($tipLines -join "`n")) }
+
+        $prefix = "Vault: $selName ($($selIdx + 1)/$vaultCount)"
+        $vhdPath = $script:txtVhdPath.Text.Trim()
+        if ([string]::IsNullOrWhiteSpace($vhdPath) -or -not (Test-Path -LiteralPath $vhdPath)) {
+            $stateTxt = if ([string]::IsNullOrWhiteSpace($vhdPath)) { "Not configured" } else { "VHD missing" }
+            $script:lblDashboard.Text = "$prefix  |  Status: $stateTxt"
+            return
+        }
+        $vhdSize = [Math]::Round((Get-Item -LiteralPath $vhdPath).Length / 1GB, 2)
         $lastH = Get-BackupHistory | Select-Object -First 1
         $lastStr = if ($lastH -and $lastH.PSObject.Properties.Match('Date').Count) { "$($lastH.Date)" } else { "Never" }
         $allTasks = @(Get-AllBackupTasks)
+        $myTasks = @($allTasks | Where-Object {
+            $m = Get-BackupTaskMeta -Task $_
+            ($m.Profile -ieq [string]$script:CurrentProfile) -and ($m.VaultId -eq $selId)
+        })
         $nextRun = "Not scheduled"
-        if ($allTasks.Count -gt 0) {
-            $nextRun = "$($allTasks.Count) schedule(s)"
-            $earliest = $allTasks | ForEach-Object {
+        if ($myTasks.Count -gt 0) {
+            $nextRun = "$($myTasks.Count) schedule(s)"
+            $earliest = $myTasks | ForEach-Object {
                 $i = Get-ScheduledTaskInfo -TaskName $_.TaskName -ErrorAction SilentlyContinue
                 if ($i -and $i.NextRunTime -gt [DateTime]::MinValue) { $i.NextRunTime }
             } | Sort-Object | Select-Object -First 1
-            if ($earliest) { $nextRun = "Next: $($earliest.ToString('MM/dd HH:mm'))  ($($allTasks.Count) schedules)" }
+            if ($earliest) { $nextRun = "Next: $($earliest.ToString('MM/dd HH:mm'))  ($($myTasks.Count) schedules)" }
+        } elseif ($allTasks.Count -gt 0) {
+            $nextRun = "Not scheduled for this vault"
         }
         $status = if ($script:VaultMountLetter) { "OPEN ($($script:VaultMountLetter):\)" } else { "LOCKED (offline)" }
-        $script:lblDashboard.Text = "VHD: ${vhdSize} GB  |  Status: $status  |  Last backup: $lastStr  |  Next: $nextRun"
+        $script:lblDashboard.Text = "$prefix  |  VHD: ${vhdSize} GB  |  Status: $status  |  Last backup: $lastStr  |  Next: $nextRun"
     } catch {
         $script:lblDashboard.Text = "Dashboard update error"
     }
@@ -2551,10 +5613,40 @@ function Register-BackupTask {
     $n        = $maxN + 1
     $taskName = "$($script:TaskName)_$n"
     $profileArg = if ([string]::IsNullOrWhiteSpace($script:CurrentProfile)) { "Default" } else { $script:CurrentProfile }
+    $pvVar = Get-Variable -Name ProfileVaults -Scope Script -ErrorAction SilentlyContinue
+    $profileVaults = @()
+    if ($pvVar -and $null -ne $pvVar.Value) { $profileVaults = @($pvVar.Value) }
+    $selId = 'primary'
+    $sv = Get-Variable -Name SelectedVaultId -Scope Script -ErrorAction SilentlyContinue
+    if ($sv -and -not [string]::IsNullOrWhiteSpace([string]$sv.Value)) { $selId = [string]$sv.Value }
+    $selName = 'Main Vault'
+    $sn = Get-Variable -Name SelectedVaultName -Scope Script -ErrorAction SilentlyContinue
+    if ($sn -and -not [string]::IsNullOrWhiteSpace([string]$sn.Value)) { $selName = [string]$sn.Value }
+    foreach ($vv in $profileVaults) {
+        $vid = ''
+        $vnm = ''
+        if ($vv -is [System.Collections.IDictionary]) {
+            if ($vv.Contains('Id')) { $vid = [string]$vv['Id'] }
+            if ($vv.Contains('Name')) { $vnm = [string]$vv['Name'] }
+        } else {
+            if (($vv.PSObject.Properties.Match('Id')).Count -gt 0) { $vid = [string]$vv.Id }
+            if (($vv.PSObject.Properties.Match('Name')).Count -gt 0) { $vnm = [string]$vv.Name }
+        }
+        if ($vid -eq $selId -and -not [string]::IsNullOrWhiteSpace($vnm)) { $selName = $vnm; break }
+    }
+    $includeVaultArgs = (($profileVaults.Count -gt 1) -or ($selId -ne 'primary'))
+    $descArg = "SecureVault profile: $profileArg"
+    $argText = "-ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File `"$scriptPath`" -AutoBackup -ProfileName `"$profileArg`""
+    # Legacy/single-vault primary schedules keep the exact old task identity.
+    # Once a profile has multiple vaults or a non-primary vault is selected,
+    # pin the task to that vault by stable id (rename-safe) and name.
+    if ($includeVaultArgs) {
+        $argText += " -VaultName `"$selName`" -VaultId `"$selId`""
+        $descArg += " | vault: $selName | id: $selId"
+    }
 
-    # The scheduled task remembers which profile it belongs to
-    $action   = New-ScheduledTaskAction -Execute "powershell.exe" `
-                    -Argument "-ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File `"$scriptPath`" -AutoBackup -ProfileName `"$profileArg`""
+    # The scheduled task remembers which profile/vault it belongs to
+    $action   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argText
     $trigger  = New-ScheduledTaskTrigger -Daily -DaysInterval $IntervalDays -At $RunTime
     $settings = New-ScheduledTaskSettingsSet `
                     -StartWhenAvailable `
@@ -2566,7 +5658,7 @@ function Register-BackupTask {
 
     Register-ScheduledTask -TaskName $taskName `
         -Action $action -Trigger $trigger -Settings $settings `
-        -Description "SecureVault profile: $profileArg" `
+        -Description $descArg `
         -Principal $principal | Out-Null
 
     Write-Log "Schedule '$taskName' created for profile '$profileArg' — every $IntervalDays day(s) at $RunTime." "OK"
@@ -2624,14 +5716,57 @@ function Update-ScheduleList {
                 default { "Every $days days" }
             }
 
-            # Profile name is stored in the task description at creation time
+            # Profile (and optional vault/id) are stored in the task description
             $profileLabel = 'Default'
+            $vaultLabel = ''
+            $vaultId = ''
             try {
-                if (($task.PSObject.Properties.Match('Description')).Count -gt 0 -and
-                    "$($task.Description)" -match '^SecureVault profile:\s*(.+)$') {
+                $taskDesc = ''
+                if (($task.PSObject.Properties.Match('Description')).Count -gt 0) { $taskDesc = [string]$task.Description }
+                if ($taskDesc -match '^SecureVault profile:\s*(.+?)\s*\|\s*vault:\s*(.+?)\s*\|\s*id:\s*([^\s|]+)\s*$') {
+                    $profileLabel = $Matches[1].Trim()
+                    $vaultLabel = $Matches[2].Trim()
+                    $vaultId = $Matches[3].Trim()
+                } elseif ($taskDesc -match '^SecureVault profile:\s*(.+)$') {
                     $profileLabel = $Matches[1].Trim()
                 }
             } catch { }
+            $hasExplicitVault = -not [string]::IsNullOrWhiteSpace($vaultId)
+            if (-not $hasExplicitVault) { $vaultId = 'primary' }
+            $pvVar = Get-Variable -Name ProfileVaults -Scope Script -ErrorAction SilentlyContinue
+            $profVaults = @()
+            if ($pvVar -and $null -ne $pvVar.Value) { $profVaults = @($pvVar.Value) }
+            if ($profileLabel -ieq [string]$script:CurrentProfile) {
+                if ($hasExplicitVault) { $vaultLabel = '' }
+                foreach ($vv in $profVaults) {
+                    $vid = ''
+                    $vnm = ''
+                    if ($vv -is [System.Collections.IDictionary]) {
+                        if ($vv.Contains('Id')) { $vid = [string]$vv['Id'] }
+                        if ($vv.Contains('Name')) { $vnm = [string]$vv['Name'] }
+                    } else {
+                        if (($vv.PSObject.Properties.Match('Id')).Count -gt 0) { $vid = [string]$vv.Id }
+                        if (($vv.PSObject.Properties.Match('Name')).Count -gt 0) { $vnm = [string]$vv.Name }
+                    }
+                    if ($vid -eq $vaultId -and -not [string]::IsNullOrWhiteSpace($vnm)) { $vaultLabel = $vnm; break }
+                }
+                if ([string]::IsNullOrWhiteSpace($vaultLabel) -and -not $hasExplicitVault -and $profVaults.Count -eq 1) {
+                    $vv = $profVaults[0]
+                    if ($vv -is [System.Collections.IDictionary]) {
+                        if ($vv.Contains('Name')) { $vaultLabel = [string]$vv['Name'] }
+                    } elseif (($vv.PSObject.Properties.Match('Name')).Count -gt 0) {
+                        $vaultLabel = [string]$vv.Name
+                    }
+                }
+            }
+            if ([string]::IsNullOrWhiteSpace($vaultLabel)) {
+                $vaultLabel = if ($hasExplicitVault) { 'Unknown vault' } else { 'Main Vault' }
+            }
+
+            $hasVaultCol = $false
+            foreach ($col in $script:lvSchedules.Columns) {
+                if ([string]$col.Text -eq 'Vault') { $hasVaultCol = $true; break }
+            }
 
             $next  = if ($info -and $info.NextRunTime -gt [DateTime]::MinValue) {
                          $info.NextRunTime.ToString('MM/dd HH:mm') } else { '—' }
@@ -2640,6 +5775,7 @@ function Update-ScheduleList {
 
             $item  = New-Object System.Windows.Forms.ListViewItem($intStr)
             $item.SubItems.Add($profileLabel)    | Out-Null
+            if ($hasVaultCol) { $item.SubItems.Add($vaultLabel) | Out-Null }
             $item.SubItems.Add($time)            | Out-Null
             $item.SubItems.Add($next)            | Out-Null
             $item.SubItems.Add($last)            | Out-Null
@@ -2831,6 +5967,8 @@ $pnlHeader.Controls.Add($lblSub)
 # Dashboard line
 $script:lblDashboard = New-Label "Vault: Not configured" 22 64 680 18 $clrOrange 7.5
 $pnlHeader.Controls.Add($script:lblDashboard)
+$script:dashboardTip = New-Object System.Windows.Forms.ToolTip
+$script:dashboardTip.SetToolTip($script:lblDashboard, "Selected vault status")
 
 # Profile selector
 $pnlHeader.Controls.Add((New-Label "Profile:" 612 11 50 16 $clrMuted 7.5))
@@ -2870,7 +6008,28 @@ $pnlVault.Size      = New-Object System.Drawing.Size(790, 195)
 $pnlVault.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlVault)
 
-$pnlVault.Controls.Add((New-Label "① VAULT SETTINGS" 12 6 300 22 $clrAccent 10 Bold))
+$pnlVault.Controls.Add((New-Label "① VAULT SETTINGS" 12 6 270 22 $clrAccent 10 Bold))
+
+# ADV-04: vault selector and create/rename/remove actions for this profile
+$pnlVault.Controls.Add((New-Label "Vault:" 300 6 42 18 $clrMuted 8))
+$script:cmbVault = New-Object System.Windows.Forms.ComboBox
+$script:cmbVault.Location      = New-Object System.Drawing.Point(344, 3)
+$script:cmbVault.Size          = New-Object System.Drawing.Size(194, 22)
+$script:cmbVault.BackColor     = $clrInput
+$script:cmbVault.ForeColor     = $clrText
+$script:cmbVault.FlatStyle     = "Flat"
+$script:cmbVault.DropDownStyle = "DropDownList"
+$script:cmbVault.Font          = New-Object System.Drawing.Font("Segoe UI", 8)
+Enable-DarkCombo $script:cmbVault
+$script:cmbVault.Items.Add("Main Vault") | Out-Null
+$script:cmbVault.SelectedIndex = 0
+$pnlVault.Controls.Add($script:cmbVault)
+$btnNewVault    = New-Btn "+"      544 3 26 22 $clrAccent  $clrBg
+$btnRenameVault = New-Btn "Rename" 574 3 66 22 $clrBorder  $clrText
+$btnRemoveVault = New-Btn "Remove" 644 3 68 22 $clrBorder  $clrAccent2
+$pnlVault.Controls.Add($btnNewVault)
+$pnlVault.Controls.Add($btnRenameVault)
+$pnlVault.Controls.Add($btnRemoveVault)
 
 # ── Mode selector ─────────────────────────────────────────────────────────────
 $script:rdoNew = New-Object System.Windows.Forms.RadioButton
@@ -2975,6 +6134,94 @@ $btnBrowseVhd.Add_Click({
     }
 })
 
+# ADV-04: vault selection and create/rename/remove actions
+function Test-VaultOperationBlocked {
+    if ($script:VaultMountLetter) { return $true }
+    $bp = Get-Variable -Name BackupInProgress -Scope Script -ErrorAction SilentlyContinue
+    if ($bp -and $bp.Value) { return $true }
+    $lp = Get-Variable -Name LockInProgress -Scope Script -ErrorAction SilentlyContinue
+    if ($lp -and $lp.Value) { return $true }
+    return $false
+}
+
+$script:cmbVault.Add_SelectedIndexChanged({
+    if ($script:SuppressVaultEvents) { return }
+    $selected = [string]$script:cmbVault.SelectedItem
+    if ([string]::IsNullOrWhiteSpace($selected)) { return }
+    if ($selected -ieq [string]$script:SelectedVaultName) { return }
+    if (Test-VaultOperationBlocked) {
+        Show-MessageBox ("Lock and close the vault before switching to another vault.", "Vault In Use") | Out-Null
+        Update-VaultSelector
+        return
+    }
+    $ok = Select-ProfileVault -Name $selected
+    if (-not $ok) { Update-VaultSelector; return }
+    Save-Config
+    Update-VaultRelatedViews
+    Write-Log "Selected vault: $selected ($($script:SelectedVaultId))" "OK"
+})
+
+$btnNewVault.Add_Click({
+    if (Test-VaultOperationBlocked) {
+        Show-MessageBox ("Lock and close the vault before adding a vault.", "Vault In Use") | Out-Null; return
+    }
+    $name = [Microsoft.VisualBasic.Interaction]::InputBox("Enter a name for the new vault:", "New Vault", "")
+    if ([string]::IsNullOrWhiteSpace($name)) { return }
+    $name = $name.Trim()
+    try {
+        $rec = Add-ProfileVaultEntry -Name $name
+        Save-Config
+        Update-VaultRelatedViews
+        Write-Log "Created vault '$name' ($($rec['Id'])) in profile '$($script:CurrentProfile)'." "OK"
+    } catch {
+        Show-MessageBox ("Could not create vault:`n$($_.Exception.Message)", "New Vault") | Out-Null
+    }
+})
+
+$btnRenameVault.Add_Click({
+    if (Test-VaultOperationBlocked) {
+        Show-MessageBox ("Lock and close the vault before renaming it.", "Vault In Use") | Out-Null; return
+    }
+    $current = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { [string]$script:SelectedVaultName } else { "Main Vault" }
+    $name = [Microsoft.VisualBasic.Interaction]::InputBox("Enter a new name for vault '$current':", "Rename Vault", $current)
+    if ([string]::IsNullOrWhiteSpace($name)) { return }
+    $name = $name.Trim()
+    try {
+        $null = Rename-SelectedVaultEntry -NewName $name
+        Save-Config
+        Update-VaultRelatedViews
+        Write-Log "Renamed vault '$current' to '$name' (id $($script:SelectedVaultId))." "OK"
+    } catch {
+        Show-MessageBox ("Could not rename vault:`n$($_.Exception.Message)", "Rename Vault") | Out-Null
+    }
+})
+
+$btnRemoveVault.Add_Click({
+    if (Test-VaultOperationBlocked) {
+        Show-MessageBox ("Lock and close the vault before removing a vault.", "Vault In Use") | Out-Null; return
+    }
+    $vaults = @($script:ProfileVaults)
+    if ($vaults.Count -le 1) {
+        Show-MessageBox ("At least one vault must remain in this profile.", "Cannot Remove") | Out-Null; return
+    }
+    $current = if (-not [string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { [string]$script:SelectedVaultName } else { "Main Vault" }
+    $currentPath = $script:txtVhdPath.Text.Trim()
+    $ans = Show-MessageBox (
+        "Remove vault '$current' from this profile?`n`nVault file: $currentPath`n`nThe vault file, history and other files are NOT deleted ? only the vault entry is removed from this profile.",
+        "Confirm Remove Vault",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+    $oldId = $script:SelectedVaultId
+    $removed = Remove-SelectedVaultEntry
+    if (-not $removed) {
+        Show-MessageBox ("Could not remove the selected vault.", "Remove Vault") | Out-Null; return
+    }
+    Save-Config
+    Update-VaultRelatedViews
+    Write-Log "Removed vault '$current' ($oldId) from profile '$($script:CurrentProfile)' (files kept)." "OK"
+})
+
 # ─── Section 2: Encryption ────────────────────────────────────────────────────
 $pnlEnc = New-Object System.Windows.Forms.Panel
 $pnlEnc.Location  = New-Object System.Drawing.Point(10, 210)
@@ -3061,6 +6308,10 @@ $btnRemoveSrc.Add_Click({
         $script:SuppressSourceRuleEvents = $false
     }
     Update-SourceRulesEditor
+    if (Get-Command Restart-RansomwareMonitor -ErrorAction SilentlyContinue) {
+        $monVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
+        if ($monVar -and $monVar.Value) { Restart-RansomwareMonitor }
+    }
 })
 
 # Drag-and-drop support
@@ -3111,6 +6362,12 @@ $script:txtExclude.BorderStyle = "FixedSingle"
 $script:txtExclude.Font        = New-Object System.Drawing.Font("Consolas", 8)
 $script:txtExclude.Text        = "*.tmp  *.log  ~`$*  Thumbs.db"
 $pnlSrc.Controls.Add($script:txtExclude)
+$script:txtExclude.Add_Leave({
+    if (Get-Command Restart-RansomwareMonitor -ErrorAction SilentlyContinue) {
+        $monVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
+        if ($monVar -and $monVar.Value) { Restart-RansomwareMonitor }
+    }
+})
 $pnlSrc.Controls.Add((New-Label "Select a source above to edit its own rules. One rule per line (or spaces/commas): names match at any depth (node_modules, .bin, *.log); relative paths like src\generated target inside each source. Saved per profile." 12 315 766 16 $clrMuted 7.5))
 
 $btnSuggestSize.Add_Click({
@@ -3139,7 +6396,7 @@ $btnSuggestSize.Add_Click({
 # ─── Section 4: Protection Layers ─────────────────────────────────────────────
 $pnlProtect = New-Object System.Windows.Forms.Panel
 $pnlProtect.Location  = New-Object System.Drawing.Point(10, 680)
-$pnlProtect.Size      = New-Object System.Drawing.Size(790, 192)
+$pnlProtect.Size      = New-Object System.Drawing.Size(790, 344)
 $pnlProtect.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlProtect)
 
@@ -3175,6 +6432,39 @@ $pnlProtect.Controls.Add($script:chkWorm)
 
 $btnChangePwd = New-Btn "Change Password" 568 160 210 24 $clrBorder $clrAccent
 $pnlProtect.Controls.Add($btnChangePwd)
+
+# Continuous Ransomware Monitoring (ADV-03)
+$pnlProtect.Controls.Add((New-Label "CONTINUOUS RANSOMWARE MONITOR  — active while SecureVault is running" 12 194 760 20 $clrAccent 9 Bold))
+$script:chkMonitor = New-Check "Enable continuous monitoring (canary watch + mass file change/rename/delete burst detection)" 12 218 760 $true
+$pnlProtect.Controls.Add($script:chkMonitor)
+$script:chkMonitorDefender = New-Check "Trigger Windows Defender quick scan on detection (optional)" 12 242 380 $false
+$pnlProtect.Controls.Add($script:chkMonitorDefender)
+$script:chkMonitorProcessPolicy = New-Check "Allowed-process policy while vault is open (optional)" 12 266 380 $false
+$pnlProtect.Controls.Add($script:chkMonitorProcessPolicy)
+$pnlProtect.Controls.Add((New-Label "Allowed processes (comma-separated names or full paths):" 12 293 330 18 $clrMuted 7.5))
+$script:txtMonitorAllowed = New-Input "explorer.exe, powershell.exe, pwsh.exe" 350 289 420 24
+$script:txtMonitorAllowed.Font = New-Object System.Drawing.Font("Consolas", 7.5)
+$script:txtMonitorAllowed.Enabled = $false
+$pnlProtect.Controls.Add($script:txtMonitorAllowed)
+$script:lblMonitor = New-Label "Monitor: disabled" 12 319 766 16 $clrMuted 7.5
+$pnlProtect.Controls.Add($script:lblMonitor)
+
+$script:chkMonitor.Add_CheckedChanged({
+    if ($script:SuppressMonitorEvents) { return }
+    Update-RansomwareMonitorOptions
+    if ($script:chkMonitor.Checked) {
+        Restart-RansomwareMonitor
+    } else {
+        Stop-RansomwareMonitor
+        Update-RansomwareMonitorOptions
+    }
+})
+$script:chkMonitorDefender.Add_CheckedChanged({ Update-RansomwareMonitorOptions })
+$script:chkMonitorProcessPolicy.Add_CheckedChanged({
+    if ($script:txtMonitorAllowed) { $script:txtMonitorAllowed.Enabled = [bool]$script:chkMonitorProcessPolicy.Checked }
+    Update-RansomwareMonitorOptions
+})
+$script:txtMonitorAllowed.Add_TextChanged({ Update-RansomwareMonitorOptions })
 
 $btnChangePwd.Add_Click({
     if (-not $script:VaultMountLetter) {
@@ -3219,7 +6509,7 @@ $btnCFANow.Add_Click({
 
 # ─── Section 5: Scheduled Auto-Backup (multi-schedule) ───────────────────────
 $pnlSched = New-Object System.Windows.Forms.Panel
-$pnlSched.Location  = New-Object System.Drawing.Point(10, 882)
+$pnlSched.Location  = New-Object System.Drawing.Point(10, 1034)
 $pnlSched.Size      = New-Object System.Drawing.Size(790, 220)
 $pnlSched.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlSched)
@@ -3239,7 +6529,7 @@ $script:lvSchedules.View        = "Details"
 $script:lvSchedules.FullRowSelect = $true
 $script:lvSchedules.GridLines   = $false
 $script:lvSchedules.HeaderStyle = "Nonclickable"
-foreach ($col in @(@("Interval",100),@("Profile",110),@("Time",60),@("Next Run",100),@("Last Run",100),@("State",90))) {
+foreach ($col in @(@("Interval",85),@("Profile",85),@("Vault",130),@("Time",55),@("Next Run",85),@("Last Run",85),@("State",75))) {
     $c = New-Object System.Windows.Forms.ColumnHeader
     $c.Text = $col[0]; $c.Width = $col[1]
     $script:lvSchedules.Columns.Add($c) | Out-Null
@@ -3269,6 +6559,8 @@ $script:numKeep.ForeColor   = $clrText
 $script:numKeep.BorderStyle = "FixedSingle"
 $pnlSched.Controls.Add($script:numKeep)
 $pnlSched.Controls.Add((New-Label "backup copies in vault  (oldest pruned automatically)" 148 166 420 20))
+$script:chkVerifyAfter = New-Check "Verify after backup (SHA-256)" 572 163 200 $false
+$pnlSched.Controls.Add($script:chkVerifyAfter)
 
 $pnlSched.Controls.Add((New-Label "Alert webhook URL  (Slack/Teams/Discord — optional):" 12 192 340 16 $clrMuted 7.5))
 $script:txtWebhook = New-Input "" 350 189 350 22
@@ -3395,7 +6687,7 @@ $btnRefreshSched.Add_Click({ Update-ScheduleList })
 
 # ─── Section 6: Pre/Post Scripts ─────────────────────────────────────────────
 $pnlScripts = New-Object System.Windows.Forms.Panel
-$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1112)
+$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1264)
 $pnlScripts.Size      = New-Object System.Drawing.Size(790, 80)
 $pnlScripts.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlScripts)
@@ -3418,7 +6710,7 @@ $btnBrowsePost.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.
 
 # ─── Section 7: 3-2-1 Backup Status ──────────────────────────────────────────
 $pnl321 = New-Object System.Windows.Forms.Panel
-$pnl321.Location  = New-Object System.Drawing.Point(10, 1202)
+$pnl321.Location  = New-Object System.Drawing.Point(10, 1354)
 $pnl321.Size      = New-Object System.Drawing.Size(790, 90)
 $pnl321.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnl321)
@@ -3447,7 +6739,7 @@ $script:txtSecondary.Add_TextChanged({ Update-321Status })
 
 # ─── Section 8: Action Buttons ────────────────────────────────────────────────
 $pnlActions = New-Object System.Windows.Forms.Panel
-$pnlActions.Location  = New-Object System.Drawing.Point(10, 1302)
+$pnlActions.Location  = New-Object System.Drawing.Point(10, 1454)
 $pnlActions.Size      = New-Object System.Drawing.Size(790, 50)
 $pnlActions.BackColor = $clrBg
 $scrollPanel.Controls.Add($pnlActions)
@@ -3467,19 +6759,25 @@ $pnlActions.Controls.Add($btnOpenOnly)
 $pnlActions.Controls.Add($btnExportKey)
 $pnlActions.Controls.Add($btnRestore)
 
-# Second row: Report + Secure Delete
+# Second row: Report + Secure Delete + Integrity tools
 $btnReport   = New-Btn "HTML Report"    10 42 150 30 $clrBorder $clrText
 $btnSecDel   = New-Btn "Secure Delete" 168 42 150 30 $clrBorder $clrAccent2
+$btnVerify   = New-Btn "Verify Vault"  326 42 130 30 $clrBorder $clrAccent
+$btnDrill    = New-Btn "Restore Drill" 464 42 130 30 $clrBorder $clrAccent
+$btnRepair   = New-Btn "Repair Vault"  602 42 156 30 $clrBorder $clrAccent2
 $pnlActions.Controls.Add($btnReport)
 $pnlActions.Controls.Add($btnSecDel)
+$pnlActions.Controls.Add($btnVerify)
+$pnlActions.Controls.Add($btnDrill)
+$pnlActions.Controls.Add($btnRepair)
 
 # ─── Section 9: Progress Bar ──────────────────────────────────────────────────
-$script:lblProgress = New-Label "Backing up..." 10 1274 400 18 $clrAccent 8
+$script:lblProgress = New-Label "Backing up..." 10 1542 400 18 $clrAccent 8
 $script:lblProgress.Visible = $false
 $scrollPanel.Controls.Add($script:lblProgress)
 
 $script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
-$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1296)
+$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1564)
 $script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 16)
 $script:ProgressBar.Style     = "Continuous"
 $script:ProgressBar.ForeColor = $clrAccent
@@ -3488,10 +6786,10 @@ $script:ProgressBar.Visible   = $false
 $scrollPanel.Controls.Add($script:ProgressBar)
 
 # ─── Section 10: Activity Log ─────────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1322 200 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1592 200 18 $clrMuted 8 Bold))
 
 $script:LogBox = New-Object System.Windows.Forms.RichTextBox
-$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1342)
+$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1612)
 $script:LogBox.Size        = New-Object System.Drawing.Size(786, 110)
 $script:LogBox.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
 $script:LogBox.ForeColor   = $clrAccent
@@ -3502,10 +6800,10 @@ $script:LogBox.ScrollBars  = "Vertical"
 $scrollPanel.Controls.Add($script:LogBox)
 
 # ─── Section 11: Backup History ───────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1464 400 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1734 400 18 $clrMuted 8 Bold))
 
 $script:lvHistory = New-Object System.Windows.Forms.ListView
-$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1484)
+$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1754)
 $script:lvHistory.Size          = New-Object System.Drawing.Size(786, 160)
 $script:lvHistory.BackColor     = $clrInput
 $script:lvHistory.ForeColor     = $clrText
@@ -3537,12 +6835,14 @@ function Update-HistoryList {
         $eFils = if ($props.Match('Files').Count)    { "$($entry.Files)" }    else { '' }
         $eDur  = if ($props.Match('Duration').Count) { "$($entry.Duration)" } else { '' }
         $eDest = if ($props.Match('Dest').Count)     { "$($entry.Dest)" }     else { '' }
+        $eDtl  = if ($props.Match('Details').Count)  { "$($entry.Details)" }  else { '' }
+        if ($eDtl) { $eDest = if ($eDest) { "$eDest — $eDtl" } else { $eDtl } }
         $item  = New-Object System.Windows.Forms.ListViewItem($eDate)
         $item.SubItems.Add($eStat) | Out-Null
         $item.SubItems.Add($eFils) | Out-Null
         $item.SubItems.Add($eDur)  | Out-Null
         $item.SubItems.Add($eDest) | Out-Null
-        $item.ForeColor = if ($eStat -eq "OK") { $clrGreen } else { $clrAccent2 }
+        $item.ForeColor = if ($eStat -match 'FAIL|ERR|ABORT|WARN|ALERT') { $clrAccent2 } else { $clrGreen }
         $script:lvHistory.Items.Add($item) | Out-Null
     }
 }
@@ -3781,15 +7081,25 @@ $btnOpenBack.Add_Click({
         }
 
         $script:lblStatus.Text = "Mounting and backing up..."
-        $drvTest          = "${letter}:\"
+        $drvTest           = "${letter}:\"
         $wasAlreadyMounted = Test-Path $drvTest
+        $wasDiskAttached   = $false
+        if (-not $wasAlreadyMounted) {
+            $wasDiskAttached = ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true)
+        }
 
         if (-not $wasAlreadyMounted) {
-            # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
-            if (-not (Test-VhdHash -VhdPath $vhdPath)) {
+            if ($wasDiskAttached) {
+                # Vault disk is already attached (often BitLocker-locked). The VHD file
+                # is in use by Windows, so the offline hash check cannot read it safely.
+                Write-Log "Vault disk is already attached to Windows — skipping offline hash check (file in use)." "INFO"
+            } elseif (-not (Test-VhdHash -VhdPath $vhdPath)) {
+                # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
                 $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
                 if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             }
+            # Mount-VaultVHD is idempotent: it skips attach/assign when already done
+            # and accepts a locked BitLocker volume that has its drive letter assigned.
             Mount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
         } else {
             Write-Log "Drive ${letter}:\ already mounted — skipping hash check (file in use)." "INFO"
@@ -3864,8 +7174,21 @@ $btnOpenBack.Add_Click({
             "Backup Complete") | Out-Null
     }
     catch {
-        Write-Log "ERROR: $_" "ERR"
-        Show-MessageBox ("Backup error:`n$_", "Error") | Out-Null
+        if ($script:MonitorBackupPaused) {
+            $pauseReason = if ($script:MonitorPauseReason) { $script:MonitorPauseReason } else { [string]$_ }
+            Write-Log "Backup PAUSED/ABORTED by ransomware monitor: $pauseReason" "ERR"
+            $script:lblStatus.Text = "Backup PAUSED - suspicious ransomware activity detected"
+            $script:lblStatus.ForeColor = $clrAccent2
+            Show-MessageBox (
+                "BACKUP PAUSED — ransomware monitor detected suspicious activity:`n`n$pauseReason`n`n" +
+                "The active backup was stopped. Review your source folders, then lock the vault (LOCK VAULT) as soon as practical.",
+                "Ransomware Monitor Alert",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Stop) | Out-Null
+        } else {
+            Write-Log "ERROR: $_" "ERR"
+            Show-MessageBox ("Backup error:`n$_", "Error") | Out-Null
+        }
     }
     finally {
         # Re-arm WORM deny-delete as soon as the backup run ends (if enabled and the vault is still mounted)
@@ -3956,13 +7279,21 @@ $btnOpenOnly.Add_Click({
     try {
         $drvTest           = "${letter}:\"
         $wasAlreadyMounted = Test-Path $drvTest
+        $wasDiskAttached   = $false
+        if (-not $wasAlreadyMounted) {
+            $wasDiskAttached = ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true)
+        }
 
         if (-not $wasAlreadyMounted) {
-            # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
-            if (-not (Test-VhdHash -VhdPath $vhdPath)) {
+            if ($wasDiskAttached) {
+                Write-Log "Vault disk is already attached to Windows — skipping offline hash check (file in use)." "INFO"
+            } elseif (-not (Test-VhdHash -VhdPath $vhdPath)) {
+                # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
                 $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
                 if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             }
+            # Mount-VaultVHD is idempotent: it skips attach/assign when already done
+            # and accepts a locked BitLocker volume that has its drive letter assigned.
             Mount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
         } else {
             Write-Log "Drive ${letter}:\ already mounted — skipping hash check (file in use)." "INFO"
@@ -4037,6 +7368,197 @@ $btnReport.Add_Click({
     }
 })
 
+# ─── VERIFY VAULT INTEGRITY ──────────────────────────────────────────────────
+$btnVerify.Add_Click({
+    if (-not $script:VaultMountLetter) {
+        Show-MessageBox (
+            "Open the vault first (OPEN VAULT button), then click Verify Vault.`n`nVerification compares every file in Backup_Current with its SHA-256 manifest and checks the manifest hash chain.",
+            "Vault Not Open") | Out-Null; return
+    }
+    $drv = $script:VaultMountLetter
+    $script:lblStatus.Text = "Verifying vault integrity..."
+    try {
+        $res = Invoke-VaultVerification -VaultDrive $drv -Origin "Manual"
+        if ($res.Verified) {
+            $script:lblStatus.Text      = "Vault integrity VERIFIED — $($res.Total) files OK"
+            $script:lblStatus.ForeColor = $clrGreen
+            Show-MessageBox (
+                "Vault integrity verification PASSED.`n`nFiles verified: $($res.Total)`nManifest chain: $($res.ChainMessage)`nDuration: $($res.Duration)s",
+                "Integrity Verified",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        } else {
+            $script:lblStatus.Text      = "Vault integrity FAILED — see log or use Repair Vault"
+            $script:lblStatus.ForeColor = $clrAccent2
+            $lines = New-Object System.Collections.Generic.List[string]
+            $lines.Add("Vault integrity verification FAILED.") | Out-Null
+            $lines.Add("") | Out-Null
+            $lines.Add($res.Message) | Out-Null
+            if (@($res.Missing).Count -gt 0)  { $lines.Add("Missing: "  + ((@($res.Missing)  | Select-Object -First 5) -join ", ")) | Out-Null }
+            if (@($res.Modified).Count -gt 0) { $lines.Add("Modified: " + ((@($res.Modified) | Select-Object -First 5) -join ", ")) | Out-Null }
+            if (@($res.Extra).Count -gt 0)    { $lines.Add("Extra: "    + ((@($res.Extra)    | Select-Object -First 5) -join ", ")) | Out-Null }
+            $lines.Add("") | Out-Null
+            $lines.Add("Use Repair Vault to restore the .vhd from the secondary copy or a VSS snapshot, or inspect the vault contents before continuing.") | Out-Null
+            Show-MessageBox (($lines -join "`n"), "Integrity Failed",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+        Update-Dashboard
+    } catch {
+        Write-Log "Integrity verification error: $_" "ERR"
+        $script:lblStatus.Text = "Integrity verification error — see log"
+        Show-MessageBox ("Integrity verification error:`n$_", "Error") | Out-Null
+    }
+})
+
+# ─── GUIDED RESTORE DRILL ────────────────────────────────────────────────────
+$btnDrill.Add_Click({
+    if (-not $script:VaultMountLetter) {
+        Show-MessageBox (
+            "Open the vault first (OPEN VAULT button), then run a Restore Drill.",
+            "Vault Not Open") | Out-Null; return
+    }
+    $ans = Show-MessageBox (
+        "Run a guided restore drill?`n`nSecureVault will restore up to 5 sample files from Backup_Current to a temporary folder, verify each file's SHA-256 hash against the integrity manifest, remove the temporary files, and record the result in backup history.",
+        "Restore Drill",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Question)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $script:lblStatus.Text = "Running restore drill..."
+    try {
+        $res = Start-RestoreDrill -VaultDrive $script:VaultMountLetter -SampleCount 5
+        if ($res.Passed) {
+            $script:lblStatus.Text      = "Restore drill PASSED — $($res.VerifiedCount)/$($res.Checked) files verified"
+            $script:lblStatus.ForeColor = $clrGreen
+            Show-MessageBox (
+                "Restore drill PASSED.`n`n$($res.Details)`nDuration: $($res.Duration)s`n`nBackup files are readable and match the integrity manifest.",
+                "Restore Drill Passed",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        } else {
+            $script:lblStatus.Text      = "Restore drill FAILED — see log"
+            $script:lblStatus.ForeColor = $clrAccent2
+            Show-MessageBox (
+                "Restore drill FAILED.`n`n$($res.Details)`n`nRun Verify Vault for a full integrity check or use Repair Vault if the vault is damaged.",
+                "Restore Drill Failed",
+                [System.Windows.Forms.MessageBoxButtons]::OK,
+                [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+        Update-Dashboard
+    } catch {
+        Write-Log "Restore drill error: $_" "ERR"
+        $script:lblStatus.Text = "Restore drill error — see log"
+        Show-MessageBox ("Restore drill error:`n$_", "Error") | Out-Null
+    }
+})
+
+# ─── REPAIR VAULT FROM SECONDARY COPY / VSS SNAPSHOT ─────────────────────────
+$btnRepair.Add_Click({
+    $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("No vault path specified.", "No Vault") | Out-Null; return
+    }
+    if (-not (Test-Path -LiteralPath $vhdPath)) {
+        Show-MessageBox ("Vault file not found:`n$vhdPath", "Not Found") | Out-Null; return
+    }
+    $letter = if ($script:cmbLetter.SelectedItem) { $script:cmbLetter.SelectedItem.ToString() } else { "" }
+    $isOpen = ($script:VaultMountLetter -ne $null) -or
+              ($letter -and (Test-Path -LiteralPath "${letter}:\")) -or
+              ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true)
+    if ($isOpen) {
+        Show-MessageBox (
+            "The vault is currently open or attached.`n`nClick LOCK VAULT first so the .vhd is offline, then run Repair Vault.",
+            "Vault Open") | Out-Null; return
+    }
+
+    $cands = @(Get-VaultRepairCandidates -VhdPath $vhdPath -SecondaryPath $script:txtSecondary.Text.Trim())
+    if ($cands.Count -eq 0) {
+        Show-MessageBox (
+            "No repair source found.`n`nConfigure a secondary copy path in Section ④ (the vault .vhd copy must exist there) or make sure a VSS snapshot exists, then try again.",
+            "No Repair Source",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null; return
+    }
+
+    $rd = New-Object System.Windows.Forms.Form
+    $rd.Text = "Repair Vault — Choose Source"
+    $rd.ClientSize = New-Object System.Drawing.Size(760, 320)
+    $rd.StartPosition = "CenterScreen"
+    $rd.BackColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $rd.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $rd.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+    $rd.FormBorderStyle = "FixedDialog"
+    $rd.MaximizeBox = $false; $rd.MinimizeBox = $false
+
+    $lblRD = New-Object System.Windows.Forms.Label
+    $lblRD.Text = "Select a backup copy of the vault .vhd to restore from. The damaged file is preserved beside it as *.damaged_<timestamp>."
+    $lblRD.Location = New-Object System.Drawing.Point(12, 12); $lblRD.Size = New-Object System.Drawing.Size(736, 36)
+    $lblRD.ForeColor = [System.Drawing.Color]::FromArgb(110, 120, 155)
+    $rd.Controls.Add($lblRD)
+
+    $lbRD = New-Object System.Windows.Forms.ListBox
+    $lbRD.Location = New-Object System.Drawing.Point(12, 52); $lbRD.Size = New-Object System.Drawing.Size(736, 206)
+    $lbRD.BackColor = [System.Drawing.Color]::FromArgb(25, 29, 45); $lbRD.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $lbRD.Font = New-Object System.Drawing.Font("Consolas", 8)
+    foreach ($c in $cands) {
+        $ts = ""
+        try { $ts = ([datetime]$c.Timestamp).ToString('yyyy-MM-dd HH:mm') } catch { $ts = [string]$c.Timestamp }
+        $mb = [Math]::Round(([double]$c.Size / 1MB), 1)
+        $lbRD.Items.Add("$($c.SourceType)  |  $ts  |  $mb MB  |  $($c.Path)") | Out-Null
+    }
+    $lbRD.SelectedIndex = 0
+    $rd.Controls.Add($lbRD)
+
+    $btnRDOk = New-Object System.Windows.Forms.Button
+    $btnRDOk.Text = "Repair from Selected"; $btnRDOk.Location = New-Object System.Drawing.Point(470, 274); $btnRDOk.Size = New-Object System.Drawing.Size(170, 32)
+    $btnRDOk.BackColor = [System.Drawing.Color]::FromArgb(0, 200, 160); $btnRDOk.ForeColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $btnRDOk.FlatStyle = "Flat"; $btnRDOk.FlatAppearance.BorderSize = 0
+    $btnRDOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $rd.AcceptButton = $btnRDOk; $rd.Controls.Add($btnRDOk)
+
+    $btnRDCx = New-Object System.Windows.Forms.Button
+    $btnRDCx.Text = "Cancel"; $btnRDCx.Location = New-Object System.Drawing.Point(650, 274); $btnRDCx.Size = New-Object System.Drawing.Size(98, 32)
+    $btnRDCx.BackColor = [System.Drawing.Color]::FromArgb(45, 52, 80); $btnRDCx.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $btnRDCx.FlatStyle = "Flat"; $btnRDCx.FlatAppearance.BorderSize = 0
+    $btnRDCx.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $rd.CancelButton = $btnRDCx; $rd.Controls.Add($btnRDCx)
+
+    if ($rd.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) {
+        $rd.Dispose(); return
+    }
+    $selIdx = $lbRD.SelectedIndex
+    $rd.Dispose()
+    if ($selIdx -lt 0 -or $selIdx -ge $cands.Count) { return }
+    $chosen = $cands[$selIdx]
+
+    $confirm = Show-MessageBox (
+        "Repair the vault file from this source?`n`nSource: $($chosen.SourceType)`n$($chosen.Path)`n`nThe current vault file will be copied to *.damaged_<timestamp> first, then replaced by the chosen copy. The vault must be locked and offline (it is).",
+        "Confirm Vault Repair",
+        [System.Windows.Forms.MessageBoxButtons]::YesNo,
+        [System.Windows.Forms.MessageBoxIcon]::Warning)
+    if ($confirm -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $script:lblStatus.Text = "Repairing vault..."
+    $repairRes = Restore-VaultFromCandidate -VhdPath $vhdPath -CandidatePath $chosen.Path
+    if ($repairRes.Success) {
+        $script:lblStatus.Text      = "Vault repaired from $($chosen.SourceType) — open and verify"
+        $script:lblStatus.ForeColor = $clrOrange
+        Update-Dashboard
+        Show-MessageBox (
+            "Vault repaired successfully.`n`n$($repairRes.Message)`n`nNext: open the vault and run Verify Vault / Restore Drill to confirm it is healthy.",
+            "Vault Repaired",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    } else {
+        $script:lblStatus.Text      = "Vault repair failed — see log"
+        $script:lblStatus.ForeColor = $clrAccent2
+        Show-MessageBox ("Repair failed:`n`n$($repairRes.Message)", "Repair Failed",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    }
+})
+
 # ─── SECURE DELETE ───────────────────────────────────────────────────────────
 $btnSecDel.Add_Click({
     $dlg = New-Object System.Windows.Forms.OpenFileDialog
@@ -4091,8 +7613,12 @@ $btnNewProfile.Add_Click({
     # New profile starts from clean defaults (nothing inherited from the old one)
     Reset-ProfileFields
     Save-Config
+    Update-VaultSelector
+    Update-HistoryList
     Update-Dashboard
+    Update-ScheduleList
     Update-321Status
+    Restart-RansomwareMonitor
     Write-Log "Profile '$name' created — configure vault path and sources." "OK"
 })
 
@@ -4103,8 +7629,12 @@ $script:cmbProfile.Add_SelectedIndexChanged({
         Set-ProfileContext -NewProfile ([string]$selected)
         Load-Config
         Save-Profile -ProfileName ([string]$selected)   # remember as the active profile
+        Update-VaultSelector
+        Update-HistoryList
         Update-Dashboard
+        Update-ScheduleList
         Update-321Status
+        Restart-RansomwareMonitor
         Write-Log "Switched to profile: $selected" "OK"
     }
 })
@@ -4132,6 +7662,10 @@ Update-321Status
 Update-HistoryList
 Update-Dashboard
 Register-UsbWatcher
+if (-not $AutoBackup) {
+    Restart-RansomwareMonitor
+    Update-RansomwareMonitorOptions
+}
 Write-Log "SecureVault Backup Tool started. (Complex To Easy — developed by Aarif Rashid)"
 Write-Log "Workflow: CREATE VAULT → OPEN+BACKUP → LOCK VAULT"
 Write-Log "Locked vault (.vhd file) is invisible to all running processes including ransomware."
@@ -4171,7 +7705,65 @@ if ($AutoBackup) {
         } catch {
             $cfg = Get-Content $script:ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
         }
+
+        # ADV-04: resolve the vault targeted by this scheduled run and scope
+        # history/hash/password/baseline files to it.
+        $rootCfg = $cfg
+        $hasVaultsProp = ($rootCfg.PSObject.Properties.Match('Vaults')).Count -gt 0
+        $rawVaults = @()
+        if ($hasVaultsProp -and $null -ne $rootCfg.Vaults) {
+            $rawVaults = @($rootCfg.Vaults | Where-Object { $null -ne $_ })
+        }
+        $isLegacyConfig = ($rawVaults.Count -eq 0)
+        if ($isLegacyConfig) {
+            $allVaults = @(Get-NormalizedVaultList -RawVaults $null -LegacyConfig $rootCfg)
+        } else {
+            $allVaults = @(Get-NormalizedVaultList -RawVaults $rawVaults)
+        }
+        $selVault = $null
+        $reqId = [string]$VaultId
+        $reqName = [string]$VaultName
+        if (-not [string]::IsNullOrWhiteSpace($reqId)) {
+            # Stable id is authoritative: a renamed vault keeps working, a
+            # removed vault must fail even if another vault reuses its name.
+            foreach ($vv in $allVaults) {
+                if ([string](Get-VaultEntryField $vv 'Id' '') -eq $reqId) { $selVault = $vv; break }
+            }
+        } elseif (-not [string]::IsNullOrWhiteSpace($reqName)) {
+            foreach ($vv in $allVaults) {
+                if ([string](Get-VaultEntryField $vv 'Name' '') -ieq $reqName) { $selVault = $vv; break }
+            }
+        }
+        if ($null -eq $selVault) {
+            if (-not [string]::IsNullOrWhiteSpace($reqId) -or -not [string]::IsNullOrWhiteSpace($reqName)) {
+                $wantLabel = if ($reqId -and $reqName) { "$reqName ($reqId)" } elseif ($reqId) { $reqId } else { $reqName }
+                Write-Log "AUTO-BACKUP ABORTED - vault '$wantLabel' was not found in profile '$($script:CurrentProfile)'." "ERR"
+                exit 1
+            }
+            # Legacy tasks without vault args always bind the primary vault.
+            foreach ($vv in $allVaults) {
+                if ([string](Get-VaultEntryField $vv 'Id' '') -eq 'primary') { $selVault = $vv; break }
+            }
+        }
+        if ($null -eq $selVault) {
+            Write-Log "AUTO-BACKUP ABORTED - target vault is not configured for profile '$($script:CurrentProfile)'." "ERR"
+            exit 1
+        }
+        $selVaultId = [string](Get-VaultEntryField $selVault 'Id' 'primary')
+        $selVaultName = [string](Get-VaultEntryField $selVault 'Name' 'Main Vault')
+        $script:ProfileVaults = @($allVaults)
+        $script:SelectedVaultId = $selVaultId
+        $script:SelectedVaultName = $selVaultName
+        $script:LegacyVaultConfig = $isLegacyConfig
+        Update-VaultStoragePaths -Legacy:$isLegacyConfig
+        $cfg = Merge-VaultIntoConfig -Config $rootCfg -Entry $selVault
+        Write-Log "AUTO-BACKUP vault: $selVaultName ($selVaultId)  |  Legacy storage: $isLegacyConfig"
+
         $vhdPath    = $cfg.VhdPath
+        if ([string]::IsNullOrWhiteSpace([string]$vhdPath)) {
+            Write-Log "AUTO-BACKUP ABORTED - vault '$selVaultName' has no VHD path configured." "ERR"
+            exit 1
+        }
         $letters    = @("V","W","X","Y","Z","B","Q")
         $letter     = $letters[[int]$cfg.DriveLetterIdx]
         $sources    = @($cfg.Sources | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
@@ -4185,6 +7777,12 @@ if ($AutoBackup) {
         $preScript  = $cfg.PreScript
         $postScript = $cfg.PostScript
         $webhookUrl = $cfg.WebhookUrl
+        $verifyAfterBackup = $false
+        if (($cfg.PSObject.Properties.Match('VerifyAfterBackup')).Count -gt 0) {
+            $verifyAfterBackup = [bool]$cfg.VerifyAfterBackup
+        }
+        $verifyFailed = $false
+        $dest = ""
 
         Write-Log "Vault: $vhdPath  Drive: ${letter}:  Sources: $($sources.Count)"
 
@@ -4212,15 +7810,55 @@ if ($AutoBackup) {
             }
         }
 
+        # ── Continuous ransomware monitor (ADV-03) for this scheduled run ──
+        $monEnabled = $true
+        $monDefender = $false
+        $monProcessPolicy = $false
+        $monAllowed = @('explorer.exe', 'powershell.exe', 'pwsh.exe')
+        $monThreshold = 20
+        $monWindow = 10
+        if (($cfg.PSObject.Properties.Match('MonitorEnabled')).Count -gt 0) { $monEnabled = [bool]$cfg.MonitorEnabled }
+        if (($cfg.PSObject.Properties.Match('MonitorDefenderScan')).Count -gt 0) { $monDefender = [bool]$cfg.MonitorDefenderScan }
+        if (($cfg.PSObject.Properties.Match('MonitorProcessPolicy')).Count -gt 0) { $monProcessPolicy = [bool]$cfg.MonitorProcessPolicy }
+        if (($cfg.PSObject.Properties.Match('MonitorAllowedProcesses')).Count -gt 0) {
+            $monAllowedRaw = [string]$cfg.MonitorAllowedProcesses
+            if (-not [string]::IsNullOrWhiteSpace($monAllowedRaw)) {
+                $monAllowed = @(ConvertTo-MonitorProcessList -Text $monAllowedRaw)
+            }
+        }
+        if (($cfg.PSObject.Properties.Match('MonitorBurstThreshold')).Count -gt 0 -and [int]$cfg.MonitorBurstThreshold -gt 0) {
+            $monThreshold = [int]$cfg.MonitorBurstThreshold
+        }
+        if (($cfg.PSObject.Properties.Match('MonitorBurstWindowSeconds')).Count -gt 0 -and [int]$cfg.MonitorBurstWindowSeconds -gt 0) {
+            $monWindow = [int]$cfg.MonitorBurstWindowSeconds
+        }
+        Start-RansomwareMonitor -SourcePaths $sources -ExcludePatterns $excludes `
+            -SourceExcludePatterns $sourceExcludes -Options @{
+                Enabled = $monEnabled
+                DefenderScan = $monDefender
+                ProcessPolicy = $monProcessPolicy
+                AllowedProcesses = $monAllowed
+                BurstThreshold = $monThreshold
+                BurstWindowSeconds = $monWindow
+            }
+
         # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
         $drvTest           = "${letter}:\"
         $wasAlreadyMounted = Test-Path $drvTest
+        $wasDiskAttached   = $false
         if (-not $wasAlreadyMounted) {
-            if (-not (Test-VhdHash -VhdPath $vhdPath)) {
+            $wasDiskAttached = ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true)
+        }
+        if (-not $wasAlreadyMounted) {
+            if ($wasDiskAttached) {
+                Write-Log "Vault disk is already attached to Windows — skipping offline hash check (file in use)." "INFO"
+            } elseif (-not (Test-VhdHash -VhdPath $vhdPath)) {
                 Write-Log "AUTO-BACKUP ABORTED — VHD integrity check FAILED. Hash mismatch detected; vault may have been tampered with." "ERR"
                 Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: VHD hash mismatch — possible tampering detected." "Error"
                 exit 10
             }
+            # Mount-VaultVHD is idempotent and accepts a locked BitLocker volume
+            # that already has its drive letter assigned.
             Mount-VaultVHD -VhdPath $vhdPath -DriveLetter $letter
         } else {
             Write-Log "Drive ${letter}:\ already mounted — skipping hash check (file in use)." "INFO"
@@ -4234,6 +7872,9 @@ if ($AutoBackup) {
                 if ($savedPwd) {
                     $secPwd = ConvertTo-SecureString $savedPwd -AsPlainText -Force
                     Unlock-BitLocker -MountPoint "${letter}:" -Password $secPwd -ErrorAction Stop
+                    if (-not (Wait-VaultDrivePath -DriveLetter $letter -TimeoutSeconds 20)) {
+                        throw "BitLocker unlocked but drive ${letter}:\ did not become accessible."
+                    }
                     Write-Log "BitLocker unlocked (auto-backup)." "OK"
                 } else {
                     Write-Log "ERROR: Vault is BitLocker-locked but no saved password found. Run GUI once to save password." "ERR"
@@ -4244,6 +7885,12 @@ if ($AutoBackup) {
             Write-Log "BitLocker unlock failed in auto-backup: $_" "ERR"
             exit 1
         }
+
+        # Never continue into backup against an inaccessible (still locked) volume
+        if (-not (Test-Path -LiteralPath "${letter}:\")) {
+            throw "Vault drive ${letter}:\ is not accessible after mount/unlock. BitLocker may still be locked."
+        }
+        $script:VaultMountLetter = $letter
 
         # Lift WORM deny-delete while the vault is mounted for this backup (mirror/prune need delete rights)
         try { $null = Set-VaultWormProtection -DriveLetter $letter -Enable $false } catch { Write-Log "Could not lift WORM mode: $_" "WARN" }
@@ -4280,23 +7927,54 @@ if ($AutoBackup) {
             Write-Log "No sources configured — skipping file copy." "WARN"
         }
 
+        # ── Optional scheduled full-vault integrity scrub ───────────────────
+        if ($verifyAfterBackup -and (Test-Path -LiteralPath "${letter}:\Backup_Current")) {
+            $vRes = Invoke-VaultVerification -VaultDrive $letter -Origin "Scheduled"
+            if (-not $vRes.Verified) {
+                $verifyFailed = $true
+                $vMsg = "Vault integrity verification FAILED: $($vRes.Message)"
+                Write-Log $vMsg "ERR"
+                Write-EventNotification "SecureVault AUTO-BACKUP integrity alert: $vMsg" "Error"
+                Send-WebhookAlert -Url $webhookUrl -Message "SecureVault integrity verification FAILED: $($vRes.Message)"
+            }
+        }
+
+        # Do not overwrite a known-good secondary copy with a vault that just failed
+        # integrity verification — keep the last good copy available for repair.
+        $secondaryToUpdate = [string]$secPath
+        if ($verifyFailed -and -not [string]::IsNullOrWhiteSpace($secondaryToUpdate)) {
+            Write-Log "Integrity failed — keeping existing secondary copy unchanged for repair." "WARN"
+            $secondaryToUpdate = ""
+        }
         $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter `
                     -ApplyReadOnly ([bool]$cfg.ChkReadOnly) `
                     -ApplyVSS ([bool]$cfg.ChkVSS) `
-                    -SecondaryPath ([string]$secPath) `
+                    -SecondaryPath $secondaryToUpdate `
                     -ApplyWorm ([bool]$cfg.ChkWorm)
         $lockWarnings = @($lockRes.Warnings)
         foreach ($lw in $lockWarnings) { Write-Log "PROTECTION WARNING: $lw" "WARN" }
 
-        $doneLevel = if ($lockWarnings.Count -gt 0) { "WARN" } else { "OK" }
-        Write-Log "AUTO-BACKUP finished successfully." $doneLevel
-        $eventMsg = "SecureVault AUTO-BACKUP completed successfully.`nVault: $vhdPath`nDestination: $dest"
+        if ($verifyFailed) {
+            Write-Log "AUTO-BACKUP finished with INTEGRITY FAILURE — vault locked; review integrity alert." "WARN"
+        } else {
+            $doneLevel = if ($lockWarnings.Count -gt 0) { "WARN" } else { "OK" }
+            Write-Log "AUTO-BACKUP finished successfully." $doneLevel
+        }
+        $eventMsg = "SecureVault AUTO-BACKUP completed.`nVault: $vhdPath`nDestination: $dest"
+        if ($verifyFailed) { $eventMsg += "`nIntegrity verification FAILED — see log." }
         if ($lockWarnings.Count -gt 0) { $eventMsg += "`nProtection warnings: " + ($lockWarnings -join '; ') }
-        Write-EventNotification $eventMsg "Information"
-        Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup completed: $dest"
+        Write-EventNotification $eventMsg $(if ($verifyFailed) { "Warning" } else { "Information" })
+        Send-WebhookAlert -Url $webhookUrl -Message $(if ($verifyFailed) { "SecureVault auto-backup completed but integrity verification FAILED" } else { "SecureVault auto-backup completed: $dest" })
     } catch {
         $autoErr = $_.Exception.Message
-        Write-Log "AUTO-BACKUP ERROR: $autoErr" "ERR"
+        $monitorPause = [bool]$script:MonitorBackupPaused
+        $monitorReason = if ($script:MonitorPauseReason) { [string]$script:MonitorPauseReason } else { $autoErr }
+        if ($monitorPause) {
+            Write-Log "AUTO-BACKUP PAUSED/ABORTED by ransomware monitor: $monitorReason" "ERR"
+            $autoErr = "Ransomware monitor paused backup: $monitorReason"
+        } else {
+            Write-Log "AUTO-BACKUP ERROR: $autoErr" "ERR"
+        }
         try {
             if ($cfg -and $letter -and $vhdPath -and ((Test-Path -LiteralPath "${letter}:\") -or ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true))) {
                 $null = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter -ApplyReadOnly ([bool]$cfg.ChkReadOnly) -ApplyWorm ([bool]$cfg.ChkWorm)
@@ -4304,11 +7982,15 @@ if ($AutoBackup) {
         } catch {
             Write-Log "Could not lock/dismount vault after auto-backup error: $_" "WARN"
         }
-        Add-BackupHistory -Status "ERR" -Dest "" -FileCount 0 -Duration "0s"
+        if (-not $monitorPause) {
+            Add-BackupHistory -Status "ERR" -Dest "" -FileCount 0 -Duration "0s"
+        }
         Write-EventNotification "SecureVault AUTO-BACKUP FAILED: $autoErr" "Error"
         Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup FAILED: $autoErr"
+        if ($monitorPause) { exit 5 }
         exit 1
     }
+    if ($verifyFailed) { exit 6 }
     exit 0
 }
 
@@ -4363,6 +8045,7 @@ $form.Add_Resize({
 $form.Add_FormClosed({
     if ($script:trayIcon) { $script:trayIcon.Visible = $false; $script:trayIcon.Dispose() }
     Unregister-UsbWatcher
+    Stop-RansomwareMonitor
 })
 
 # ─── AUTO-LOCK ON CLOSE ──────────────────────────────────────────────────────

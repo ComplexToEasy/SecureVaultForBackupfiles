@@ -44,7 +44,8 @@ automatically and opens the SecureVault window.
 | Vault Size (MB) | Size of the virtual disk — `5120` = 5 GB, `20480` = 20 GB. **Suggest Vault Size** calculates a value from your sources |
 | Mount Letter | Temporary drive letter used only while the vault is open (V, X, Z, etc.) |
 | Vault Label | Friendly name shown in Explorer |
-| Profile | Switch between saved vault setups (use **+** to add one). Switching saves the current profile first; the last active profile is restored on next launch |
+| Profile | Switch between saved profiles (use **+** to add one). Each profile can hold multiple vaults. Switching saves the current profile first; the last active profile is restored on next launch |
+| Vault | Selects which vault in the current profile is active. Use the **+** button to add a vault, **Rename** to rename the selected vault, and **Remove** to remove its entry from the profile (the `.vhd` and its history/password files are not deleted). Switching, renaming or removing is blocked while the vault is open or a backup/lock is running |
 
 ### 3. Set Encryption
 - Leave **Enable BitLocker Encryption** checked (recommended).
@@ -114,10 +115,61 @@ vault), the lock stops with an error and the vault remains mounted.
 | **LOCK VAULT** | Dismounts the vault and applies protection layers |
 | **OPEN VAULT** | Mounts the vault and opens it in Explorer (for manual restore) |
 | **Key** | Exports the BitLocker recovery key |
-| **RESTORE** | Opens the restore dialog to copy a backup point back to a chosen location |
+| **RESTORE** | Opens Restore 2.0: search, preview, compare points, conflict handling, original-path restore and optional SHA-256 verification |
+| **Verify Vault** | Full integrity scrub of `Backup_Current`: compares every file against the SHA-256 manifest and validates the chained manifest history |
+| **Restore Drill** | Restores up to 5 sample files to a temporary folder, verifies their SHA-256 hashes against the manifest, cleans up and records the result |
+| **Repair Vault** | Replaces a damaged offline `.vhd` from the secondary copy or a VSS snapshot, preserving the damaged file as `*.damaged_<timestamp>` |
 | **Change Password** | Changes the vault password (with strength meter and optional update of the saved password) |
-| **HTML Report** | Generates a backup report |
+| **HTML Report** | Generates a backup report with history and per-vault status for the current profile |
 | **Secure Delete** | Securely removes files |
+| **Vault selector / + / Rename / Remove** | Choose, add, rename or remove vaults in the current profile (Section 1) |
+
+## Multiple Vaults per Profile (ADV-04)
+
+Each profile can manage a **vault list** instead of a single vault. Every vault entry
+stores its own name, `.vhd` path, mount letter and complete settings snapshot (sources,
+global/per-source excludes, protection layers, scripts, webhook, monitor options,
+verify-after-backup, WORM and so on). The compact **Vault** dropdown and **+**,
+**Rename**, **Remove** buttons sit in Section 1 beside the Profile selector.
+
+- **Selecting a vault** saves the current vault's settings, applies the selected
+  vault's settings to the UI, and refreshes the vault-scoped history, dashboard,
+  schedule list and 3-2-1 status. If the ransomware monitor is running it restarts
+  against the selected vault's sources and baseline.
+- **Adding a vault** creates a new entry (stable id `v_<8hex>`, default settings,
+  unused mount letter) and selects it. On a profile that still has only the untouched
+  first-vault placeholder, **+** names that primary placeholder instead of leaving a
+  blank extra vault behind.
+- **Renaming a vault** keeps its stable id, so schedules pinned to it keep working
+  and the new name is shown in the schedule list.
+- **Removing a vault** only removes its entry from the profile; the `.vhd`, backup
+  history, VHD hash, saved password and source baseline remain on disk. At least one
+  vault must remain.
+- Vault names are 1-60 characters using letters, numbers, spaces and `_ . - ( ) + @ #`;
+  names must be unique within the profile (case-insensitive).
+- Switching, adding, renaming or removing vaults is blocked while a vault is open
+  (mounted) or while a backup/lock operation is in progress.
+
+**Backward compatibility:** a legacy one-vault config (no `Vaults` array) loads as the
+`primary` vault named **Main Vault** using the old file names. The first save upgrades
+it to the vault-list format, copies the old global history/hash into the profile-scoped
+primary files, and still keeps top-level selected-vault fields so older tooling can read
+the config. Legacy one-vault tasks stay compatible with the original schedule command
+line.
+
+**Per-vault storage scoping:** schedules, backup history, VHD integrity hashes, saved
+passwords and source-change baselines belong to the selected vault. The profile's
+primary vault uses `backup_history[_profile].json` and `vault_hash[_profile].dat`
+(legacy configs keep `backup_history.json` / `vault_hash.dat` until saved); additional
+vaults append `_<vaultId>` to the password, history, hash and baseline file names.
+Pre-open checks (canary and source-change baseline) and all backup/verify/restore
+history run against the selected vault only.
+
+**Dashboard and reports:** the dashboard shows the selected vault's name and position
+(e.g. `Vault: Archive (2/2)`) with a tooltip listing every vault in the profile (name,
+id, status, mount letter, path). The HTML report adds selected-vault badges and a
+**Profile Vaults** table with each vault's name, VHD path, mount letter, status, last
+backup and size.
 
 ---
 
@@ -135,11 +187,65 @@ Additional options:
 
 - **WORM mode** — deny-delete on backup folders, so past backups cannot be deleted even by ransomware with admin rights. Re-applied automatically before lock and suspended only while the vault is open for backup/restore.
 - **Canary files** — hidden `_canary_securevault.txt` sentinel files planted in each source folder after a successful backup and verified **before the vault is opened**; a missing or tampered canary alerts you to possible ransomware.
-- **Pre-open source change check** — after each successful backup SecureVault saves a size/timestamp baseline of the source files (`source_baseline.json`, per profile). Before mounting the vault it compares the current files; if 40% or more changed (and at least 5 files), it warns you while the vault is still closed. Excluded files are ignored and the baseline is refreshed after the next successful backup.
+- **Pre-open source change check** — after each successful backup SecureVault saves a size/timestamp baseline of the source files (`source_baseline.json`, per profile, with `_<vaultId>` appended for non-primary vaults). Before mounting the vault it compares the current files; if 40% or more changed (and at least 5 files), it warns you while the vault is still closed. Excluded files are ignored and the baseline is refreshed after the next successful backup.
+- **Continuous ransomware monitoring** — live canary watch, mass file change/rename/delete burst detection, optional allowed-process policy and optional Defender quick scan while SecureVault is running (see **Continuous Ransomware Monitoring (ADV-03)** below).
 - **VHD integrity hash** — a baseline hash of the locked `.vhd`; if it doesn't match before opening, SecureVault warns you before proceeding.
 - **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of file hashes changed.
 - **Network isolation warning** — alerts you if a network connection is active when opening the vault.
 - **3-2-1 status panel** — tracks whether you have 3 copies, on 2 media, with 1 off-site/secondary.
+
+---
+
+## Continuous Ransomware Monitoring (ADV-03)
+
+While SecureVault is open, a built-in monitor watches every configured source folder
+and rechecks the hidden canary files continuously (default every 2 seconds, and
+immediately when a canary change event is seen). A background `FileSystemWatcher`
+feeds a thread-safe event buffer; the monitor raises a **Burst** alert when at least
+**20 distinct** non-excluded files change/create/delete/rename within **10 seconds**.
+Global and per-source exclude rules are honored, repeated events for the same file
+count once, and excluded temporary/log files do not trigger false alarms.
+
+Enable or tune it in the **Protection Layers** panel:
+
+- **Enable continuous monitoring** (on by default) — live canary watch + mass file
+  change/rename/delete burst detection. The status line shows the number of watched
+  sources and which optional policies are active.
+- **Trigger Windows Defender quick scan on detection** (off by default) — starts
+  `Start-MpScan -ScanType QuickScan` in a hidden background PowerShell process when
+  Defender is available.
+- **Allowed-process policy while vault is open** (off by default) — alerts when a
+  process other than the allowlist has an executable inside the vault drive or has
+  the vault drive letter (for example `W:\`) in its command line. Allowed processes
+  can be entered as names (with or without `.exe`) or full executable paths,
+  separated by comma, semicolon, or new line; the default list is
+  `explorer.exe, powershell.exe, pwsh.exe`. The running SecureVault PowerShell
+  process and system PIDs are ignored.
+
+On any alert (canary tampered/missing, burst, watcher error/buffer overflow, or
+process-policy violation) SecureVault:
+
+- logs a red **RANSOMWARE MONITOR ALERT** line and updates the status bar;
+- records an `ALERT` entry in Backup History (with alert kind and details) and in the HTML report;
+- writes to the Windows Application Event Log and sends the configured webhook alert;
+- shows a tray balloon and, in interactive GUI mode, a warning dialog;
+- optionally starts a Windows Defender quick scan.
+
+**During an active backup**, alert handling is non-blocking: the monitor marks the
+backup for pause, and `Start-VaultBackup` stops at the next checkpoint (at start,
+before/after each source mirror, before/after manifest generation, or before
+completion). The vault is left for you to review, and the GUI tells you the backup
+was paused. Scheduled auto-backup starts the same monitor for the run, applies the
+same pause checkpoints, locks the vault, and exits with code **5** when paused.
+
+All monitor settings persist per profile in the DPAPI-encrypted config:
+`MonitorEnabled` (default `true`), `MonitorDefenderScan` (default `false`),
+`MonitorProcessPolicy` (default `false`), `MonitorAllowedProcesses` (default
+`explorer.exe, powershell.exe, pwsh.exe`), `MonitorBurstThreshold` (default `20`),
+and `MonitorBurstWindowSeconds` (default `10`). Older configs without these fields
+load with those defaults. Watchers restart automatically when sources, global
+exclusions, per-source exclusions, the active profile, or the enable checkbox
+change, and are disposed on exit.
 
 ---
 
@@ -150,9 +256,14 @@ The **Scheduled Auto-Backup** section registers a Windows Task Scheduler task
 
 - Multiple independent schedules are supported (**Add Schedule** / **Remove Selected**).
 - Each run opens the vault, performs the backup and locks it again automatically.
-- Before mounting the vault, auto-backup runs the same canary and source-change checks. If either alerts, the run aborts without opening the vault (logged to the auto-backup log, Windows Event Log, and webhook).
+- Each schedule is scoped to the selected vault. While a profile has only its single primary vault, a schedule keeps the original description `SecureVault profile: <profile>` and arguments `-AutoBackup -ProfileName "<profile>"`. Once a profile has multiple vaults or a non-primary vault is selected, the task is pinned with `-VaultName "<name>" -VaultId "<id>"` and gets a description suffix `| vault: <name> | id: <id>`.
+- Auto-backup resolves `-VaultId` first (rename-safe), then `-VaultName`; a task without either argument binds the primary vault. If an explicit vault (or the primary vault) is missing, the run aborts with exit code **1** before opening the vault.
+- The schedule list includes a **Vault** column. Explicit tasks show the current name of the vault with that id (or **Unknown vault** if it was removed from the profile); legacy tasks without vault arguments show the profile's primary vault.
+- Before mounting the vault, auto-backup runs the same canary and source-change checks against the selected vault's scoped baseline. If either alerts, the run aborts without opening the vault (logged to the auto-backup log, Windows Event Log, and webhook).
+- When continuous monitoring is enabled, scheduled runs also start the ransomware monitor with the selected vault's saved settings. If it alerts during the run, the backup pauses at the next checkpoint, the vault is locked, and auto-backup exits with code **5** (see **Continuous Ransomware Monitoring (ADV-03)** above). Only the selected vault's history, hash, saved password and baseline are updated.
 - **Run Now** executes a schedule immediately; **Refresh** reloads the list.
 - **Keep last N backup copies** — older copies inside the vault are pruned automatically.
+- **Verify after backup (SHA-256)** — optional (default off). When enabled, each scheduled run performs a full vault verification after the backup: every file in `Backup_Current` is compared with the SHA-256 manifest and the manifest hash chain is checked. The result is recorded in history/report (`VERIFY` or `VERIFY-FAIL`). On failure SecureVault raises Event Log and webhook alerts, skips overwriting the secondary copy so the last good copy stays available for repair, locks the vault, and exits with code **6**.
 - Add your backup sources before creating a schedule.
 - **Alert webhook URL** — optional Slack/Teams/Discord webhook that receives notifications.
 - Logs from scheduled runs are written to `AutoBackup_*.log` in the log folder.
@@ -168,11 +279,35 @@ the backup finishes — useful for stopping services or flushing databases.
 
 ## Restoring Files
 
-**From the app:** click **RESTORE**, pick the backup point, choose a destination
-(or tick *Restore to original location*), and click **Restore Selected**.
+**From the app:** click **RESTORE**, pick the backup point, search or browse, preview
+files, choose a destination (or tick *Restore to original location*), and click
+**Restore Selected**.
+
+- **Search** — type in the *Search* box to filter the restore-point tree by file, folder, or relative path; the match count is shown beside it.
+- **Preview** — selecting a file shows its size, timestamp and manifest SHA-256. Common text/code/config files (up to 512 KB, first 12,000 characters) are displayed in the Preview tab; common image types (PNG, JPG, BMP, GIF, ICO, TIF, up to 10 MB) are rendered as a thumbnail. Folder selections show file count and total size.
+- **Compare Points** — the *Compare Points* tab compares any two restore points and lists Added / Removed / Changed files (size in point A and B) with a summary line; unchanged files are counted but not listed.
+- **Restore to folder** — preserves each file's relative path from the backup root under the chosen destination folder, so `SourceFolder\sub\file.txt` restores to `<destination>\SourceFolder\sub\file.txt`.
+- **Restore to original location** — each backup stores source-path metadata (`_backup_sources.json`), so files return to their real source drive/path (e.g. `D:\Projects\...` or `E:\...`) instead of being guessed as `C:\`. Path traversal/unmapped entries are rejected with a clear log line, and older snapshots without metadata must be restored to a folder instead.
+- **Conflict handling** — *If file exists* offers Ask each time (Yes = overwrite, No = skip, Cancel = abort restore), Overwrite all, Skip existing, or Keep both (rename) which saves as `name (restored).ext`, then `name (restored 2).ext`, etc.
+- **Verify after restore (SHA-256)** — enabled by default; each copied file is checked against its restore-point manifest hash (or source/destination hash when no manifest entry exists) and failures are logged and counted.
+- Restore results are recorded in history as `RESTORE` or `RESTORE-WARN` (with details such as restored/skipped/failed/verified counts).
 
 **Manually:** click **OPEN VAULT**, copy files out of the mounted drive
 (e.g. `V:\Backup_20250601_143022\`), then click **LOCK VAULT** when done.
+
+---
+
+## Integrity Verification, Restore Drill & Repair
+
+Open the vault first (**OPEN VAULT**), then use the buttons in the action bar:
+
+- **Verify Vault** — runs the full scrub (`Test-VaultIntegrity`): hashes every non-metadata file in `Backup_Current`, reports missing, modified and extra/unexpected files, and validates the chained manifest history. The result is appended to the manifest chain and recorded in history (`VERIFY` / `VERIFY-FAIL`) and in the HTML report.
+- **Restore Drill** — restores up to 5 evenly spaced sample files from `Backup_Current` to a temporary folder, verifies each against the manifest SHA-256, deletes the temporary files, and records `DRILL` / `DRILL-FAIL` in history.
+- **Repair Vault** — while the vault is locked and offline, choose a valid `.vhd` replacement from the configured **secondary copy** or a **VSS snapshot** of the vault drive. The current file is preserved as `<vault>.vhd.damaged_<timestamp>`, the replacement is copied in, verified for the VHD signature (`conectix`) and set read-only. Reopen and run Verify Vault / Restore Drill afterwards.
+
+**Manifest hash chain:** every backup appends an entry to `Backup_Integrity\manifest_chain.json` inside the vault, linking the previous chain hash, sequence number, timestamp, manifest SHA-256 and note. Verification recomputes each link, so editing or deleting an older entry (or tampering with the current manifest) is detected. Upgrading an existing vault seeds the chain on the first verification.
+
+**Backup history / HTML report** include verification, restore-drill and ransomware-monitor rows (statuses `VERIFY`, `VERIFY-FAIL`, `DRILL`, `DRILL-FAIL`, `RESTORE`, `RESTORE-WARN`, `ALERT`), a Details column, and the latest verification/drill and monitor-alert summaries.
 
 ---
 
@@ -192,17 +327,24 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | Default profile settings (DPAPI-encrypted) |
-| `config_<profile>.json` | Per-profile settings for named profiles (DPAPI-encrypted) |
-| `vaultpwd.dat` | Optional saved password for the Default profile, protected with Windows DPAPI |
-| `vaultpwd_<profile>.dat` | Optional saved password for a named profile, protected with Windows DPAPI |
-| `backup_history.json` | Backup run history |
-| `vault_hash.dat` | Integrity baseline for the `.vhd` |
-| `source_baseline.json` / `source_baseline_<profile>.json` | Pre-open source change-detection baseline (file sizes/timestamps, per profile) |
+| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings and monitor settings |
+| `config_<profile>.json` | Per-profile settings for named profiles, same format (DPAPI-encrypted) |
+| `vaultpwd.dat` / `vaultpwd_<profile>.dat` | Optional saved password for the primary vault of the Default/named profile (Windows DPAPI) |
+| `vaultpwd_<profile>_<vaultId>.dat` | Optional saved password for a non-primary vault (Windows DPAPI) |
+| `backup_history.json` / `backup_history_<profile>.json` | Backup run history (legacy one-vault configs use `backup_history.json`; non-legacy primary vaults are profile-scoped) |
+| `backup_history_<profile>_<vaultId>.json` | Backup run history for non-primary vaults (or `backup_history_<vaultId>.json` for Default) |
+| `vault_hash.dat` / `vault_hash_<profile>.dat` | Integrity baseline for the primary `.vhd` (legacy configs use `vault_hash.dat`) |
+| `vault_hash_<profile>_<vaultId>.dat` | Integrity baseline for non-primary vaults (or `vault_hash_<vaultId>.dat` for Default) |
+| `source_baseline.json` / `source_baseline_<profile>.json` | Pre-open source change-detection baseline for the primary vault (file sizes/timestamps) |
+| `source_baseline_<profile>_<vaultId>.json` | Pre-open source baseline for non-primary vaults (or `source_baseline_<vaultId>.json` for Default) |
 | `profiles.json` | Saved profile names and the last active profile |
+
+Inside the vault, SecureVault stores `_backup_sources.json` (original source path metadata), `_backup_manifest_sha256.json` (SHA-256 of every backed-up file), per-snapshot `_manifest_before.json` / `_manifest_after.json`, and `Backup_Integrity\manifest_chain.json` (hash-chained manifest history). These metadata files are excluded from manifests, integrity scans and restore trees.
 
 Scheduled backups remember the profile they were created under (shown in the
 **Profile** column of the schedule list) and pass it to `-AutoBackup -ProfileName`.
+Multi-vault / non-primary schedules also pass `-VaultName` and `-VaultId` and show
+the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 
 ---
 
@@ -223,6 +365,8 @@ Scheduled backups remember the profile they were created under (shown in the
 |---|---|
 | "Not Administrator" warning | Right-click `Launch_SecureVault.bat` → Run as administrator |
 | Drive letter already in use | Change the mount letter to X, Z, Q, etc. — or click **LOCK VAULT** on the currently open vault before creating another |
+| "Vault was attached but drive X: did not appear" | The vault disk was already attached while its BitLocker volume was still locked, so the filesystem was not visible yet. Current builds detect the attached partition/volume and continue to the password unlock; if another volume owns the letter, pick a different letter or click **LOCK VAULT** first |
+| Vault is already attached as a different drive letter | The `.vhd` is mounted on another letter than the profile setting. Click **LOCK VAULT** to detach it, or select the drive letter named in the message and try again |
 | CREATE VAULT fails | Read the error message: it reports an existing file, a drive letter in use, a formatting/diskpart failure, or a failed drive-letter verification |
 | "Encryption Failed" after create | BitLocker is unavailable (often Windows Home) or failed to start. The vault is open but unencrypted; check the log, or enable BitLocker / recreate the vault |
 | LOCK VAULT says vault may still be mounted | Close any files, Explorer windows, or programs using the vault drive, then click **LOCK VAULT** again. The app will not claim the vault is offline until detach is confirmed |
@@ -233,7 +377,15 @@ Scheduled backups remember the profile they were created under (shown in the
 | VHD integrity alert on open | The `.vhd` changed while locked; investigate before continuing (a shadow copy may help roll back) |
 | "Source Change Alert" before backup | 40% or more of source files (at least 5) changed since the last backup. Investigate the sources for ransomware; choosing Yes/Abort leaves the vault closed and unmounted |
 | "Canary Alert" before backup | A canary file in a source is missing or altered. Check the source for ransomware before continuing; aborting keeps the vault closed |
+| "Ransomware Monitor Alert" | The continuous monitor found a tampered/missing canary, a mass file activity burst, a watcher overflow/error, or an unauthorized process using the open vault. Review the sources immediately; an active backup stops at the next checkpoint. Lock the vault when safe and investigate before continuing |
+| Scheduled backup exited with code 5 | The ransomware monitor paused the scheduled run and the vault was locked. Check the `AutoBackup_*.log`, the `ALERT` history entry, Event Log and webhook for the detected kind (Canary, Burst, ProcessPolicy or MonitorError) |
+| Scheduled backup aborted with missing vault | The task was pinned to a vault that no longer exists in the profile (or the profile has no primary vault for a legacy task). Recreate the schedule from the desired vault; check the `AutoBackup_*.log` and the **Vault** column in the schedule list (removed vaults show **Unknown vault**) |
+| Cannot switch, add, rename or remove a vault | Lock the vault first and wait for any backup or lock operation to finish. Vault changes are blocked while a vault is open |
 | Scheduled backup didn't run | Check the `AutoBackup_*.log` files and the `SecureVaultAutoBackup` entry in Task Scheduler |
+| Verify Vault reports FAILED | A file in `Backup_Current` is missing/modified/extra, or the manifest chain is broken. Review the listed files; if the `.vhd` itself is damaged, lock the vault and use **Repair Vault** from the secondary copy or a VSS snapshot |
+| Restore says "no stored original path" | The restore point has no `_backup_sources.json` metadata (older backup) or the path is unsafe/unmapped. Restore to a folder instead |
+| "Restore Conflict" prompt | Choose Yes to overwrite, No to skip, Cancel to abort — or preselect a policy in *If file exists* (Overwrite all / Skip existing / Keep both) |
+| Scheduled verify failed (exit 6) | Check the `AutoBackup_*.log`, Event Log and webhook alert. The vault is still locked and the existing secondary copy was intentionally left unchanged for repair |
 | Backup is too large (e.g. project folders) | Add `node_modules`, `.bin`, `dist`, etc. to **Exclude rules** (global) or to a selected source's own rules; the next backup removes them from `Backup_Current` and size suggestions account for them |
 
 ---

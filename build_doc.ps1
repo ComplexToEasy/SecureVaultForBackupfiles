@@ -345,16 +345,21 @@ $body += Code '+-- Backup_Current\          <= LATEST full mirror of all sources
 $body += Code '|   +-- Documents\'
 $body += Code '|   +-- Photos\'
 $body += Code '|   +-- _backup_manifest_sha256.json'
+$body += Code '|   +-- _backup_sources.json'
+$body += Code '+-- Backup_Integrity\'
+$body += Code '|   +-- manifest_chain.json  <= hash-chained manifest history'
 $body += Code '+-- Backup_Versions\         <= Delta snapshots (changed/deleted files only)'
 $body += Code '    +-- v20260409_100000\    <= 10am snapshot'
 $body += Code '    |   +-- Documents\'
+$body += Code '    |   +-- _manifest_before.json / _manifest_after.json'
+$body += Code '    |   +-- _backup_sources.json'
 $body += Code '    +-- v20260409_200000\    <= 8pm snapshot'
 $body += Spacer
 
 $body += H2 'Five-Step Backup Pipeline'
 
 $body += H3 'Step 1 — Version Snapshot (Pre-Backup)'
-$body += Body 'Before any files are copied, SecureVault compares every file in Backup_Current against the live source. A file is flagged if its size or LastWriteTimeUtc differs, or if it no longer exists in the source. Flagged files are copied to a new timestamped folder in Backup_Versions\, preserving the old version before overwriting.'
+$body += Body 'Before any files are copied, SecureVault compares every file in Backup_Current against the live source. A file is flagged if its size or LastWriteTimeUtc differs, or if it no longer exists in the source. Flagged files are copied to a new timestamped folder in Backup_Versions\, preserving the old version before overwriting. The snapshot also receives the pre-backup manifest (_manifest_before.json) and source-path metadata (_backup_sources.json), so its complete point-in-time state can be compared and previewed.'
 
 $body += H3 'Step 2 — Mirror Sync (Robocopy /MIR)'
 $body += Body 'Robocopy mirrors each source path into Backup_Current with the following flags:'
@@ -364,6 +369,7 @@ $body += Bullet -BoldPrefix '/R:2 /W:3' -Text ' — Retry up to 2 times, waiting
 $body += Bullet -BoldPrefix '/NP /NFL /NDL' -Text ' — Suppresses verbose output for cleaner logs'
 $body += Bullet -BoldPrefix '/XF /XD' -Text ' — Applies each source''s effective exclude rules (global plus per-source) to matching files and folders at any depth, or to source-relative paths'
 $body += Body 'This is why you see a low file count in logs on subsequent runs — Robocopy only reports files it actually wrote. All other files are still safe in Backup_Current.'
+$body += Body 'After mirroring, SecureVault writes _backup_sources.json to Backup_Current (and the snapshot folder). It maps each flattened source folder/file name back to its original absolute path, enabling accurate restore-to-original-location for D:\, E:\ and other drives.'
 
 $body += H3 'Exclude Rules (skip files and folders)'
 $body += Body 'Exclude rules control what is left out of the backup mirror. Global rules (Global exclude rules box) apply to every source; per-source rules (Rules for SELECTED source only box) apply only to the source currently selected in the Backup Sources list and are combined with the global rules. Separate rules with new lines, spaces, or commas; quote paths that contain spaces.'
@@ -374,8 +380,9 @@ $body += Bullet -BoldPrefix 'Cleanup' -Text ' — when a rule excludes something
 $body += Bullet -BoldPrefix 'Validation' -Text ' — absolute paths, UNC paths, and .. traversal are rejected and logged. Defaults (global): *.tmp, *.log, ~$*, Thumbs.db.'
 $body += Spacer
 
-$body += H3 'Step 3 — SHA-256 Integrity Manifest'
-$body += Body 'After mirroring, every file in Backup_Current is hashed with SHA-256. The manifest is saved as _backup_manifest_sha256.json and also copied into the version snapshot folder for anomaly comparison on the next run.'
+$body += H3 'Step 3 — SHA-256 Integrity Manifest & Hash Chain'
+$body += Body 'After mirroring, every file in Backup_Current is hashed with SHA-256. The manifest is saved as _backup_manifest_sha256.json and copied into the version snapshot as _manifest_after.json for anomaly detection and point comparison. Metadata files (_backup_manifest_sha256.json, _manifest_before.json, _manifest_after.json, _backup_sources.json) are excluded from the manifest and scans.'
+$body += Body 'Each backup then appends an entry to Backup_Integrity\manifest_chain.json. The entry stores sequence number, UTC timestamp, manifest SHA-256, note, previous chain hash and its own chain hash computed over "PrevHash|Seq|Timestamp|ManifestSha256|Note" (starting from GENESIS). Any later edit or deletion of history breaks the chain and is detected by Verify Vault.'
 
 $body += H3 'Step 4 — Anomaly Detection'
 $body += Body 'The new manifest is compared against the previous run. If more than 40% of files changed their hash in a single run, a ransomware warning alert is triggered in the GUI and logged to the Windows Event Log in auto-backup mode. The threshold is configurable.'
@@ -436,12 +443,31 @@ $body += Bullet -Text 'Auto-backup mode: backup is aborted, event is logged to W
 $body += Spacer
 $body += Warn 'A VHD hash mismatch is a serious security event. Do not proceed without investigating the cause.'
 
+$body += H2 'Vault Integrity Verification (Full Scrub)'
+$body += Body 'With the vault open, Verify Vault runs Test-VaultIntegrity: every non-metadata file in Backup_Current is hashed and compared against _backup_manifest_sha256.json, reporting missing files, modified files, and extra/unexpected files. It also validates the manifest hash chain in Backup_Integrity\manifest_chain.json (recomputing every link from GENESIS) and checks that the current manifest hash matches the latest chain entry, so manifest tampering is detected too. Results are recorded in history as VERIFY or VERIFY-FAIL and summarised in the HTML report.'
+$body += Bullet -BoldPrefix 'Manifest chain' -Text ' — each backup and verification appends a hash-chained entry (PrevHash, Seq, Timestamp, ManifestSha256, Note, ChainHash). Editing or deleting an older entry breaks validation at that entry number. An upgraded vault without a chain is treated as valid and seeds the chain on first verification.'
+$body += Bullet -BoldPrefix 'History statuses' -Text ' — VERIFY (clean), VERIFY-FAIL (errors), DRILL (restore drill passed), DRILL-FAIL, RESTORE and RESTORE-WARN (restore results) appear in the history list and report with a Details column.'
+
+$body += H2 'Restore Drill'
+$body += Body 'The guided Restore Drill selects up to 5 evenly spaced files from the current manifest, copies them from Backup_Current to a temporary folder, verifies each copied file''s SHA-256 hash against the manifest, then deletes the temporary folder. A pass confirms both readability and content integrity; the result (files checked/verified and duration) is recorded as DRILL or DRILL-FAIL.'
+
+$body += H2 'Vault Repair (Self-Healing)'
+$body += Body 'Repair Vault restores the offline .vhd from a known-good copy when the vault file is damaged or a scrub fails. The vault must be locked and detached. Candidate sources are the configured secondary copy (matching .vhd file name, skipped if it resolves to the same path as the target) and VSS shadow copies of the drive hosting the vault. Before replacing, the chosen candidate is checked for a valid VHD footer signature (ASCII "conectix" in the last 512 bytes). The existing damaged .vhd is preserved beside it as <name>.vhd.damaged_<yyyyMMdd_HHmmss>, the replacement is copied in with read-only restored. After repair, open the vault and run Verify Vault / Restore Drill.'
+
 $body += H2 'Canary Files'
 $body += Body 'Hidden sentinel files named _canary_securevault.txt are planted in each source directory after every successful backup. Before the vault is mounted or unlocked, SecureVault verifies the existence and content of the canary in every source covered by a previous backup baseline (brand-new sources are not flagged). Ransomware that encrypts, deletes, or alters files in a source directory will damage the canary and trigger a pre-open alert before any encrypted data can reach the vault. In the GUI you can abort while the vault stays closed; auto-backup aborts with exit code 2 without mounting the vault.'
 $body += Code '_canary_securevault.txt content: "SecureVault canary — DO NOT DELETE OR MODIFY"'
 
 $body += H2 'Pre-Open Source Change Check'
 $body += Body 'After each successful backup SecureVault stores a metadata baseline of every non-excluded source file (size and LastWriteTimeUtc) at %APPDATA%\SecureVaultTool\source_baseline.json (or source_baseline_<profile>.json for named profiles). Before the vault is mounted or unlocked, both GUI OPEN+BACKUP and auto-backup compare the current source files against this baseline. If 40% or more of the files (and at least 5 files) changed since the last backup, a Source Change Alert warns of possible ransomware activity while the vault is still closed. In the GUI, Yes aborts (recommended) and No continues at your own risk; auto-backup aborts with exit code 4 and never opens the vault. Files excluded by current global or per-source rules are ignored, and the baseline is refreshed only after a successful backup.'
+
+$body += H2 'Continuous Ransomware Monitoring (ADV-03)'
+$body += Body 'While SecureVault is open, the continuous ransomware monitor watches every configured source folder with a background FileSystemWatcher (events buffered in a thread-safe C# queue) and rechecks hidden canary files on canary events and at least every 2 seconds. Global and per-source exclude rules are applied, repeated events for one file count once, and a Burst alert fires when at least 20 distinct non-excluded files change, are created, deleted or renamed within 10 seconds (configurable via MonitorBurstThreshold and MonitorBurstWindowSeconds).'
+$body += Bullet -BoldPrefix 'Alerts' -Text ': canary tampered/missing, mass activity burst, watcher buffer overflow/error, or an optional allowed-process policy violation. Each alert is logged in red, recorded in history as ALERT (with kind/details), written to Event Log, sent to the configured webhook, shown as a tray balloon and, in interactive mode, shown in a warning dialog. Alerts use a 60-second cooldown per kind/message.'
+$body += Bullet -BoldPrefix 'Optional Defender quick scan' -Text ': the Protection Layers checkbox "Trigger Windows Defender quick scan on detection" runs Start-MpScan -ScanType QuickScan in a hidden background PowerShell process when Defender is available.'
+$body += Bullet -BoldPrefix 'Optional allowed-process policy' -Text ': while the vault is open, processes whose executable is inside the vault drive or whose command line references the vault drive letter are compared against the allowed process list (default explorer.exe, powershell.exe, pwsh.exe; names with or without .exe or full paths accepted). The running SecureVault PowerShell process and system PIDs are ignored; unauthorized processes raise a ProcessPolicy alert.'
+$body += Bullet -BoldPrefix 'Backup pause' -Text ': during an active backup, alerts are non-blocking and set a pause flag; Start-VaultBackup stops at the next checkpoint (start, before/after each source mirror, before/after manifest generation, before completion), throws, and the GUI reports that the backup was paused. AutoBackup starts the monitor with the profile settings, applies the same checkpoints, locks the vault and exits with code 5.'
+$body += Body 'Settings are persisted per profile in the DPAPI-encrypted config: MonitorEnabled (default true), MonitorDefenderScan (default false), MonitorProcessPolicy (default false), MonitorAllowedProcesses (default explorer.exe, powershell.exe, pwsh.exe), MonitorBurstThreshold (default 20) and MonitorBurstWindowSeconds (default 10). Older configs without these fields load with those defaults. The monitor restarts when sources, global/per-source excludes, the active profile or the enable checkbox change, and its watchers/timer are disposed on FormClosed.'
 
 $body += H2 'Recovery Key'
 $body += Body 'During vault creation, the recovery key export dialog is shown in a forced loop. The user cannot advance past this step without either exporting the key or explicitly clicking "Cancel" to accept the risk of permanent data loss. The key is a plain text file recommended to be stored on an offline USB drive kept separately from the PC.'
@@ -471,6 +497,8 @@ $sRows += TableDataRow -Cells @('Execution Time Limit','2 hours') -Widths $sCols
 $sRows += TableDataRow -Cells @('Multiple Instances','IgnoreNew — prevents overlapping runs') -Widths $sCols -Alt $true
 $sRows += TableDataRow -Cells @('Run Level','Highest (Administrator)') -Widths $sCols -Alt $false
 $sRows += TableDataRow -Cells @('Logon Type','Interactive (uses saved DPAPI password)') -Widths $sCols -Alt $true
+$sRows += TableDataRow -Cells @('Post-backup verification','Optional "Verify after backup (SHA-256)" checkbox (VerifyAfterBackup, default off) — runs the full vault scrub after each scheduled backup') -Widths $sCols -Alt $false
+$sRows += TableDataRow -Cells @('Ransomware monitor (ADV-03)','Runs during auto-backup with the profile monitor settings (canary watch, burst detection, optional allowed-process policy and Defender quick scan); pause checkpoints abort with exit code 5 and still lock the vault') -Widths $sCols -Alt $true
 $body  += Table -Rows $sRows -TotalWidth 9072
 $body  += Spacer
 
@@ -478,6 +506,7 @@ $body += H2 'Auto-Backup Execution Sequence'
 $body += Numbered -Text 'Load DPAPI-encrypted config for the scheduled profile from disk'
 $body += Numbered -Text 'Verify canary files in all source directories — abort before mounting if a tracked canary is missing or tampered (exit code 2)'
 $body += Numbered -Text 'Compare current source files against the saved baseline — abort before mounting if >=40% (minimum 5 files) changed (exit code 4)'
+$body += Numbered -Text 'Start the continuous ransomware monitor with saved settings (canary watch, burst detection, optional allowed-process policy and Defender quick scan); backup pause checkpoints abort with exit code 5 and still lock the vault'
 $body += Numbered -Text 'Compute SHA-256 hash of .vhd file and verify against stored baseline — abort if mismatch'
 $body += Numbered -Text 'Mount VHD using diskpart scripting'
 $body += Numbered -Text 'Unlock BitLocker using DPAPI-saved password (no user interaction required)'
@@ -487,6 +516,7 @@ $body += Numbered -Text 'Run optional pre-backup PowerShell/batch script'
 $body += Numbered -Text 'Execute Start-VaultBackup: snapshot -> Robocopy mirror -> SHA-256 manifest -> anomaly check -> prune'
 $body += Numbered -Text 'Run optional post-backup PowerShell/batch script'
 $body += Numbered -Text 'Replant canary files in source directories and refresh the source change baseline'
+$body += Numbered -Text 'If "Verify after backup (SHA-256)" is enabled, run full vault verification (manifest + hash chain), record VERIFY or VERIFY-FAIL, and on failure send Event Log/webhook alerts and leave the existing secondary copy untouched'
 $body += Numbered -Text 'Re-arm WORM deny-delete, lock BitLocker, and dismount VHD via the shared Lock-VaultVHD helper'
 $body += Numbered -Text 'Verify Read-Only attribute was actually set on the .vhd file (Layer 2)'
 $body += Numbered -Text 'Create VSS snapshot (Layer 3)'
@@ -495,6 +525,7 @@ $body += Numbered -Text 'Report any protection-layer warnings in the log, event 
 $body += Numbered -Text 'Write result to Windows Event Log (Source: SecureVaultBackup, EventId: 1001)'
 $body += Numbered -Text 'Send webhook alert (Slack, Teams, Discord, or custom HTTP endpoint)'
 $body += Numbered -Text 'Prune auto-backup log files older than 30 days'
+$body += Body 'Exit codes: 0 success, 1 error, 2 canary alert, 3 insufficient space, 4 source change alert, 5 ransomware monitor paused the run (vault locked), 6 integrity verification failed (vault still locked, secondary copy preserved).'
 
 $body += H2 'Auto-Backup Log Files'
 $body += Body 'Each auto-backup run writes a timestamped log file:'
@@ -512,16 +543,17 @@ $body += H2 'Available Restore Points'
 $body += Bullet -BoldPrefix 'Latest (Backup_Current)' -Text ' — The most recent full mirror of all protected files. Always up to date.'
 $body += Bullet -BoldPrefix 'Version Snapshots' -Text ' — Timestamped delta snapshots listed newest-first. Each snapshot contains only the files that were changed or deleted in that run — the "old" versions before they were overwritten.'
 
-$body += H2 'Restore Dialog Features'
-$body += Bullet -Text 'Dropdown selector for restore point (version label shows date and time)'
-$body += Bullet -Text 'Tree-view browser of all files and folders in the selected restore point'
-$body += Bullet -Text 'Per-file and per-folder checkbox selection'
-$body += Bullet -Text 'Restore to a custom destination folder (browseable)'
-$body += Bullet -Text 'Restore to original location (reconstructs path relative to C:\)'
-$body += Bullet -Text 'Real-time restore log panel showing each file processed'
-
-$body += H2 'Known Limitation'
-$body += Warn 'Restore to original location currently reconstructs paths relative to C:\. Files backed up from non-C:\ drives (D:\, E:\, etc.) will be restored to their C:\ equivalents.'
+$body += H2 'Restore Dialog Features (Restore 2.0)'
+$body += Bullet -BoldPrefix 'Point selector:' -Text ' dropdown for Latest (Backup_Current) and version snapshots, newest first, labelled with date/time.'
+$body += Bullet -BoldPrefix 'Search:' -Text ' filters the tree by file name, folder name, or relative path (case-insensitive) and shows "Matches: N of M files"; checked selections are preserved while searching.'
+$body += Bullet -BoldPrefix 'Tree and preview:' -Text ' full recursive tree with per-file/per-folder checkboxes. Selecting a file shows its size, modified time and manifest SHA-256; common text/config/code types are previewed (up to 512 KB, first 12,000 characters) and common image types (PNG/JPG/BMP/GIF/ICO/TIF, up to 10 MB) are rendered in a thumbnail box. Folder selections show file count and total size.'
+$body += Bullet -BoldPrefix 'Compare Points tab:' -Text ' choose any two restore points and click Compare to list Added, Removed and Changed files (with size in point A and B) plus an Added/Removed/Changed/Unchanged summary. Point states come from _manifest_before.json / _backup_manifest_sha256.json, with legacy snapshots reconstructed from _manifest_after.json plus stored old files.'
+$body += Bullet -BoldPrefix 'Destination:' -Text ' restore to a chosen folder while preserving each file''s path relative to the backup root; empty folders are recreated too.'
+$body += Bullet -BoldPrefix 'Original location:' -Text ' tick "Restore to original location (uses stored source path metadata)". _backup_sources.json written with each backup maps flattened source names back to their real paths on D:\, E:\ or any drive. Unmapped paths and .. traversal are rejected and logged; older restore points without metadata fail clearly for original-location restore and should be restored to a folder instead.'
+$body += Bullet -BoldPrefix 'Conflict policy:' -Text ' If file exists offers Ask each time (Yes overwrite / No skip / Cancel abort), Overwrite all, Skip existing, or Keep both (rename) which writes "name (restored).ext", "name (restored 2).ext", etc.'
+$body += Bullet -BoldPrefix 'Post-restore verification:' -Text ' "Verify after restore (SHA-256)" is on by default; each copied file is checked against the restore-point manifest hash (or source/destination hash if no manifest entry) and mismatches are logged and counted.'
+$body += Bullet -BoldPrefix 'History and report:' -Text ' restores are logged as RESTORE or RESTORE-WARN with restored/skipped/failed/verified counts and duration, shown in the history list and HTML report.'
+$body += Bullet -BoldPrefix 'Activity log:' -Text ' real-time restore log panel showing each file restored, skipped, failed or verified, plus a final summary.'
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  SECTION 8 — ADDITIONAL FEATURES
@@ -546,8 +578,9 @@ $body += Body 'Individual files are overwritten with zeros in 3 passes (DoD-styl
 
 $body += H2 'HTML Backup Report'
 $body += Body 'Generates a fully styled HTML report covering:'
-$body += Bullet -Text 'Last 25 backup runs with status, file count, duration, and destination'
-$body += Bullet -Text 'Active protection layer status (BitLocker, Read-Only, VSS, CFA, Secondary Copy, Hash, Canary)'
+$body += Bullet -Text 'Last 25 runs (backups, restores, verifications, restore drills, monitor ALERT rows) with status, file count, duration, destination and Details'
+$body += Bullet -Text 'Latest verification, restore-drill and ransomware monitor alert summaries and manifest-chain protection status'
+$body += Bullet -Text 'Active protection layer status (BitLocker, Read-Only, VSS, CFA, Secondary Copy, Hash, Canary, Continuous Monitor)'
 $body += Bullet -Text 'Vault file path and current schedule status'
 $body += Body 'The report auto-opens in the default browser on generation.'
 
@@ -618,12 +651,15 @@ $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config.json','Default
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config_<profile>.json','Named profile settings — DPAPI-encrypted') -Widths $fCols -Alt $true
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd.dat','Saved vault password (Default profile) — DPAPI-encrypted') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd_<profile>.dat','Saved vault password (named profile) — DPAPI-encrypted') -Widths $fCols -Alt $true
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\backup_history.json','Last 25 backup run records') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\backup_history.json','Last 25 run records (backup, restore, verify, restore drill) with status and details') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vault_hash.dat','VHD integrity hash baseline — DPAPI-encrypted') -Widths $fCols -Alt $true
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\source_baseline.json','Default profile pre-open source change baseline (size + LastWriteTimeUtc)') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\source_baseline_<profile>.json','Named profile pre-open source change baseline') -Widths $fCols -Alt $true
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\profiles.json','Saved profile names and last active profile') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\AutoBackup_*.log','Per-run auto-backup logs (30-day retention)') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('Vault:\Backup_Current\_backup_sources.json','Original source path metadata for correct original-location restore') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('Vault:\Backup_Current\_backup_manifest_sha256.json','SHA-256 manifest of every backed-up file') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('Vault:\Backup_Integrity\manifest_chain.json','Hash-chained manifest history (backup and verification entries)') -Widths $fCols -Alt $false
 $body  += Table -Rows $fRows -TotalWidth 9072
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -640,11 +676,13 @@ $functions = @(
     @('Invoke-DiskpartScript',     'Runs diskpart with a unique temp script file and cleans it up in finally; returns exit code and output'),
     @('Test-VaultDiskAttached',    'Checks whether a specific .vhd is currently attached using Get-Disk location'),
     @('Test-DriveLetterInUse',     'Prechecks whether a drive letter is already assigned before create/mount'),
+    @('Test-VaultVolumeAssigned', 'Checks whether a drive letter is assigned to the specified vault even while the BitLocker volume is still locked (partition-to-disk location check)'),
+    @('Wait-VaultDrivePath',      'Waits for the unlocked drive filesystem path (e.g. W:\) to become accessible after BitLocker unlock or before backup'),
     @('New-VaultVHD',             'Validates path/letter, creates fixed VHD via diskpart, verifies the new drive letter and volume label, cleans up only this attempt on failure'),
-    @('Mount-VaultVHD',           'Attaches an existing VHD, clears read-only attribute, assigns the configured drive letter'),
+    @('Mount-VaultVHD',           'Idempotently attaches an existing VHD, clears read-only attribute, skips already-done attach/assign, accepts a locked BitLocker volume with its letter assigned, and reports a clear error if the vault is attached on another letter'),
     @('Dismount-VaultVHD',        'Locks BitLocker (skips if unencrypted), detaches VHD, verifies detach and throws if still attached; safe when already offline'),
     @('Enable-VaultBitLocker',    'Enables BitLocker XtsAes256 with password protector; returns $true/$false so create can warn instead of claiming clean success'),
-    @('Start-VaultBackup',        'Full backup pipeline: version snapshot -> Robocopy /MIR (with global + per-source /XF /XD excludes) -> SHA-256 manifest -> anomaly check -> prune'),
+    @('Start-VaultBackup',        'Full backup pipeline: version snapshot -> Robocopy /MIR (with global + per-source /XF /XD excludes) -> _backup_sources.json metadata -> SHA-256 manifest + manifest-chain append -> anomaly check -> prune'),
     @('Enable-VaultBitLocker',    'Formats the mounted VHD with BitLocker AES-256, sets password and recovery key protectors'),
     @('Unlock-VaultBitLocker',    'Shows styled password dialog (up to 3 attempts), supports DPAPI pre-fill of saved password'),
     @('Save-VaultPassword',       'DPAPI-encrypts the vault password and writes to vaultpwd.dat'),
@@ -654,12 +692,45 @@ $functions = @(
     @('Save-VhdHash',             'Computes SHA-256 of the .vhd file, DPAPI-encrypts with timestamp, stores in vault_hash.dat'),
     @('Test-VhdHash',             'Reads stored hash, recomputes current hash, returns $true if match, $false on mismatch'),
     @('Test-BackupAnomaly',       'Compares current SHA-256 manifest against previous; warns if >40% of files changed (configurable)'),
+    @('Get-StringSha256',         'Returns uppercase SHA-256 hash of a UTF-8 string (used for manifest-chain links)'),
+    @('Get-ManifestChainPath',    'Returns <Drive>:\Backup_Integrity\manifest_chain.json'),
+    @('Add-ManifestChainEntry',   'Appends a hash-chained entry (PrevHash, Seq, Timestamp, ManifestSha256, Note, ChainHash) for a manifest file'),
+    @('Test-ManifestChain',       'Recomputes every manifest-chain link and reports valid/broken entry; missing chain is treated as valid and not yet existing'),
+    @('Test-FolderIntegrity',     'Compares actual files under a folder against a manifest map; returns Total, Missing, Modified and Extra'),
+    @('Test-VaultIntegrity',      'Full scrub of Backup_Current: folder manifest comparison plus manifest-chain validation and latest-hash binding'),
+    @('Invoke-VaultVerification', 'Runs Test-VaultIntegrity, appends a verify chain entry, records VERIFY/VERIFY-FAIL history and logs details'),
+    @('Invoke-RestoreDrillFiles', 'Copies sampled manifest files to a work folder and verifies each SHA-256 against the manifest'),
+    @('Start-RestoreDrill',       'Guided restore drill (up to 5 sample files) in a temp folder with cleanup; records DRILL/DRILL-FAIL history'),
+    @('Test-VhdFileSignature',    'Checks a candidate .vhd ends with the ASCII VHD footer signature "conectix"'),
+    @('Get-VaultRepairCandidates','Lists repair sources: secondary-copy .vhd (if different path) and VSS snapshots of the vault drive'),
+    @('Restore-VaultFromCandidate','Validates candidate .vhd, preserves damaged vault as *.damaged_<timestamp>, copies replacement and restores read-only'),
+    @('Test-IsVaultMetadataName', 'True for vault metadata names excluded from manifests, scans, trees and restore copies'),
+    @('Get-BackupSourceName',     'Flattens a source path to its backup folder/file name'),
+    @('Get-BackupSourceMap',      'Reads _backup_sources.json into a name -> original path hashtable'),
+    @('Resolve-OriginalRestorePath','Maps a backup-relative path to its original source location; rejects unmapped paths and .. traversal'),
+    @('Get-NonConflictingPath',   'Returns a non-existing "name (restored).ext" / "name (restored N).ext" path'),
+    @('Test-RestoredFile',        'Verifies a restored copy matches its source (size + SHA-256)'),
+    @('Get-BackupFiles',          'Enumerates non-metadata files under a backup point, including hidden files'),
+    @('Get-BackupPointManifest',  'Returns rel -> SHA-256 map for a point using direct manifest, legacy _manifest_after reconstruction, or file scan'),
+    @('Compare-BackupPoints',     'Compares two restore points and returns Added/Removed/Changed/Unchanged rows with sizes and hashes'),
     @('Test-CanaryFiles',         'Pre-open check of source canary files (presence for tracked sources and content integrity) before mounting the vault'),
     @('Protect-CanaryFiles',      'Plants hidden _canary_securevault.txt sentinel files in source directories'),
     @('Get-SourceBaselinePath',   'Returns the per-profile source baseline path next to the config file (source_baseline.json / source_baseline_<profile>.json)'),
     @('Get-SourceStateMap',       'Walks non-excluded source files and records size + LastWriteTimeUtc metadata per source'),
     @('Save-SourceBaseline',      'Persists the source metadata baseline after a successful backup'),
     @('Test-SourceChangeAnomaly', 'Pre-open comparison of live source metadata against the baseline; alerts at >=40% and >=5 changed files; ignores currently excluded files'),
+    @('Initialize-MonitorEventType', 'Compiles the C# SecureVaultMonitorBuffer (thread-safe ConcurrentQueue) that receives FileSystemWatcher events off the UI thread'),
+    @('Start-RansomwareMonitor', 'Starts per-source FileSystemWatcher watchers, resets monitor state/cooldowns and attaches the UI drain timer'),
+    @('Restart-RansomwareMonitor', 'Rebuilds monitor watchers from the current source list, global/per-source exclude rules and current options'),
+    @('Stop-RansomwareMonitor', 'Disposes watchers and timer and clears monitor buffers/state on exit or when monitoring is disabled'),
+    @('Invoke-RansomwareMonitorTick', 'Drains buffered file events, applies excludes, prunes old events, runs the canary check, burst detection and optional process-policy check'),
+    @('Test-MonitorBurstAnomaly', 'Counts distinct non-excluded event paths within the burst window and builds a mass file activity burst alert at or above threshold'),
+    @('Find-UnauthorizedVaultProcesses', 'Flags processes with executables in or command lines referencing the open vault drive unless allowed by name/full path; skips system PIDs and current PID'),
+    @('Start-DefenderQuickScan', 'Launches Start-MpScan -ScanType QuickScan in a hidden background PowerShell process when Defender cmdlets exist; supports -DryRun'),
+    @('Invoke-RansomwareAlert', 'Cooldown-aware alert pipeline: log, ALERT history row, Event Log, webhook, tray balloon, status bar, optional Defender scan and interactive dialog; sets backup pause flag during backup'),
+    @('Test-MonitorBackupPausePoint', 'Runs a forced monitor tick at backup checkpoints and throws when the monitor has paused the backup'),
+    @('Update-RansomwareMonitorOptions', 'Refreshes monitor options and status label from the Protection Layers controls'),
+    @('Update-MonitorStatusLabel', 'Displays ACTIVE/disabled monitor status, watched source count, burst threshold/window and optional policy states'),
     @('Test-VaultSpace',          'Compares total source file size against available vault space; returns pass/fail'),
     @('Set-VaultReadOnly',        'Sets/clears read-only attribute, verifies actual IsReadOnly, retries with back-off, allowlists attrib.exe through CFA if blocked, returns $true/$false'),
     @('Enable-ShadowCopy',        'Creates VSS snapshot via Win32_ShadowCopy WMI, configures 10% shadow storage; returns $true/$false'),
@@ -672,19 +743,19 @@ $functions = @(
     @('Lock-VaultVHD',            'Shared lock sequence: WORM before detach, BitLocker lock, verified dismount, read-only, VSS, secondary copy; returns Warnings[]'),
     @('Remove-SecureFile',        '3-pass zero-overwrite with try/finally stream close, then Remove-Item; cipher /w for directories'),
     @('Change-VaultPassword',     'Snapshots existing protector IDs before adding new, removes only pre-existing ones — no GUID sort'),
-    @('Show-RestoreDialog',       'Point-in-time restore UI: restore point selector, tree-view, checkbox selection, destination choice'),
+    @('Show-RestoreDialog',       'Restore 2.0 UI: point selector, search, preview, Compare Points tab, conflict policy, original-path/relative-folder restore, optional SHA-256 verify and RESTORE/RESTORE-WARN history'),
     @('Register-BackupTask',      'Creates Windows Scheduled Task with StartWhenAvailable, 2h limit, IgnoreNew policy'),
     @('Get-AllBackupTasks',       'Returns all SecureVaultAutoBackup_* tasks from Task Scheduler'),
     @('Remove-BackupTask',        'Unregisters a specific scheduled task by name'),
     @('Get-BackupTaskStatus',     'Returns formatted status string for all schedules including next/last run times'),
     @('Send-WebhookAlert',        'HTTP POST with JSON payload to configured Slack/Teams/Discord/custom endpoint'),
     @('Send-EmailAlert',          'SMTP over TLS port 587 with credential-based auth; accepts To, From, Subject, Body'),
-    @('New-BackupReport',         'Generates styled HTML report of last 25 backup runs and protection layer status'),
+    @('New-BackupReport',         'Generates styled HTML report of last 25 runs (with Details), latest verification/drill summaries and protection layer status'),
     @('Test-PasswordStrength',    'Returns list of unmet requirements; empty list = strong password'),
     @('Get-VaultSizeSuggestion',  'Scans source paths, returns recommended vault size at 2.5× total source data'),
     @('Register-UsbWatcher',      'Starts WMI event watcher for Win32_VolumeChangeEvent type 2 (drive arrival)'),
     @('Test-VaultHealth',         'Runs chkdsk /scan on mounted vault drive, parses output for error keywords'),
-    @('Add-BackupHistory',        'Prepends run record to backup_history.json (capped at 25 entries)'),
+    @('Add-BackupHistory',        'Prepends run record to backup_history.json with optional Details (capped at 25 entries; statuses include OK/WARN/ERR/ALERT/VERIFY/VERIFY-FAIL/DRILL/DRILL-FAIL/RESTORE/RESTORE-WARN)'),
     @('Write-EventNotification',  'Writes to Windows Application Event Log (Source: SecureVaultBackup, EventId: 1001)')
 )
 
@@ -723,13 +794,15 @@ $body += Table -Rows $raRows -TotalWidth 9072
 $body += PageBreak
 $body += H1 '11. Known Limitations'
 
-$body += Bullet -BoldPrefix 'Restore original location:' -Text ' Paths are reconstructed relative to C:\. Files backed up from D:\, E:\, or other drives will restore to their C:\ equivalents. Source drive information is not stored in snapshot metadata.'
+$body += Bullet -BoldPrefix 'Restore-to-original metadata:' -Text ' Original-location restore requires _backup_sources.json written by a current backup. Older restore points without this metadata fail clearly for original-location restore and must be restored to a folder. Unmapped paths and .. traversal are always rejected.'
+$body += Bullet -BoldPrefix 'Restore drill sampling:' -Text ' The restore drill verifies up to 5 evenly spaced sample files; use Verify Vault for a full scrub of every file in Backup_Current.'
+$body += Bullet -BoldPrefix 'Repair sources:' -Text ' Repair Vault requires the vault to be locked and offline and needs an existing secondary copy or VSS snapshot of a valid VHD. Damaged files are preserved beside the vault as *.damaged_<timestamp>.'
 $body += Bullet -BoldPrefix 'VHD location:' -Text ' The vault .vhd file must reside on a local NTFS drive. Network paths (UNC or mapped drives) are not supported as the VHD host location.'
 $body += Bullet -BoldPrefix 'BitLocker edition:' -Text ' Requires Windows Pro, Enterprise, or Education. Windows Home edition users can still use the tool by unchecking the BitLocker option — the vault will be unencrypted.'
 $body += Bullet -BoldPrefix 'Administrator required:' -Text ' All operations require elevated privileges. Non-elevated usage is detected and displayed as a persistent warning in the UI header.'
 $body += Bullet -BoldPrefix 'VSS disk space:' -Text ' Shadow Copy creation requires available disk space on the host drive. The tool reserves up to 10% automatically via vssadmin, but this may fail on near-full drives.'
-$body += Bullet -BoldPrefix 'Tree-view depth:' -Text ' The restore dialog tree-view currently renders folders and their immediate children. Deep directory trees load all files under each top-level folder but without per-subfolder nodes.'
 $body += Bullet -BoldPrefix 'Single vault per profile:' -Text ' Each profile supports one VHD vault. Multiple vaults require multiple profiles.'
+$body += Bullet -BoldPrefix 'Continuous monitoring scope:' -Text ' Live canary watching and burst detection run on the SecureVault UI timer while the app is open or for the duration of a scheduled auto-backup run; SecureVault does not install a Windows service. Allowed-process checks use CIM process data every 5 seconds while the vault is open. A FileSystemWatcher buffer overflow raises a MonitorError alert rather than silently missing activity.'
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  SECTION 12 — CHANGELOG
@@ -750,7 +823,13 @@ $changes = @(
     @('Lock vault hardening',        'LOCK VAULT now uses one shared Lock-VaultVHD sequence. WORM is applied before BitLocker lock and detach, dismount failure throws instead of claiming success, read-only is verified and can use CFA-allowlisted attrib.exe, and layer failures are shown as warnings rather than a clean success dialog.'),
     @('Create vault hardening',      'CREATE VAULT validates drive-letter input, existing files and in-use letters before diskpart, verifies the new drive and label, cleans up only its own partial VHD on failure, and warns clearly when BitLocker encryption fails.'),
     @('Pre-open source checks',      'GUI OPEN+BACKUP and AutoBackup now verify canary files and compare source metadata against a per-profile baseline (source_baseline.json) before mounting/unlocking the vault. A Source Change Alert (>=40% and at least 5 files changed) lets the GUI abort with the vault still closed; AutoBackup aborts with exit code 4. Excluded files are ignored, brand-new sources no longer raise a missing-canary false alarm, and the baseline is refreshed after each successful backup.'),
-    @('Auto-backup log pruning',     'AutoBackup_*.log files accumulated indefinitely (730+ files/year at twice-daily). A pruning step now runs at the start of each auto-backup and removes logs older than 30 days.')
+    @('Auto-backup log pruning',     'AutoBackup_*.log files accumulated indefinitely (730+ files/year at twice-daily). A pruning step now runs at the start of each auto-backup and removes logs older than 30 days.'),
+    @('Restore Experience 2.0 (ADV-01)', 'Restore dialog now offers file/folder search with match count, text/image preview with metadata and manifest SHA-256, a Compare Points tab (Added/Removed/Changed/Unchanged), conflict policies (Ask/Overwrite/Skip/KeepBoth) with "(restored)" naming, restore-to-original using _backup_sources.json metadata for D:\ E:\ and other drives, relative-path folder restore, optional post-restore SHA-256 verification against the point manifest, and RESTORE/RESTORE-WARN history.'),
+    @('Integrity verification & manifest chain (ADV-02)', 'Every backup appends to a hash-chained history at Backup_Integrity\manifest_chain.json. Verify Vault runs a full scrub of Backup_Current against _backup_manifest_sha256.json (missing/modified/extra files), validates every chain link and binds the current manifest to the latest chain entry. Replaceable metadata names and hidden files are handled consistently.'),
+    @('Restore drill & one-click repair (ADV-02)', 'Restore Drill copies up to 5 sample files to a temp folder, verifies SHA-256 against the manifest, cleans up and records DRILL/DRILL-FAIL. Repair Vault lists secondary-copy and VSS-snapshot candidates (skipping a secondary path identical to the target), validates the VHD "conectix" signature, preserves the damaged vault as *.damaged_<timestamp>, replaces it and restores read-only.'),
+    @('Scheduled verify, history & report (ADV-02)', 'Section 5 adds a persisted "Verify after backup (SHA-256)" checkbox (VerifyAfterBackup, default false). Scheduled runs verify after backup, alert via log/Event Log/webhook on failure, exit with code 6, keep the last good secondary copy untouched, and still lock the vault. History list and HTML report show VERIFY/VERIFY-FAIL/DRILL/DRILL-FAIL/RESTORE/RESTORE-WARN statuses, a Details column and latest verification/drill summaries.'),
+    @('Mount/attach hardening (2026-12-28)', 'Fixed "Vault was attached but drive X: did not appear" when reopening a vault whose VHD was already attached and BitLocker-locked: Mount-VaultVHD is idempotent (skips already-done attach/assign), accepts a locked volume through partition-to-VHD letter verification (Test-VaultVolumeAssigned), reports a clear error if the vault is attached on a different letter, and Unlock/AutoBackup wait for the filesystem path (Wait-VaultDrivePath). OPEN+BACKUP/OPEN ONLY/AutoBackup skip the offline hash check while the disk is attached; AutoBackup verifies drive accessibility before copying.'),
+    @('Continuous ransomware monitoring (ADV-03)', 'Protection Layers now includes monitor enable, optional Defender quick scan on detection, and optional allowed-process policy with editable allowlist. A C# FileSystemWatcher queue plus UI timer continuously rechecks canaries and detects mass change/rename/delete bursts (default 20 distinct non-excluded files / 10 s), honoring global and per-source excludes. Alerts (canary, burst, process policy, watcher error) are recorded as ALERT history rows and sent to log, Event Log, webhook and tray balloon with 60-second cooldown; active backups pause at checkpoints in Start-VaultBackup and the GUI reports the pause. AutoBackup starts the monitor with saved settings, pauses at checkpoints, locks the vault and exits with code 5. Settings persist per profile (MonitorEnabled, MonitorDefenderScan, MonitorProcessPolicy, MonitorAllowedProcesses, MonitorBurstThreshold, MonitorBurstWindowSeconds) with backward-compatible defaults; watchers restart on source/exclude/profile changes and stop on FormClosed.')
 )
 $alt = $false
 foreach ($ch in $changes) {
