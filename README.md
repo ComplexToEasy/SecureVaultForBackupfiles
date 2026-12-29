@@ -49,9 +49,9 @@ automatically and opens the SecureVault window.
 
 ### 3. Set Encryption
 - Leave **Enable BitLocker Encryption** checked (recommended).
-- Enter and confirm a strong password (8+ characters).
+- Enter and confirm a strong password (12+ characters with uppercase, lowercase, digit and special character).
 - ⚠ **Write the password down and store it safely** — without it the vault cannot be opened.
-- You can also **export the recovery key** after creation (see below).
+- You can also **export the recovery key** after creation (see below). SecureVault verifies the recovery-key protector automatically during setup and records the password-change date for rotation reminders.
 
 ### 4. Add Backup Sources
 - **Add Folder** — whole directories (Documents, Desktop, project folders, …)
@@ -119,7 +119,10 @@ vault), the lock stops with an error and the vault remains mounted.
 | **Verify Vault** | Full integrity scrub of `Backup_Current`: compares every file against the SHA-256 manifest and validates the chained manifest history |
 | **Restore Drill** | Restores up to 5 sample files to a temporary folder, verifies their SHA-256 hashes against the manifest, cleans up and records the result |
 | **Repair Vault** | Replaces a damaged offline `.vhd` from the secondary copy or a VSS snapshot, preserving the damaged file as `*.damaged_<timestamp>` |
-| **Change Password** | Changes the vault password (with strength meter and optional update of the saved password) |
+| **Change Password** | Changes the vault password (with strength meter, verification of the new protector before removing the old one, optional update of the saved password) and resets the password age |
+| **Verify Recovery Key** | Checks that the open vault has a readable `RecoveryPassword` protector with a valid 48-digit recovery key; offers to add one if missing (Protection Layers) |
+| **Smartcard / YubiKey...** | Opens the certificate protector dialog to add or remove a BitLocker `PublicKey` (PIV smartcard / YubiKey) protector while the vault is open |
+| **Windows Hello / TPM** | Optional unlock gate (checkbox + **Check Windows Hello**) using Windows Hello verification and the saved DPAPI password where supported |
 | **HTML Report** | Generates a backup report with history and per-vault status for the current profile |
 | **Secure Delete** | Securely removes files |
 | **Vault selector / + / Rename / Remove** | Choose, add, rename or remove vaults in the current profile (Section 1) |
@@ -193,6 +196,55 @@ Additional options:
 - **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of file hashes changed.
 - **Network isolation warning** — alerts you if a network connection is active when opening the vault.
 - **3-2-1 status panel** — tracks whether you have 3 copies, on 2 media, with 1 off-site/secondary.
+
+---
+
+## Stronger Authentication (ADV-05)
+
+The **Protection Layers** panel includes a **Stronger Authentication** block with these
+optional controls (saved per vault in the profile config):
+
+- **Password rotation reminder and age display** — **Rotate password every N days**
+  (default `90`, `0` disables reminders). When a vault is created or its password is
+  changed, SecureVault records `PasswordChangedAt`; the status line shows the password
+  age and days remaining until rotation is due (green when fresh, red when overdue).
+  Opening/unlocking a vault whose password is overdue shows a one-time reminder per
+  session (age/rotation combination) telling you to use **Change Password**.
+- **Windows Hello / TPM-backed unlock (where supported)** — tick **Require Windows
+  Hello / TPM verification to unlock** (use **Check Windows Hello** to probe support on
+  this PC). On a locked vault, after Windows Hello verifies you, SecureVault uses the
+  optional DPAPI-saved password to unlock without the password dialog. If Windows Hello
+  is unavailable, cancelled or fails — or no saved password exists — it logs the reason
+  and falls back to the normal password dialog. The vault password is never bypassed
+  for auto-backup; this is a GUI convenience gate using the same per-vault saved
+  password. Windows Hello availability depends on the PC/user having a PIN, fingerprint
+  or face device configured.
+- **Smartcard / YubiKey protector support** — click **Smartcard / YubiKey...** while the
+  vault is open to list user certificates (`CurrentUser\My` with a private key) and the
+  vault's BitLocker protectors. Selecting a certificate and clicking **Add Selected
+  Certificate as Protector** adds a BitLocker certificate (`PublicKey`) protector via
+  `manage-bde -protectors -add <drive>: -Certificate -ct <thumbprint>` (requires an
+  elevated session). **Remove Selected PublicKey Protector** removes only a `PublicKey`
+  protector and refuses if no `Password` protector would remain, so the password unlock
+  path is never lost. The dialog lists the result of each action and logs it.
+- **Recovery-key verification** — after creating an encrypted vault (after the recovery
+  key export prompt), SecureVault calls `Test-VaultRecoveryKey` to confirm a readable
+  `RecoveryPassword` protector with a valid 48-digit recovery key exists and logs the
+  result, warning if setup verification fails. Run **Verify Recovery Key** at any time
+  while the vault is open to re-check it; if the protector is missing, the dialog offers
+  to add one (`-CreateIfMissing`, requires the vault to be unlocked).
+- **Optional auto-lock timeout** — **Auto-lock after N minutes open** (default `0` =
+  off, up to 1440). When enabled, SecureVault starts a timer after the vault is opened
+  or created and refreshes it when a backup finishes; if the vault remains open for the
+  configured time it locks and dismounts using the shared `Lock-VaultVHD` flow (applying
+  the selected read-only, VSS, WORM and secondary-copy layers), updates the dashboard
+  and shows a tray notification. Auto-lock defers while a backup or another lock is in
+  progress and stops when you lock the vault normally or close the app.
+
+All four per-vault settings persist in the DPAPI-encrypted config as
+`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock` and
+`AutoLockMinutes`; older configs load with safe defaults (`PasswordRotationDays = 90`,
+`UseWindowsHelloUnlock = false`, `AutoLockMinutes = 0`).
 
 ---
 
@@ -317,6 +369,12 @@ After creating an encrypted vault, click **Key** to export the BitLocker recover
 key. Store it offline — on a USB drive kept unplugged, printed paper, or a password
 manager. **If you forget the password, the recovery key is the only way in.**
 
+During encrypted-vault setup SecureVault immediately verifies that the vault has a
+readable `RecoveryPassword` protector with a valid 48-digit recovery key and reports the
+result in the log (and a warning if verification fails). Use **Verify Recovery Key** in
+**Protection Layers** at any time while the vault is open to repeat the check; if the
+protector is missing, SecureVault offers to add a new one while the vault is unlocked.
+
 There is no backdoor and no password recovery built into the tool.
 
 ---
@@ -327,7 +385,7 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings and monitor settings |
+| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings, monitor settings and per-vault authentication settings (`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`) |
 | `config_<profile>.json` | Per-profile settings for named profiles, same format (DPAPI-encrypted) |
 | `vaultpwd.dat` / `vaultpwd_<profile>.dat` | Optional saved password for the primary vault of the Default/named profile (Windows DPAPI) |
 | `vaultpwd_<profile>_<vaultId>.dat` | Optional saved password for a non-primary vault (Windows DPAPI) |
@@ -387,6 +445,10 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | "Restore Conflict" prompt | Choose Yes to overwrite, No to skip, Cancel to abort — or preselect a policy in *If file exists* (Overwrite all / Skip existing / Keep both) |
 | Scheduled verify failed (exit 6) | Check the `AutoBackup_*.log`, Event Log and webhook alert. The vault is still locked and the existing secondary copy was intentionally left unchanged for repair |
 | Backup is too large (e.g. project folders) | Add `node_modules`, `.bin`, `dist`, etc. to **Exclude rules** (global) or to a selected source's own rules; the next backup removes them from `Backup_Current` and size suggestions account for them |
+| Windows Hello checkbox turns itself off / says unavailable | Run **Check Windows Hello** — this PC/user needs a PIN, fingerprint or face device configured. The password prompt always remains available, and Windows Hello unlock also needs a saved DPAPI password for the vault |
+| Smartcard / YubiKey protector cannot be added | Open and unlock the vault first, run SecureVault as Administrator, and make sure a current user certificate with a private key is present in `CurrentUser\My`. Remove only `PublicKey` protectors; the last password protector is never removed |
+| "Password rotation due" reminder | Change the vault password from **Protection Layers → Change Password** to reset the age, or set **Rotate password every** to `0` to turn reminders off |
+| Vault locks unexpectedly while open | Auto-lock timeout is active (**Auto-lock after N minutes open**). Set it to `0` to disable; auto-lock is deferred while a backup or lock is running |
 
 ---
 

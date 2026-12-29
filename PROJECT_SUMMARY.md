@@ -3,7 +3,7 @@
 **Brand:** Complex To Easy  
 **Developer:** Aarif Rashid
 
-_Last updated: 2026-12-28 (Restore 2.0 + integrity verification, restore drill and repair)_
+_Last updated: 2026-12-29 (multiple vaults per profile, stronger authentication, password-change hardening)_
 
 ## What it is
 
@@ -16,7 +16,7 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~292 KB, ~5,850 lines, parses clean)
+├── SecureVaultBackup.ps1          # Main application (~451 KB, ~8,520 lines, parses clean)
 ├── Launch_SecureVault.bat         # Launcher — elevates to Admin, starts the GUI (branded banner)
 ├── README.md                      # End-user guide
 ├── SecureVault_Documentation.docx # Generated reference document
@@ -61,8 +61,21 @@ D:\Projects\SecureVaultForBackupfiles\
    history, guided restore drill, and one-click `.vhd` repair from secondary copy or VSS
    snapshot (preserving the damaged file as `*.damaged_<timestamp>`). Optional
    `VerifyAfterBackup` runs the scrub after scheduled auto-backup.
-6. **Change password** — password-strength checked, optionally updates the DPAPI-saved password.
-7. **Continuous ransomware monitoring (ADV-03)** — while the app is open, a
+6. **Change password** — strengthens the confirmation/validation flow, verifies the new
+   BitLocker password protector before removing old protectors, optionally updates the
+   DPAPI-saved password (reporting failures), and records `PasswordChangedAt` for
+   rotation reminders.
+7. **Multiple vaults per profile (ADV-04)** — each profile holds a vault list (`Vaults`)
+   with stable ids, names, paths, mount letters and complete per-vault settings; the
+   header **Vault** selector supports add/rename/remove, storage (history, hash, saved
+   password, source baseline, schedules) is scoped per vault, and the dashboard/HTML
+   report show per-vault status. Legacy single-vault configs migrate transparently.
+8. **Stronger authentication (ADV-05)** — password rotation reminders with age display,
+   optional Windows Hello verification gate for GUI unlock (using the saved DPAPI
+   password, with password-prompt fallback), smartcard/YubiKey BitLocker certificate
+   protector management, recovery-key verification during setup plus a manual button,
+   and an optional auto-lock timer using the shared `Lock-VaultVHD` flow.
+9. **Continuous ransomware monitoring (ADV-03)** — while the app is open, a
    `FileSystemWatcher`-backed monitor watches source changes and rechecks canary files,
    flags mass change/rename/delete bursts per source (honoring global/per-source
    exclude rules), optionally runs an allowed-process policy while the vault is open,
@@ -76,6 +89,8 @@ D:\Projects\SecureVaultForBackupfiles\
 |---|---|
 | Vault lifecycle | `Invoke-DiskpartScript`, `Test-VaultDiskAttached`, `Test-DriveLetterInUse`, `Test-VaultVolumeAssigned`, `Wait-VaultDrivePath`, `New-VaultVHD`, `Mount-VaultVHD`, `Dismount-VaultVHD`, `Lock-VaultVHD`, `Test-VaultDiskSpace`, `Test-VaultSpace`, `Get-VaultSizeSuggestion` |
 | Encryption | `Enable-VaultBitLocker`, `Unlock-VaultBitLocker`, `Export-RecoveryKey`, `Change-VaultPassword`, `Test-PasswordStrength` |
+| Stronger auth (ADV-05) | `Test-VaultRecoveryKey`, `Wait-WinRtOperation`, `Test-WindowsHelloSupport`, `Request-WindowsHelloVerification`, `Test-VaultWindowsHelloConfigured`, `Invoke-ManageBde`, `Get-VaultCertificateKind`, `Get-VaultSmartcardCertificates`, `Get-VaultSmartcardProtectors`, `Add-VaultSmartcardProtector`, `Remove-VaultSmartcardProtector`, `Update-SmartcardProtectorList`, `Update-SmartcardCertificateList`, `Show-SmartcardDialog`, `Get-PasswordAgeInfo`, `Set-VaultPasswordChangedAt`, `Update-PasswordAgeStatus`, `Show-PasswordRotationReminder`, `Get-VaultAutoLockMinutes`, `Start-AutoLockTimer`, `Stop-AutoLockTimer`, `Invoke-VaultAutoLock` |
+| Multiple vaults (ADV-04) | `Get-DefaultVaultSettings`, `Get-VaultSettingsFromUI`, `ConvertTo-VaultEntryHashtable`, `Get-NormalizedVaultList`, `Find-VaultEntry`, `Get-VaultEntryField`, `Get-SelectedVaultEntry`, `Sync-CurrentVaultEntry`, `Apply-VaultSettingsToUI`, `Update-VaultSelector`, `Add-ProfileVaultEntry`, `Rename-ProfileVault`, `Remove-ProfileVault`, `Update-VaultStoragePaths`, `ConvertTo-ScopedVaultStorage` |
 | Backup engine | `Start-VaultBackup`, `Add-BackupHistory`, `Get-BackupHistory`, `New-BackupReport`; writes `_backup_sources.json` and appends to the manifest chain |
 | Restore 2.0 | `Show-RestoreDialog`, `Get-BackupSourceName`, `Get-BackupSourceMap`, `Resolve-OriginalRestorePath`, `Get-NonConflictingPath`, `Test-RestoredFile`, `Get-BackupFiles`, `Test-IsVaultMetadataName`, `Get-BackupPointManifest`, `Compare-BackupPoints` |
 | Integrity & repair | `Get-StringSha256`, `Get-ManifestChainPath`, `Add-ManifestChainEntry`, `Test-ManifestChain`, `Test-FolderIntegrity`, `Test-VaultIntegrity`, `Invoke-VaultVerification`, `Invoke-RestoreDrillFiles`, `Start-RestoreDrill`, `Test-VhdFileSignature`, `Get-VaultRepairCandidates`, `Restore-VaultFromCandidate` |
@@ -86,16 +101,17 @@ D:\Projects\SecureVaultForBackupfiles\
 | Automation | `Register-BackupTask`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
 | Alerts / notifications | `Write-EventNotification`, `Show-BalloonTip`, `Send-WebhookAlert`, `Send-EmailAlert`, tray icon |
 | UI | WinForms GUI with dashboard, 3-2-1 status panel, schedule list, history list, settings, log |
-| Config / secrets | Config + history + hash + profiles stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI |
+| Config / secrets | Config + history + hash + profiles stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false) and `AutoLockMinutes` (default 0=off) |
 
 ### Stored data locations (`%APPDATA%\SecureVaultTool\`)
 
-- `config.json` — Default profile vault path, mount letter, backup sources, monitor settings (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`), and other settings (DPAPI-encrypted)
-- `config_<profile>.json` — settings for each named profile, including the same monitor settings (DPAPI-encrypted); older configs without monitor fields load with safe defaults
-- `vaultpwd.dat` / `vaultpwd_<profile>.dat` — optional DPAPI-protected saved vault password per profile
-- `backup_history.json` — run history including backup, restore, verify, drill and monitor alert records (`VERIFY`, `VERIFY-FAIL`, `DRILL`, `DRILL-FAIL`, `RESTORE`, `RESTORE-WARN`, `ALERT`, with optional `Details`)
-- `vault_hash.dat` — `.vhd` integrity baseline
-- `source_baseline.json` / `source_baseline_<profile>.json` — pre-open source change-detection baseline (size + LastWriteTimeUtc per non-excluded file, per profile)
+- `config.json` — Default profile settings (DPAPI-encrypted): `Vaults` array (per-vault name, id, path, mount letter, sources, excludes, protection layers, monitor and authentication settings), `SelectedVault`/`SelectedVaultId`, top-level selected-vault fields, and monitor/authentication fields (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`, `PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`)
+- `config_<profile>.json` — settings for each named profile, same vault-list format (DPAPI-encrypted); legacy single-vault and older configs load with safe defaults
+- `vaultpwd.dat` / `vaultpwd_<profile>.dat` — optional DPAPI-protected saved vault password for the primary vault per profile
+- `vaultpwd_<profile>_<vaultId>.dat` — saved password for non-primary vaults (or `vaultpwd_<vaultId>.dat` for Default)
+- `backup_history.json` / `backup_history_<profile>.json` and `backup_history_<profile>_<vaultId>.json` — per-vault run history including backup, restore, verify, drill and monitor alert records (`VERIFY`, `VERIFY-FAIL`, `DRILL`, `DRILL-FAIL`, `RESTORE`, `RESTORE-WARN`, `ALERT`, with optional `Details`)
+- `vault_hash.dat` / `vault_hash_<profile>.dat` and `vault_hash_<profile>_<vaultId>.dat` — per-vault `.vhd` integrity baselines
+- `source_baseline.json` / `source_baseline_<profile>.json` and `source_baseline_<profile>_<vaultId>.json` — per-vault pre-open source change-detection baselines (size + LastWriteTimeUtc per non-excluded file)
 - `profiles.json` — named profile list and last active profile
 - Scheduled tasks: `SecureVaultAutoBackup_<n>` — each task stores its profile in the description and passes `-AutoBackup -ProfileName "<profile>"` so it loads that profile's config and saved password
 
@@ -120,9 +136,12 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   `#FFA500`, primary text `#DCE1F0`, muted text `#8B95B8`, brand gold `#F5C551`.
 - **Layout:** 820×756 fixed window; 92 px header with a vector shield/keyhole logo,
   16 pt teal wordmark, gold brand line, developer credit, subtitle, live
-  vault-status line, profile selector and admin-status indicator; scrollable
+  vault-status line, profile and vault selectors and admin-status indicator; scrollable
   card-based content area with 1 px outlines around each numbered section (①–⑦);
-  two-row action bar (including Verify Vault, Restore Drill and Repair Vault); activity
+  the Protection Layers panel includes the Stronger Authentication block (rotation days,
+  password age, Windows Hello, auto-lock, Verify Recovery Key, Smartcard / YubiKey) and
+  lower sections are shifted to keep progress/log/history non-overlapping; two-row
+  action bar (including Verify Vault, Restore Drill and Repair Vault); activity
   log; 25-run backup history; status bar with brand and developer credit. The restore
   dialog (1086×680) has restore-point selector, search box with match counts, tree,
   destination/browse, original-location checkbox, conflict policy combo, optional
@@ -229,9 +248,40 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   skip the offline VHD hash check when the disk is already attached, and AutoBackup
   waits after unlocking and verifies the drive is accessible before copying; the
   auto-backup error path still detaches an attached/locked vault.
+- Password-change hardening (2026-12-29): `Change-VaultPassword` validates inside the
+  dialog, uses case-sensitive confirmation, verifies the new BitLocker password
+  protector before removing old protectors, reports DPAPI saved-password update
+  failures, uses dialogs/logging, and `Save-VaultPassword` now returns `$true/$false`.
+  README password requirement corrected to 12+ chars with complexity.
+- Multiple Vaults per Profile (ADV-04): each profile stores a `Vaults` list with stable
+  ids (`v_<8hex>`, primary `primary`), names, paths, mount letters and full settings
+  snapshots. Header **Vault** selector supports select/add/rename/remove (blocked while a
+  vault is open or a backup/lock is running). Schedules, history, VHD hash, saved
+  password and source baseline are scoped per vault; dashboard and HTML report show
+  per-vault status. Legacy one-vault configs upgrade transparently while keeping old
+  file names for the primary vault. Earlier harness checks for profile/schedule/
+  source/restore/integrity/monitor suites pass.
+- Stronger Authentication (ADV-05): per-vault `PasswordChangedAt` +
+  `PasswordRotationDays` power an age/overdue status label and one-time overdue
+  reminder; `Test-VaultRecoveryKey` verifies a readable 48-digit RecoveryPassword
+  protector during encrypted-vault setup and via the **Verify Recovery Key** button
+  (offering to create one if missing while unlocked). Optional Windows Hello unlock is
+  gated by `UserConsentVerifier` (WinRT, PS 5.1 STA), uses the saved DPAPI password via
+  `Unlock-BitLocker` + `Wait-VaultDrivePath`, and always falls back to the password
+  prompt if unavailable/cancelled/failed/no saved password; enabling requires support
+  and a saved DPAPI password. Smartcard/YubiKey dialog lists `CurrentUser\My`
+  certificates and BitLocker protectors, adds a `PublicKey` protector with
+  `manage-bde -protectors -add <mount> -Certificate -ct <thumbprint>` (confirming via
+  `Get-BitLockerVolume`), removes only `PublicKey` protectors and refuses if no
+  `Password` protector would remain. Optional `AutoLockMinutes` timer locks via
+  `Lock-VaultVHD` after the vault stays open, defers during backup/lock, refreshes on
+  successful backup and stops on normal lock/exit. Harness: 42/42 checks in PowerShell
+  5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe);
+  real BitLocker/smartcard/Windows Hello hardware paths still require live validation
+  on an elevated machine with compatible hardware.
 - README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
   `SecureVault_Documentation.docx` describe the current lock/create, restore,
-  integrity and continuous-monitoring behavior.
+  integrity, continuous-monitoring, multiple-vault and stronger-authentication behavior.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and

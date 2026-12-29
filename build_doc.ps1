@@ -430,11 +430,19 @@ $body += H1 '5. Security Architecture'
 
 $body += H2 'Password Security'
 $body += Body 'The vault password flow is designed so that the correct password can never be bypassed, even when saved:'
-$body += Numbered -Text 'User sets password at vault creation (strength-validated in real time)'
-$body += Numbered -Text 'Password is encrypted with DPAPI (ProtectedData.Protect, CurrentUser scope) and stored at %APPDATA%\SecureVaultTool\vaultpwd.dat'
-$body += Numbered -Text 'On every unlock, the password dialog is always shown — the saved password is only used to pre-fill the field, not to silently unlock'
-$body += Numbered -Text 'Exception: auto-backup mode (Task Scheduler, no GUI) uses the saved password silently — this is the only silent path'
-$body += Numbered -Text 'After 3 incorrect attempts the dialog closes and displays recovery key guidance'
+$body += Numbered -Text 'User sets password at vault creation (12+ characters with uppercase, lowercase, digit and special character, strength-validated in real time)'
+$body += Numbered -Text 'Password is encrypted with DPAPI (ProtectedData.Protect, CurrentUser scope) and stored per vault at %APPDATA%\SecureVaultTool\vaultpwd.dat (or vaultpwd_<profile>_<vaultId>.dat)'
+$body += Numbered -Text 'On every GUI unlock, the password dialog is shown and the saved password is only used to pre-fill the field. After 3 incorrect attempts the dialog closes and displays recovery key guidance'
+$body += Numbered -Text 'Exceptions: auto-backup mode (Task Scheduler, no GUI) uses the saved password silently; and when the vault has "Require Windows Hello / TPM verification to unlock" enabled on a supported PC, a successful Windows Hello verification allows the saved DPAPI password to unlock the vault without typing it. If Hello is unavailable, cancelled or fails, the password dialog is still shown'
+$body += Numbered -Text 'Change Password validates the new password in the dialog, verifies the new BitLocker password protector before removing old protectors, reports saved-password update failures, and records PasswordChangedAt'
+
+$body += H2 'Stronger Authentication (ADV-05)'
+$body += Body 'The Protection Layers panel includes a Stronger Authentication block. All settings are stored per vault in the DPAPI-encrypted profile config and older configs load with safe defaults.'
+$body += Bullet -BoldPrefix 'Password rotation reminders and age display' -Text ': PasswordChangedAt is stamped when a vault is created with encryption or its password is changed. PasswordRotationDays defaults to 90 (0 disables reminders). The status line shows the tracked age and days until rotation is due (green when fresh, red when overdue), and opening/unlocking an overdue vault shows a once-per-session reminder per age/rotation key.'
+$body += Bullet -BoldPrefix 'Windows Hello / TPM-backed unlock' -Text ': UseWindowsHelloUnlock (default false) gates GUI unlock with UserConsentVerifier (WinRT) where the PC/user has a PIN, fingerprint or face device configured. After successful verification, the saved DPAPI password is used with Unlock-BitLocker and Wait-VaultDrivePath; otherwise the app logs the reason and falls back to the password dialog. Enabling requires Windows Hello support and a saved DPAPI password; auto-backup keeps its silent saved-password path.'
+$body += Bullet -BoldPrefix 'Smartcard / YubiKey protector' -Text ': the Smartcard / YubiKey dialog lists CurrentUser\My certificates with private keys and the open vault''s BitLocker protectors. Adding a protector runs manage-bde -protectors -add <drive>: -Certificate -ct <thumbprint> and confirms a new PublicKey protector through Get-BitLockerVolume; removing only removes PublicKey protectors and refuses if no Password protector would remain. Requires an elevated session and a compatible PIV smartcard/YubiKey certificate.'
+$body += Bullet -BoldPrefix 'Recovery-key verification' -Text ': Test-VaultRecoveryKey runs automatically after encrypted-vault setup (after the export prompt) and from the Verify Recovery Key button. It checks for a readable RecoveryPassword protector whose key has the 48-digit format; when missing while the vault is unlocked it can add one if requested. Results are logged and failures shown.'
+$body += Bullet -BoldPrefix 'Auto-lock timeout' -Text ': AutoLockMinutes (default 0 = off, up to 1440) starts a 15-second UI timer after a vault opens/creates, refreshes on successful backup, and locks/dismounts after the vault has stayed open for the configured time using Lock-VaultVHD with the selected read-only, VSS, WORM and secondary-copy settings. It defers while a backup or lock is in progress, shows a tray notification, updates the dashboard, and stops on normal lock or exit.'
 
 $body += H2 'VHD Integrity Verification'
 $body += Body 'Before every mount, a SHA-256 hash of the entire .vhd file is computed and compared against a DPAPI-encrypted baseline stored at %APPDATA%\SecureVaultTool\vault_hash.dat. A mismatch indicates the vault was modified while offline (e.g. by ransomware targeting backup files directly).'
@@ -470,7 +478,7 @@ $body += Bullet -BoldPrefix 'Backup pause' -Text ': during an active backup, ale
 $body += Body 'Settings are persisted per profile in the DPAPI-encrypted config: MonitorEnabled (default true), MonitorDefenderScan (default false), MonitorProcessPolicy (default false), MonitorAllowedProcesses (default explorer.exe, powershell.exe, pwsh.exe), MonitorBurstThreshold (default 20) and MonitorBurstWindowSeconds (default 10). Older configs without these fields load with those defaults. The monitor restarts when sources, global/per-source excludes, the active profile or the enable checkbox change, and its watchers/timer are disposed on FormClosed.'
 
 $body += H2 'Recovery Key'
-$body += Body 'During vault creation, the recovery key export dialog is shown in a forced loop. The user cannot advance past this step without either exporting the key or explicitly clicking "Cancel" to accept the risk of permanent data loss. The key is a plain text file recommended to be stored on an offline USB drive kept separately from the PC.'
+$body += Body 'During vault creation, the recovery key export dialog is shown in a forced loop. The user cannot advance past this step without either exporting the key or explicitly clicking "Cancel" to accept the risk of permanent data loss. The key is a plain text file recommended to be stored on an offline USB drive kept separately from the PC. Immediately after export, SecureVault runs Test-VaultRecoveryKey to verify that a readable RecoveryPassword protector with a valid 48-digit key exists and logs the outcome (warning on failure). The Verify Recovery Key button in Protection Layers repeats the test while the vault is open and offers to add a missing protector.'
 
 $body += H2 'Config Encryption'
 $body += Body 'All settings are saved encrypted with DPAPI. Legacy plain-text config.json files from older versions are automatically detected, re-encrypted with DPAPI, and written back on first launch — the unencrypted copy is replaced immediately.'
@@ -483,8 +491,8 @@ $body += Code '%APPDATA%\SecureVaultTool\vault_hash.dat — DPAPI-encrypted'
 # ══════════════════════════════════════════════════════════════════════════════
 $body += PageBreak
 $body += H1 '6. Scheduled / Auto-Backup Mode'
-$body += Body 'SecureVault supports multiple independent backup schedules via Windows Task Scheduler. Each schedule registers a separate task named SecureVaultAutoBackup_N. The task remembers the profile it was created under and invokes the script with -AutoBackup -ProfileName "<profile>", so each schedule loads its own DPAPI-encrypted config and saved password. All auto-backup runs are completely silent — no GUI is shown.'
-$body += Body 'The schedule list displays a Profile column showing which profile each task will use.'
+$body += Body 'SecureVault supports multiple independent backup schedules via Windows Task Scheduler. Each schedule registers a separate task named SecureVaultAutoBackup_N. The task remembers the profile it was created under and invokes the script with -AutoBackup -ProfileName "<profile>", so each schedule loads its own DPAPI-encrypted config and saved password. Once a profile has multiple vaults or a non-primary vault is selected, the task is also pinned with -VaultName "<name>" -VaultId "<id>" (resolved id-first, then name; legacy tasks without vault arguments bind the primary vault). All auto-backup runs are completely silent — no GUI is shown.'
+$body += Body 'The schedule list displays Profile and Vault columns showing which profile/vault each task will use (removed vaults show as Unknown vault).'
 
 $body += H2 'Scheduler Configuration'
 $sCols  = @('2268','6804')
@@ -499,11 +507,12 @@ $sRows += TableDataRow -Cells @('Run Level','Highest (Administrator)') -Widths $
 $sRows += TableDataRow -Cells @('Logon Type','Interactive (uses saved DPAPI password)') -Widths $sCols -Alt $true
 $sRows += TableDataRow -Cells @('Post-backup verification','Optional "Verify after backup (SHA-256)" checkbox (VerifyAfterBackup, default off) — runs the full vault scrub after each scheduled backup') -Widths $sCols -Alt $false
 $sRows += TableDataRow -Cells @('Ransomware monitor (ADV-03)','Runs during auto-backup with the profile monitor settings (canary watch, burst detection, optional allowed-process policy and Defender quick scan); pause checkpoints abort with exit code 5 and still lock the vault') -Widths $sCols -Alt $true
+$sRows += TableDataRow -Cells @('Vault scoping (ADV-04)','Pinned with -VaultName/-VaultId for multi-vault or non-primary vaults; resolves id first then name; missing pinned vault aborts with exit code 1 before mounting') -Widths $sCols -Alt $false
 $body  += Table -Rows $sRows -TotalWidth 9072
 $body  += Spacer
 
 $body += H2 'Auto-Backup Execution Sequence'
-$body += Numbered -Text 'Load DPAPI-encrypted config for the scheduled profile from disk'
+$body += Numbered -Text 'Load the DPAPI-encrypted config for the scheduled profile and resolve the pinned vault (-VaultId, then -VaultName, else primary) — abort with exit code 1 if the vault is missing'
 $body += Numbered -Text 'Verify canary files in all source directories — abort before mounting if a tracked canary is missing or tampered (exit code 2)'
 $body += Numbered -Text 'Compare current source files against the saved baseline — abort before mounting if >=40% (minimum 5 files) changed (exit code 4)'
 $body += Numbered -Text 'Start the continuous ransomware monitor with saved settings (canary watch, burst detection, optional allowed-process policy and Defender quick scan); backup pause checkpoints abort with exit code 5 and still lock the vault'
@@ -565,6 +574,12 @@ $body += H2 'Multi-Profile Support'
 $body += Body 'Multiple named vault profiles can be created (e.g. Work, Personal, ProjectX). Each profile maintains its own DPAPI-encrypted config file and saved password; the Default profile keeps the original config.json / vaultpwd.dat files. Switching profiles in the header dropdown saves the current profile first, then loads the new one. New profiles start from clean defaults instead of inheriting the current profile, the last active profile is restored on next launch, and re-entering an existing name in + simply switches to it.'
 $body += Code 'Config per profile: %APPDATA%\SecureVaultTool\config_<ProfileName>.json'
 
+$body += H2 'Multiple Vaults per Profile (ADV-04)'
+$body += Body 'Each profile can hold a list of vaults. Every vault entry stores a stable id (primary vault = primary; added vaults = v_<8hex>), a unique name (1-60 characters using letters, numbers, spaces and _ . - ( ) + @ #), its .vhd path, mount letter and a complete settings snapshot (sources, global/per-source excludes, protection layers, scripts, webhook, monitor, verify-after-backup, WORM, authentication settings). The compact Vault dropdown and + / Rename / Remove buttons sit beside the Profile selector in Section 1.'
+$body += Bullet -BoldPrefix 'Selecting a vault' -Text ': saves the current vault, applies the selected vault''s settings to the UI, and refreshes vault-scoped history, dashboard, schedules and 3-2-1 status (restarting the ransomware monitor if active).'
+$body += Bullet -BoldPrefix 'Adding / renaming / removing' -Text ': adding creates an entry with defaults and an unused mount letter (naming the untouched first placeholder instead if present); renaming keeps the stable id so schedules keep working; removing deletes only the profile entry while the .vhd, history, hash, saved password and baseline remain on disk. At least one vault remains, and switching/adding/renaming/removing is blocked while a vault is open or a backup/lock is running.'
+$body += Bullet -BoldPrefix 'Backward compatibility and storage scoping' -Text ': legacy single-vault configs load as primary / Main Vault and upgrade on first save. History, VHD hash, saved password and source baseline are scoped per vault (non-primary files append _<vaultId>); primary keeps the existing profile-scoped/legacy names. Schedules pin multi-vault tasks with -VaultName and -VaultId; the dashboard shows selected-vault position and tooltip, and the HTML report includes a Profile Vaults table with each vault''s name, path, letter, status, last backup and size.'
+
 $body += H2 'USB Auto-Detection'
 $body += Body 'A WMI event watcher (Win32_VolumeChangeEvent, EventType=2) monitors for newly inserted USB drives in the background. On USB insertion:'
 $body += Bullet -Text 'If the secondary path field is empty, it is auto-filled with the USB drive letter'
@@ -581,6 +596,7 @@ $body += Body 'Generates a fully styled HTML report covering:'
 $body += Bullet -Text 'Last 25 runs (backups, restores, verifications, restore drills, monitor ALERT rows) with status, file count, duration, destination and Details'
 $body += Bullet -Text 'Latest verification, restore-drill and ransomware monitor alert summaries and manifest-chain protection status'
 $body += Bullet -Text 'Active protection layer status (BitLocker, Read-Only, VSS, CFA, Secondary Copy, Hash, Canary, Continuous Monitor)'
+$body += Bullet -Text 'Profile Vaults table with each vault''s name, VHD path, mount letter, status, last backup and size (plus selected-vault badges)'
 $body += Bullet -Text 'Vault file path and current schedule status'
 $body += Body 'The report auto-opens in the default browser on generation.'
 
@@ -603,6 +619,7 @@ $body += Body 'The tool minimises to the system tray when the window is closed. 
 
 $body += H2 'Auto-Lock on Close'
 $body += Body 'If the vault is mounted (open) when the application window is closed, a Yes/No/Cancel dialog prompts to lock and dismount the vault first — preventing accidental exposure.'
+$body += Body 'Separately, the optional Stronger Authentication auto-lock timeout (AutoLockMinutes) locks an open vault after it has stayed open for the configured number of minutes (see Section 5).'
 
 # ══════════════════════════════════════════════════════════════════════════════
 #  SECTION 9 — REQUIREMENTS & SETUP
@@ -631,15 +648,15 @@ $body += Body 'Option B (PowerShell direct):'
 $body += Code 'powershell -ExecutionPolicy Bypass -File SecureVaultBackup.ps1'
 $body += Spacer
 $body += Body 'Option C (auto-backup / Task Scheduler mode):'
-$body += Code 'powershell -ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File SecureVaultBackup.ps1 -AutoBackup [-ProfileName "Work"]'
-$body += Body 'If -ProfileName is omitted (for example in a legacy scheduled task), the Default profile is used.'
+$body += Code 'powershell -ExecutionPolicy Bypass -WindowStyle Hidden -NonInteractive -File SecureVaultBackup.ps1 -AutoBackup [-ProfileName "Work"] [-VaultName "Archive" -VaultId "v_1a2b3c4d"]'
+$body += Body 'If -ProfileName is omitted (for example in a legacy scheduled task), the Default profile is used. Auto-backup resolves -VaultId first (rename-safe), then -VaultName, and falls back to the primary vault for legacy tasks without vault arguments. A task pinned to a missing vault aborts with exit code 1 before opening the vault.'
 
 $body += H2 'First-Time Setup Workflow'
 $body += Numbered -Text 'Select "Create New Vault" — choose a .vhd path, size (MB), drive letter, and vault label'
 $body += Numbered -Text 'Enable BitLocker encryption and set a strong password meeting all requirements'
-$body += Numbered -Text 'Export the recovery key to an offline USB drive (mandatory prompt)'
+$body += Numbered -Text 'Export the recovery key to an offline USB drive (mandatory prompt); setup then verifies the recovery-key protector automatically'
 $body += Numbered -Text 'Add source folders/files in Section (3) — supports drag-and-drop from Explorer'
-$body += Numbered -Text 'Configure protection layers in Section (4) (read-only, VSS, CFA, secondary copy path)'
+$body += Numbered -Text 'Configure protection layers in Section (4) (read-only, VSS, CFA, secondary copy path) and optionally the Stronger Authentication block (rotation days, Windows Hello, auto-lock)'
 $body += Numbered -Text 'Click OPEN + BACKUP to run the first full backup'
 $body += Numbered -Text 'Click LOCK VAULT when done — all protection layers are applied automatically'
 $body += Numbered -Text '(Optional) Set up a schedule in Section (5) for fully automatic unattended backups'
@@ -647,14 +664,13 @@ $body += Numbered -Text '(Optional) Set up a schedule in Section (5) for fully a
 $body += H2 'File Locations'
 $fCols  = @('3500','5572')
 $fRows  = TableHeaderRow -Headers @('File','Purpose') -Widths $fCols
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config.json','Default profile settings — DPAPI-encrypted') -Widths $fCols -Alt $false
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config_<profile>.json','Named profile settings — DPAPI-encrypted') -Widths $fCols -Alt $true
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd.dat','Saved vault password (Default profile) — DPAPI-encrypted') -Widths $fCols -Alt $false
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd_<profile>.dat','Saved vault password (named profile) — DPAPI-encrypted') -Widths $fCols -Alt $true
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\backup_history.json','Last 25 run records (backup, restore, verify, restore drill) with status and details') -Widths $fCols -Alt $false
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vault_hash.dat','VHD integrity hash baseline — DPAPI-encrypted') -Widths $fCols -Alt $true
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\source_baseline.json','Default profile pre-open source change baseline (size + LastWriteTimeUtc)') -Widths $fCols -Alt $false
-$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\source_baseline_<profile>.json','Named profile pre-open source change baseline') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config.json','Default profile settings including Vaults (per-vault paths, excluded patterns, monitor and authentication fields) — DPAPI-encrypted') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\config_<profile>.json','Named profile settings, same vault-list format — DPAPI-encrypted') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd.dat','Saved password for the primary vault (Default/named profile keeps vaultpwd_<profile>.dat) — DPAPI-encrypted') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vaultpwd_<profile>_<vaultId>.dat','Saved password for a non-primary vault — DPAPI-encrypted') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\backup_history*.json','Per-vault last 25 run records (backup, restore, verify, restore drill, ALERT) with status and details; non-primary files append _<vaultId>') -Widths $fCols -Alt $false
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\vault_hash*.dat','Per-vault VHD integrity hash baseline — DPAPI-encrypted') -Widths $fCols -Alt $true
+$fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\source_baseline*.json','Per-vault pre-open source change baseline (size + LastWriteTimeUtc)') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\profiles.json','Saved profile names and last active profile') -Widths $fCols -Alt $false
 $fRows += TableDataRow -Cells @('%APPDATA%\SecureVaultTool\AutoBackup_*.log','Per-run auto-backup logs (30-day retention)') -Widths $fCols -Alt $true
 $fRows += TableDataRow -Cells @('Vault:\Backup_Current\_backup_sources.json','Original source path metadata for correct original-location restore') -Widths $fCols -Alt $false
@@ -752,6 +768,28 @@ $functions = @(
     @('Send-EmailAlert',          'SMTP over TLS port 587 with credential-based auth; accepts To, From, Subject, Body'),
     @('New-BackupReport',         'Generates styled HTML report of last 25 runs (with Details), latest verification/drill summaries and protection layer status'),
     @('Test-PasswordStrength',    'Returns list of unmet requirements; empty list = strong password'),
+    @('Test-VaultRecoveryKey',    'Checks readable RecoveryPassword protector and 48-digit recovery key; optionally adds protector when unlocked'),
+    @('Wait-WinRtOperation',      'Await helper for WinRT IAsyncOperation on PowerShell 5.1'),
+    @('Test-WindowsHelloSupport', 'Probes UserConsentVerifier availability for Windows Hello (PIN/fingerprint/face)'),
+    @('Request-WindowsHelloVerification', 'Prompts Windows Hello verification and reports Verified/Canceled/Message'),
+    @('Test-VaultWindowsHelloConfigured', 'Reads UseWindowsHelloUnlock from the UI checkbox or selected vault config'),
+    @('Invoke-ManageBde',         'Runs manage-bde.exe with captured output/exit code for certificate protector operations'),
+    @('Get-VaultSmartcardCertificates', 'Lists current, valid CurrentUser\\My certificates with private keys and PIV/YubiKey kind'),
+    @('Add-VaultSmartcardProtector', 'Adds a BitLocker PublicKey certificate protector via manage-bde and confirms it via Get-BitLockerVolume'),
+    @('Remove-VaultSmartcardProtector', 'Removes only a PublicKey protector and refuses if no Password protector would remain'),
+    @('Show-SmartcardDialog',     'Dialog for inspecting certificates and adding/removing BitLocker PublicKey protectors'),
+    @('Get-PasswordAgeInfo',      'Computes password age/remaining days/overdue state from PasswordChangedAt and rotation days'),
+    @('Set-VaultPasswordChangedAt','Records PasswordChangedAt for the selected/matching vault and refreshes age display'),
+    @('Update-PasswordAgeStatus', 'Updates the password age status label and colour'),
+    @('Show-PasswordRotationReminder', 'Shows once-per-session overdue password rotation reminder'),
+    @('Start-AutoLockTimer',      'Arms the 15-second auto-lock timer with the current open timestamp'),
+    @('Stop-AutoLockTimer',       'Stops the auto-lock timer and clears the open timestamp'),
+    @('Invoke-VaultAutoLock',     'Locks the open vault via Lock-VaultVHD on auto-lock timeout, updates dashboard and notifies'),
+    @('Get-NormalizedVaultList',  'Loads/migrates profile vault list entries and ensures stable ids/names'),
+    @('Sync-CurrentVaultEntry',   'Writes current UI settings into the selected vault entry in ProfileVaults'),
+    @('Apply-VaultSettingsToUI',  'Applies a vault entry/config to sections, controls and vault selector'),
+    @('Update-VaultStoragePaths', 'Switches password, history, hash and baseline file paths to the selected vault'),
+    @('Update-VaultSelector',     'Refreshes the Vault dropdown and selected vault index'),
     @('Get-VaultSizeSuggestion',  'Scans source paths, returns recommended vault size at 2.5× total source data'),
     @('Register-UsbWatcher',      'Starts WMI event watcher for Win32_VolumeChangeEvent type 2 (drive arrival)'),
     @('Test-VaultHealth',         'Runs chkdsk /scan on mounted vault drive, parses output for error keywords'),
@@ -801,7 +839,10 @@ $body += Bullet -BoldPrefix 'VHD location:' -Text ' The vault .vhd file must res
 $body += Bullet -BoldPrefix 'BitLocker edition:' -Text ' Requires Windows Pro, Enterprise, or Education. Windows Home edition users can still use the tool by unchecking the BitLocker option — the vault will be unencrypted.'
 $body += Bullet -BoldPrefix 'Administrator required:' -Text ' All operations require elevated privileges. Non-elevated usage is detected and displayed as a persistent warning in the UI header.'
 $body += Bullet -BoldPrefix 'VSS disk space:' -Text ' Shadow Copy creation requires available disk space on the host drive. The tool reserves up to 10% automatically via vssadmin, but this may fail on near-full drives.'
-$body += Bullet -BoldPrefix 'Single vault per profile:' -Text ' Each profile supports one VHD vault. Multiple vaults require multiple profiles.'
+$body += Bullet -BoldPrefix 'Multiple vaults:' -Text ' Each profile supports multiple vaults with unique names and stable ids. Removing a vault removes only its profile entry; the .vhd and its history, hash, saved password and baseline files remain on disk. Vault switching/adding/renaming/removing is blocked while a vault is open or a backup/lock is running.'
+$body += Bullet -BoldPrefix 'Windows Hello unlock:' -Text ' Requires Windows Hello support (a configured PIN/fingerprint/face device) and an existing saved DPAPI password for the vault; it is a GUI unlock convenience gate, and the normal password dialog is always the fallback. Auto-backup never prompts for Windows Hello.'
+$body += Bullet -BoldPrefix 'Smartcard / YubiKey protectors:' -Text ' Adding/removing certificate protectors requires an elevated session, an unlocked vault and a compatible PIV smartcard/YubiKey certificate with a private key in CurrentUser\\My. BitLocker certificate protector support depends on Windows/BitLocker capabilities; the last Password protector is never removed.'
+$body += Bullet -BoldPrefix 'Auto-lock timer scope:' -Text ' Auto-lock runs in the GUI session while SecureVault is open and defers during backup/lock operations; scheduled auto-backup always locks at the end of its run regardless of AutoLockMinutes.'
 $body += Bullet -BoldPrefix 'Continuous monitoring scope:' -Text ' Live canary watching and burst detection run on the SecureVault UI timer while the app is open or for the duration of a scheduled auto-backup run; SecureVault does not install a Windows service. Allowed-process checks use CIM process data every 5 seconds while the vault is open. A FileSystemWatcher buffer overflow raises a MonitorError alert rather than silently missing activity.'
 
 # ══════════════════════════════════════════════════════════════════════════════
@@ -829,7 +870,10 @@ $changes = @(
     @('Restore drill & one-click repair (ADV-02)', 'Restore Drill copies up to 5 sample files to a temp folder, verifies SHA-256 against the manifest, cleans up and records DRILL/DRILL-FAIL. Repair Vault lists secondary-copy and VSS-snapshot candidates (skipping a secondary path identical to the target), validates the VHD "conectix" signature, preserves the damaged vault as *.damaged_<timestamp>, replaces it and restores read-only.'),
     @('Scheduled verify, history & report (ADV-02)', 'Section 5 adds a persisted "Verify after backup (SHA-256)" checkbox (VerifyAfterBackup, default false). Scheduled runs verify after backup, alert via log/Event Log/webhook on failure, exit with code 6, keep the last good secondary copy untouched, and still lock the vault. History list and HTML report show VERIFY/VERIFY-FAIL/DRILL/DRILL-FAIL/RESTORE/RESTORE-WARN statuses, a Details column and latest verification/drill summaries.'),
     @('Mount/attach hardening (2026-12-28)', 'Fixed "Vault was attached but drive X: did not appear" when reopening a vault whose VHD was already attached and BitLocker-locked: Mount-VaultVHD is idempotent (skips already-done attach/assign), accepts a locked volume through partition-to-VHD letter verification (Test-VaultVolumeAssigned), reports a clear error if the vault is attached on a different letter, and Unlock/AutoBackup wait for the filesystem path (Wait-VaultDrivePath). OPEN+BACKUP/OPEN ONLY/AutoBackup skip the offline hash check while the disk is attached; AutoBackup verifies drive accessibility before copying.'),
-    @('Continuous ransomware monitoring (ADV-03)', 'Protection Layers now includes monitor enable, optional Defender quick scan on detection, and optional allowed-process policy with editable allowlist. A C# FileSystemWatcher queue plus UI timer continuously rechecks canaries and detects mass change/rename/delete bursts (default 20 distinct non-excluded files / 10 s), honoring global and per-source excludes. Alerts (canary, burst, process policy, watcher error) are recorded as ALERT history rows and sent to log, Event Log, webhook and tray balloon with 60-second cooldown; active backups pause at checkpoints in Start-VaultBackup and the GUI reports the pause. AutoBackup starts the monitor with saved settings, pauses at checkpoints, locks the vault and exits with code 5. Settings persist per profile (MonitorEnabled, MonitorDefenderScan, MonitorProcessPolicy, MonitorAllowedProcesses, MonitorBurstThreshold, MonitorBurstWindowSeconds) with backward-compatible defaults; watchers restart on source/exclude/profile changes and stop on FormClosed.')
+    @('Continuous ransomware monitoring (ADV-03)', 'Protection Layers now includes monitor enable, optional Defender quick scan on detection, and optional allowed-process policy with editable allowlist. A C# FileSystemWatcher queue plus UI timer continuously rechecks canaries and detects mass change/rename/delete bursts (default 20 distinct non-excluded files / 10 s), honoring global and per-source excludes. Alerts (canary, burst, process policy, watcher error) are recorded as ALERT history rows and sent to log, Event Log, webhook and tray balloon with 60-second cooldown; active backups pause at checkpoints in Start-VaultBackup and the GUI reports the pause. AutoBackup starts the monitor with saved settings, pauses at checkpoints, locks the vault and exits with code 5. Settings persist per profile (MonitorEnabled, MonitorDefenderScan, MonitorProcessPolicy, MonitorAllowedProcesses, MonitorBurstThreshold, MonitorBurstWindowSeconds) with backward-compatible defaults; watchers restart on source/exclude/profile changes and stop on FormClosed.'),
+    @('Password change hardening (2026-12-29)', 'Change-VaultPassword now validates inside the dialog, requires case-sensitive confirmation, verifies the new BitLocker password protector before deleting old protectors, reports DPAPI saved-password update failures, logs/dialogs outcomes, and Save-VaultPassword returns $true/$false. The documented password requirement was corrected to 12+ characters with uppercase, lowercase, digit and special character.'),
+    @('Multiple vaults per profile (ADV-04)', 'Profiles now store a Vaults list with stable ids, names, VHD paths, mount letters and complete settings snapshots. Section 1 adds a Vault selector and +/Rename/Remove actions (blocked while open or busy); selecting switches settings/history/dashboard/schedules/3-2-1/monitor context. Schedules, history, VHD hash, saved password and source baseline are scoped per vault; primary keeps legacy names and legacy one-vault configs upgrade transparently. Dashboard and HTML report show per-vault status.'),
+    @('Stronger authentication (ADV-05)', 'Protection Layers adds a Stronger Authentication block: password rotation days with age/overdue status and once-per-session overdue reminder (PasswordChangedAt, PasswordRotationDays default 90, 0=off); optional Windows Hello verification gate for GUI unlock using the saved DPAPI password with automatic password-dialog fallback (UseWindowsHelloUnlock, requires Hello support and a saved password); smartcard/YubiKey BitLocker PublicKey protector dialog using CurrentUser\\My certificates and manage-bde -Certificate -ct (confirming via Get-BitLockerVolume, refusing to remove the last password path); recovery-key verification during encrypted-vault setup and via Verify Recovery Key (Test-VaultRecoveryKey checks readable 48-digit RecoveryPassword protector, offers to add if missing while unlocked); optional auto-lock timeout using Lock-VaultVHD with the selected protection layers (AutoLockMinutes default 0=off, defers during backup/lock, refreshes after backup, notifies and updates dashboard).')
 )
 $alt = $false
 foreach ($ch in $changes) {

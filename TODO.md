@@ -6,10 +6,10 @@
 
 ## Current Position
 
-- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, and `ADV-03` Continuous Ransomware Monitoring complete and verified.
-- **Roadmap progress:** 3 of 12 enhancements complete (`ADV-01`, `ADV-02`, `ADV-03`).
-- **Latest test baseline:** parse 0 errors; ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed.
-- **Recommended next:** `ADV-04` multiple vaults per profile, then `ADV-05` stronger authentication.
+- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile and `ADV-05` Stronger Authentication complete (updated 2026-12-29).
+- **Roadmap progress:** 5 of 12 enhancements complete (`ADV-01` through `ADV-05`).
+- **Latest test baseline:** parse 0 errors; ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change hardening success/add-failure/removal-failure flows passed; ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real BitLocker/smartcard/Windows Hello hardware paths still need live validation on an elevated machine with compatible hardware.
+- **Recommended next:** `ADV-06` Immutable Offsite Copies, then `ADV-07` Tamper-Evident Audit Log.
 
 ### Status Legend
 
@@ -74,23 +74,31 @@
 - [x] Add optional allowed-process/application policy while vault is open
 - [x] Optionally trigger a Defender quick scan on detection
 
-### [ ] ADV-04 — Multiple Vaults per Profile
+### [x] ADV-04 — Multiple Vaults per Profile
 **Priority:** P1 · **Effort:** M · **Depends on:** profile/config migration
 
-- [ ] Add a vault list per profile (name, path, mount letter, settings)
-- [ ] Add create/rename/remove/select vault actions
-- [ ] Keep backward compatibility with one-vault configs
-- [ ] Scope schedules, history, hashes, and saved passwords to the selected vault
-- [ ] Add per-vault status to the dashboard and reports
+- [x] Add a vault list per profile (name, path, mount letter, settings)
+- [x] Add create/rename/remove/select vault actions
+- [x] Keep backward compatibility with one-vault configs
+- [x] Scope schedules, history, hashes, and saved passwords to the selected vault
+- [x] Add per-vault status to the dashboard and reports
 
-### [ ] ADV-05 — Stronger Authentication
+### [x] ADV-05 — Stronger Authentication
 **Priority:** P1 · **Effort:** M · **Depends on:** BitLocker protector handling
 
-- [ ] Add Windows Hello / TPM-backed unlock option where supported
-- [ ] Add smartcard/YubiKey protector support where practical
-- [ ] Add password rotation reminders and age display
-- [ ] Add recovery-key verification test during setup
-- [ ] Add optional auto-lock timeout when vault stays open
+- [x] Add Windows Hello / TPM-backed unlock option where supported
+- [x] Add smartcard/YubiKey protector support where practical
+- [x] Add password rotation reminders and age display
+- [x] Add recovery-key verification test during setup
+- [x] Add optional auto-lock timeout when vault stays open
+
+**Verification (2026-12-29):** ADV-05 harness 42/42 under PowerShell 5.1 and pwsh;
+mocked BitLocker recovery-key and smartcard protector add/remove/refusal paths; password
+age/rotation reminder; Windows Hello config/availability probe; auto-lock timer/lock
+invocation; parse 0 errors. Hardware-dependent Windows Hello, smartcard/YubiKey and
+BitLocker operations still require live validation on an elevated PC with compatible
+hardware. ADV-04 is implemented in `SecureVaultBackup.ps1` and documented in README,
+`PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated `.docx`.
 
 ---
 

@@ -53,6 +53,8 @@ $script:lvHistory        = $null
 $script:UsbWatcher       = $null
 $script:SilentMode        = $false  # Set to $true in AutoBackup mode
 $script:LockInProgress    = $false  # Guard against overlapping LOCK VAULT clicks
+$script:OffsiteStatusPath = Join-Path $env:APPDATA "SecureVaultTool\offsite_status.json"
+$script:SuppressOffsiteEvents = $false
 $script:lblDashboard     = $null
 $script:CurrentProfile   = "Default"
 $script:ProfileVaults    = @()          # ADV-04: vault records for the active profile
@@ -81,6 +83,38 @@ $script:txtPreScript     = $null
 $script:txtPostScript    = $null
 $script:txtWebhook       = $null
 $script:txtVhdPath       = $null
+
+# ─── IMMUTABLE OFFSITE COPIES (ADV-06) ───────────────────────────────────────
+$script:pnlOffsite             = $null
+$script:pnlOffsiteFolder       = $null
+$script:pnlOffsiteS3           = $null
+$script:pnlOffsiteAzure        = $null
+$script:cmbOffsiteProvider     = $null
+$script:numOffsiteRetentionDays = $null
+$script:numOffsiteKeepCopies   = $null
+$script:txtOffsiteLocalPath    = $null
+$script:txtOffsiteS3Endpoint   = $null
+$script:txtOffsiteS3Region     = $null
+$script:txtOffsiteS3Bucket     = $null
+$script:txtOffsiteS3Prefix     = $null
+$script:txtOffsiteS3AccessKey  = $null
+$script:txtOffsiteS3SecretKey  = $null
+$script:cmbOffsiteS3Mode       = $null
+$script:txtOffsiteAzureUrl     = $null
+$script:txtOffsiteAzurePrefix  = $null
+$script:lblOffsiteStatus       = $null
+$script:lblOffsiteNote         = $null
+$script:lbl321_4               = $null
+
+# ─── STRONGER AUTHENTICATION (ADV-05) ────────────────────────────────────────
+$script:lblPasswordAge      = $null
+$script:numPasswordDays     = $null
+$script:numAutoLock         = $null
+$script:chkWindowsHello     = $null
+$script:AutoLockTimer       = $null
+$script:AutoLockOpenedAt    = $null
+$script:PasswordReminderShown = @{}
+$script:SuppressAuthEvents  = $false
 
 # ─── CONTINUOUS RANSOMWARE MONITOR (ADV-03) ──────────────────────────────────
 $script:chkMonitor              = $null
@@ -946,6 +980,613 @@ function Export-RecoveryKey {
     }
 }
 
+# ─── ADV-05: Recovery-key verification ───────────────────────────────────────
+function Test-VaultRecoveryKey {
+    param(
+        [string]$DriveLetter,
+        [switch]$CreateIfMissing
+    )
+    $checkedAt = (Get-Date).ToString("o")
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) {
+        return [PSCustomObject]@{
+            Ok = $false; HasProtector = $false; KeyId = ""
+            Message = "No vault drive letter was provided."; CheckedAt = $checkedAt
+        }
+    }
+    $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
+    try {
+        $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+        $getKey = {
+            param($Volume)
+            $prot = @($Volume.KeyProtector | Where-Object {
+                $_.KeyProtectorType -eq "RecoveryPassword" -and
+                -not [string]::IsNullOrWhiteSpace([string]$_.RecoveryPassword)
+            } | Select-Object -First 1)
+            if ($prot.Count -gt 0) { return $prot[0] }
+            return $null
+        }
+        $key = & $getKey $vol
+        if ($null -eq $key -and $CreateIfMissing) {
+            if ($vol.LockStatus -ne "Unlocked") {
+                return [PSCustomObject]@{
+                    Ok = $false; HasProtector = $false; KeyId = ""
+                    Message = "Vault must be unlocked to add a recovery password protector."; CheckedAt = $checkedAt
+                }
+            }
+            Add-BitLockerKeyProtector -MountPoint $mount -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
+            $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+            $key = & $getKey $vol
+        }
+        if ($null -eq $key) {
+            return [PSCustomObject]@{
+                Ok = $false; HasProtector = $false; KeyId = ""
+                Message = "No RecoveryPassword protector with a readable recovery key was found."; CheckedAt = $checkedAt
+            }
+        }
+        $raw = ([string]$key.RecoveryPassword) -replace '\s', ''
+        $compact = $raw -replace '-', ''
+        if ($compact -notmatch '^\d{48}$') {
+            return [PSCustomObject]@{
+                Ok = $false; HasProtector = $true; KeyId = [string]$key.KeyProtectorId
+                Message = "Recovery key format is invalid (expected 48 digits)."; CheckedAt = $checkedAt
+            }
+        }
+        return [PSCustomObject]@{
+            Ok = $true; HasProtector = $true; KeyId = [string]$key.KeyProtectorId
+            Message = "RecoveryPassword protector is present and the recovery key has a valid 48-digit format."
+            CheckedAt = $checkedAt
+        }
+    } catch {
+        return [PSCustomObject]@{
+            Ok = $false; HasProtector = $false; KeyId = ""
+            Message = "Recovery key verification error: $_"; CheckedAt = $checkedAt
+        }
+    }
+}
+
+# ─── ADV-05: Windows Hello / TPM-backed unlock helpers ──────────────────────
+function Wait-WinRtOperation {
+    param($Operation, [Type]$ResultType, [int]$TimeoutMs = 30000)
+    Add-Type -AssemblyName System.Runtime.WindowsRuntime -ErrorAction Stop
+    $asTask = [System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object {
+        $_.Name -eq 'AsTask' -and $_.IsGenericMethodDefinition -and $_.GetParameters().Count -eq 1 -and
+        $_.GetParameters()[0].ParameterType.Name -eq 'IAsyncOperation`1'
+    } | Select-Object -First 1
+    if (-not $asTask) { throw "WinRT async support is not available on this system." }
+    $task = $asTask.MakeGenericMethod($ResultType).Invoke($null, @($Operation))
+    if (-not $task.Wait($TimeoutMs)) { throw "Windows Hello did not respond in time." }
+    return $task.Result
+}
+
+function Test-WindowsHelloSupport {
+    try {
+        [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType=WindowsRuntime] | Out-Null
+        $avail = Wait-WinRtOperation -Operation ([Windows.Security.Credentials.UI.UserConsentVerifier]::CheckAvailabilityAsync()) `
+                    -ResultType ([Windows.Security.Credentials.UI.UserConsentVerifierAvailability]) -TimeoutMs 5000
+        $isAvailable = ($avail -eq [Windows.Security.Credentials.UI.UserConsentVerifierAvailability]::Available)
+        $msg = switch ([string]$avail) {
+            "Available"            { "Windows Hello is available on this PC." }
+            "DeviceNotPresent"     { "Windows Hello is not available: no PIN, fingerprint or face device is configured." }
+            "NotConfiguredForUser" { "Windows Hello is not configured for this Windows user." }
+            "DisabledByPolicy"     { "Windows Hello is disabled by policy on this PC." }
+            "DeviceBusy"           { "Windows Hello is busy. Try again." }
+            default                { "Windows Hello is unavailable ($avail)." }
+        }
+        return [PSCustomObject]@{ Available = $isAvailable; Availability = [string]$avail; Message = $msg }
+    } catch {
+        return [PSCustomObject]@{
+            Available = $false; Availability = "Unsupported"
+            Message = "Windows Hello is not available: $($_.Exception.Message)"
+        }
+    }
+}
+
+function Request-WindowsHelloVerification {
+    param([string]$Message = "Verify your identity to unlock the SecureVault vault.")
+    $support = Test-WindowsHelloSupport
+    if (-not $support.Available) {
+        return [PSCustomObject]@{ Verified = $false; Canceled = $false; Message = $support.Message }
+    }
+    try {
+        [Windows.Security.Credentials.UI.UserConsentVerifier, Windows.Security.Credentials.UI, ContentType=WindowsRuntime] | Out-Null
+        $result = Wait-WinRtOperation -Operation ([Windows.Security.Credentials.UI.UserConsentVerifier]::RequestVerificationAsync($Message)) `
+                    -ResultType ([Windows.Security.Credentials.UI.UserConsentVerificationResult]) -TimeoutMs 60000
+        $verified = ($result -eq [Windows.Security.Credentials.UI.UserConsentVerificationResult]::Verified)
+        $resultName = [string]$result
+        if ($verified) {
+            $msg = "Windows Hello verification passed."
+        } elseif ($resultName -eq "Canceled") {
+            $msg = "Windows Hello verification was cancelled."
+        } elseif ($resultName -eq "RetriesExhausted") {
+            $msg = "Windows Hello verification failed after too many attempts."
+        } elseif ($resultName -eq "DeviceNotPresent") {
+            $msg = "Windows Hello device is not available."
+        } elseif ($resultName -eq "NotConfiguredForUser") {
+            $msg = "Windows Hello is not configured for this user."
+        } elseif ($resultName -eq "DisabledByPolicy") {
+            $msg = "Windows Hello is disabled by policy."
+        } elseif ($resultName -eq "DeviceBusy") {
+            $msg = "Windows Hello is busy. Try again."
+        } else {
+            $msg = "Windows Hello verification failed ($resultName)."
+        }
+        return [PSCustomObject]@{ Verified = $verified; Canceled = ($resultName -eq "Canceled"); Message = $msg }
+    } catch {
+        return [PSCustomObject]@{ Verified = $false; Canceled = $false; Message = "Windows Hello verification error: $($_.Exception.Message)" }
+    }
+}
+
+# ─── ADV-05: Smartcard / YubiKey certificate protector helpers ──────────────
+function Invoke-ManageBde {
+    param([string[]]$Arguments)
+    $exe = Join-Path $env:SystemRoot 'System32\manage-bde.exe'
+    if (-not (Test-Path -LiteralPath $exe)) {
+        return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "manage-bde.exe was not found." }
+    }
+    try {
+        $out = & $exe @Arguments 2>&1 | Out-String
+        $code = $LASTEXITCODE
+        return [PSCustomObject]@{ Success = ($code -eq 0); ExitCode = $code; Output = $out.Trim() }
+    } catch {
+        return [PSCustomObject]@{ Success = $false; ExitCode = -1; Output = "$_" }
+    }
+}
+
+function Get-VaultCertificateKind {
+    param($Certificate)
+    try {
+        foreach ($ext in @($Certificate.Extensions)) {
+            if ($ext.Oid -and $ext.Oid.Value -eq '2.5.29.37') {
+                $eku = [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]$ext
+                foreach ($u in @($eku.EnhancedKeyUsages)) {
+                    if ($u.Value -eq '1.3.6.1.4.1.311.20.2.2') { return "Smartcard/YubiKey (PIV)" }
+                }
+            }
+        }
+        $pk = $Certificate.PrivateKey
+        if ($pk -and $pk.CspKeyContainerInfo -and $pk.CspKeyContainerInfo.ProviderName -match 'Smart Card') {
+            return "Smartcard/YubiKey (PIV)"
+        }
+    } catch { }
+    return "Certificate"
+}
+
+function Get-VaultSmartcardCertificates {
+    $list = New-Object System.Collections.Generic.List[object]
+    $store = $null
+    try {
+        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("My", "CurrentUser")
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+        foreach ($cert in @($store.Certificates)) {
+            if (-not $cert.HasPrivateKey) { continue }
+            if ($cert.NotAfter -lt (Get-Date)) { continue }
+            $list.Add([PSCustomObject]@{
+                Subject    = [string]$cert.Subject
+                Thumbprint = ([string]$cert.Thumbprint).ToUpperInvariant()
+                NotAfter   = $cert.NotAfter
+                Kind       = Get-VaultCertificateKind -Certificate $cert
+            })
+        }
+    } catch {
+        Write-Log "Could not enumerate user certificates: $_" "WARN"
+    } finally {
+        if ($store) { try { $store.Close() } catch { } }
+    }
+    return @($list.ToArray())
+}
+
+function Get-VaultSmartcardProtectors {
+    param([string]$DriveLetter)
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return @() }
+    $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
+    try {
+        $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+        return @($vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "PublicKey" })
+    } catch { return @() }
+}
+
+function Add-VaultSmartcardProtector {
+    param([string]$DriveLetter, [string]$Thumbprint)
+    $res = [ordered]@{ Success = $false; Message = ""; KeyProtectorId = "" }
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) {
+        $res.Message = "No vault drive letter was provided."
+        return [PSCustomObject]$res
+    }
+    $thumb = (([string]$Thumbprint).Trim().ToUpperInvariant()) -replace '\s', ''
+    if ($thumb -notmatch '^[0-9A-F]{40}$') {
+        $res.Message = "Invalid certificate thumbprint (expected 40 hex characters)."
+        return [PSCustomObject]$res
+    }
+    $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
+    try {
+        $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+        if ($vol.LockStatus -ne "Unlocked") {
+            $res.Message = "The vault must be open and unlocked to add a smartcard/YubiKey protector."
+            return [PSCustomObject]$res
+        }
+        $existing = @($vol.KeyProtector | Where-Object {
+            $_.KeyProtectorType -eq "PublicKey" -and ((([string]$_.Thumbprint) -replace '\s', '') -ieq $thumb)
+        } | Select-Object -First 1)
+        if ($existing.Count -gt 0) {
+            $res.Success = $true
+            $res.KeyProtectorId = [string]$existing[0].KeyProtectorId
+            $res.Message = "A smartcard/YubiKey certificate protector for this certificate is already present."
+            return [PSCustomObject]$res
+        }
+        $oldIds = @($vol.KeyProtector | ForEach-Object { [string]$_.KeyProtectorId })
+        $bde = Invoke-ManageBde -Arguments @("-protectors", "-add", $mount, "-Certificate", "-ct", $thumb)
+        if (-not $bde.Success) {
+            $res.Message = "manage-bde could not add the certificate protector (exit $($bde.ExitCode)): $($bde.Output)"
+            return [PSCustomObject]$res
+        }
+        $volAfter = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+        $added = @($volAfter.KeyProtector | Where-Object {
+            $_.KeyProtectorType -eq "PublicKey" -and ($oldIds -notcontains [string]$_.KeyProtectorId)
+        } | Select-Object -First 1)
+        if ($added.Count -eq 0) {
+            $res.Message = "Windows did not confirm a new certificate protector; no protector was added."
+            return [PSCustomObject]$res
+        }
+        $res.Success = $true
+        $res.KeyProtectorId = [string]$added[0].KeyProtectorId
+        $res.Message = "Smartcard/YubiKey certificate protector added (thumbprint $thumb)."
+    } catch {
+        $res.Message = "Could not add smartcard/YubiKey protector: $_"
+    }
+    return [PSCustomObject]$res
+}
+
+function Remove-VaultSmartcardProtector {
+    param([string]$DriveLetter, [string]$KeyProtectorId)
+    $res = [ordered]@{ Success = $false; Message = "" }
+    if ([string]::IsNullOrWhiteSpace($DriveLetter) -or [string]::IsNullOrWhiteSpace($KeyProtectorId)) {
+        $res.Message = "A vault drive letter and protector id are required."
+        return [PSCustomObject]$res
+    }
+    $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
+    $id = ([string]$KeyProtectorId).Trim()
+    try {
+        $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+        if ($vol.LockStatus -ne "Unlocked") {
+            $res.Message = "The vault must be open and unlocked to remove a smartcard/YubiKey protector."
+            return [PSCustomObject]$res
+        }
+        $target = @($vol.KeyProtector | Where-Object { [string]$_.KeyProtectorId -eq $id } | Select-Object -First 1)
+        if ($target.Count -eq 0) {
+            $res.Message = "That key protector was not found on the vault."
+            return [PSCustomObject]$res
+        }
+        if ([string]$target[0].KeyProtectorType -ne "PublicKey") {
+            $res.Message = "Only smartcard/certificate (PublicKey) protectors can be removed here."
+            return [PSCustomObject]$res
+        }
+        $pwdCount = @($vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" }).Count
+        if ($pwdCount -eq 0) {
+            $res.Message = "Refusing to remove the smartcard protector because no password protector remains."
+            return [PSCustomObject]$res
+        }
+        Remove-BitLockerKeyProtector -MountPoint $mount -KeyProtectorId $id -ErrorAction Stop | Out-Null
+        $volAfter = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+        if (@($volAfter.KeyProtector | Where-Object { [string]$_.KeyProtectorId -eq $id }).Count -gt 0) {
+            $res.Message = "Windows did not confirm removal of the smartcard protector."
+            return [PSCustomObject]$res
+        }
+        $res.Success = $true
+        $res.Message = "Smartcard/YubiKey protector removed."
+    } catch {
+        $res.Message = "Could not remove smartcard/YubiKey protector: $_"
+    }
+    return [PSCustomObject]$res
+}
+
+function Update-SmartcardProtectorList {
+    param([string]$DriveLetter, $ListView)
+    if (-not $ListView) { return }
+    $ListView.Items.Clear()
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return }
+    try {
+        $vol = Get-BitLockerVolume -MountPoint "$($DriveLetter.Trim().TrimEnd(':')):" -ErrorAction Stop
+        foreach ($p in @($vol.KeyProtector)) {
+            $type = [string]$p.KeyProtectorType
+            $detail = if ($type -eq "PublicKey") { [string]$p.Thumbprint }
+                      elseif ($type -eq "RecoveryPassword") { "Recovery key protector" }
+                      elseif ($type -eq "Password") { "Password protector" }
+                      else { "" }
+            $item = New-Object System.Windows.Forms.ListViewItem($type)
+            $item.SubItems.Add($detail) | Out-Null
+            $item.SubItems.Add([string]$p.KeyProtectorId) | Out-Null
+            $item.Tag = [string]$p.KeyProtectorId
+            $ListView.Items.Add($item) | Out-Null
+        }
+    } catch { }
+}
+
+function Update-SmartcardCertificateList {
+    param($ListView)
+    if (-not $ListView) { return }
+    $ListView.Items.Clear()
+    foreach ($cert in @(Get-VaultSmartcardCertificates)) {
+        $item = New-Object System.Windows.Forms.ListViewItem([string]$cert.Subject)
+        $item.SubItems.Add([string]$cert.Thumbprint) | Out-Null
+        $item.SubItems.Add([string]$cert.Kind) | Out-Null
+        $item.SubItems.Add(([datetime]$cert.NotAfter).ToString('yyyy-MM-dd')) | Out-Null
+        $item.Tag = [string]$cert.Thumbprint
+        $ListView.Items.Add($item) | Out-Null
+    }
+}
+
+function Show-SmartcardDialog {
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = "Smartcard / YubiKey Protector"
+    $dlg.Size            = New-Object System.Drawing.Size(760, 565)
+    $dlg.StartPosition   = "CenterScreen"
+    $dlg.BackColor       = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $dlg.ForeColor       = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox     = $false
+    $dlg.MinimizeBox     = $false
+    $dlg.TopMost         = $true
+
+    $mkLabel = {
+        param($t,$x,$y,$w,$h=18,$sz=8.5)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $t
+        $l.Location = New-Object System.Drawing.Point($x, $y)
+        $l.Size = New-Object System.Drawing.Size($w, $h)
+        $l.ForeColor = [System.Drawing.Color]::FromArgb(110, 120, 155)
+        $l.Font = New-Object System.Drawing.Font("Segoe UI", $sz)
+        $dlg.Controls.Add($l)
+    }
+    $mkButton = {
+        param($t,$x,$y,$w,$h,$bg,$fg)
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text = $t
+        $b.Location = New-Object System.Drawing.Point($x, $y)
+        $b.Size = New-Object System.Drawing.Size($w, $h)
+        $b.BackColor = $bg
+        $b.ForeColor = $fg
+        $b.FlatStyle = "Flat"
+        $b.FlatAppearance.BorderSize = 0
+        $b.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5, [System.Drawing.FontStyle]::Bold)
+        return $b
+    }
+
+    $vaultText = if ($script:VaultMountLetter) { "$($script:VaultMountLetter):" } else { "(vault not open)" }
+    & $mkLabel "Vault: $vaultText — choose a user certificate with a private key to add a BitLocker smartcard/YubiKey protector." 16 12 720 18 8
+    & $mkLabel "User certificates (PIV smartcard / YubiKey):" 16 40 400 18
+    $lvCerts = New-Object System.Windows.Forms.ListView
+    $lvCerts.Location = New-Object System.Drawing.Point(16, 62)
+    $lvCerts.Size = New-Object System.Drawing.Size(710, 150)
+    $lvCerts.BackColor = [System.Drawing.Color]::FromArgb(30, 35, 55)
+    $lvCerts.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $lvCerts.Font = New-Object System.Drawing.Font("Consolas", 8)
+    $lvCerts.BorderStyle = "FixedSingle"
+    $lvCerts.View = "Details"
+    $lvCerts.FullRowSelect = $true
+    $lvCerts.GridLines = $false
+    $lvCerts.HeaderStyle = "Nonclickable"
+    foreach ($col in @(@("Subject", 215), @("Thumbprint", 255), @("Type", 150), @("Expires", 80))) {
+        $c = New-Object System.Windows.Forms.ColumnHeader
+        $c.Text = $col[0]; $c.Width = $col[1]
+        $lvCerts.Columns.Add($c) | Out-Null
+    }
+    $dlg.Controls.Add($lvCerts)
+
+    $btnAddCert = & $mkButton "Add Selected Certificate as Protector" 16 220 280 26 ([System.Drawing.Color]::FromArgb(0, 200, 160)) ([System.Drawing.Color]::FromArgb(15, 17, 26))
+    $dlg.Controls.Add($btnAddCert)
+    $btnRefreshCerts = & $mkButton "Refresh Certificates" 306 220 160 26 ([System.Drawing.Color]::FromArgb(45, 52, 80)) ([System.Drawing.Color]::FromArgb(220, 225, 240))
+    $dlg.Controls.Add($btnRefreshCerts)
+    $btnRefreshProt = & $mkButton "Refresh Protectors" 476 220 150 26 ([System.Drawing.Color]::FromArgb(45, 52, 80)) ([System.Drawing.Color]::FromArgb(220, 225, 240))
+    $dlg.Controls.Add($btnRefreshProt)
+
+    & $mkLabel "Existing BitLocker protectors on the vault:" 16 252 400 18
+    $lvProt = New-Object System.Windows.Forms.ListView
+    $lvProt.Location = New-Object System.Drawing.Point(16, 274)
+    $lvProt.Size = New-Object System.Drawing.Size(710, 150)
+    $lvProt.BackColor = [System.Drawing.Color]::FromArgb(30, 35, 55)
+    $lvProt.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $lvProt.Font = New-Object System.Drawing.Font("Consolas", 8)
+    $lvProt.BorderStyle = "FixedSingle"
+    $lvProt.View = "Details"
+    $lvProt.FullRowSelect = $true
+    $lvProt.GridLines = $false
+    $lvProt.HeaderStyle = "Nonclickable"
+    foreach ($col in @(@("Type", 120), @("Detail", 300), @("KeyProtectorId", 280))) {
+        $c = New-Object System.Windows.Forms.ColumnHeader
+        $c.Text = $col[0]; $c.Width = $col[1]
+        $lvProt.Columns.Add($c) | Out-Null
+    }
+    $dlg.Controls.Add($lvProt)
+
+    $btnRemoveProt = & $mkButton "Remove Selected PublicKey Protector" 16 434 280 28 ([System.Drawing.Color]::FromArgb(45, 52, 80)) ([System.Drawing.Color]::FromArgb(255, 80, 100))
+    $dlg.Controls.Add($btnRemoveProt)
+    $btnCloseDlg = & $mkButton "Close" 640 434 86 28 ([System.Drawing.Color]::FromArgb(45, 52, 80)) ([System.Drawing.Color]::FromArgb(220, 225, 240))
+    $btnCloseDlg.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnCloseDlg
+    $dlg.Controls.Add($btnCloseDlg)
+
+    $lblInfo = New-Object System.Windows.Forms.Label
+    $lblInfo.Location = New-Object System.Drawing.Point(16, 470)
+    $lblInfo.Size = New-Object System.Drawing.Size(710, 40)
+    $lblInfo.ForeColor = [System.Drawing.Color]::FromArgb(139, 149, 184)
+    $lblInfo.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+    $dlg.Controls.Add($lblInfo)
+
+    $refreshProt = {
+        $lvProt.Items.Clear()
+        if (-not $script:VaultMountLetter) { return }
+        Update-SmartcardProtectorList -DriveLetter $script:VaultMountLetter -ListView $lvProt
+    }
+
+    $btnRefreshCerts.Add_Click({
+        Update-SmartcardCertificateList -ListView $lvCerts
+        $lblInfo.Text = "Loaded $(@($lvCerts.Items).Count) certificate(s) from CurrentUser\My."
+    })
+    $btnRefreshProt.Add_Click({
+        if (-not $script:VaultMountLetter) {
+            $lblInfo.Text = "Open the vault first to inspect or change its protectors."
+            return
+        }
+        & $refreshProt
+        $lblInfo.Text = "Loaded $(@($lvProt.Items).Count) BitLocker protector(s) from $($script:VaultMountLetter):."
+    })
+    $btnAddCert.Add_Click({
+        if (-not $script:VaultMountLetter) {
+            $lblInfo.Text = "Open the vault first — the vault must be unlocked to add a protector."
+            return
+        }
+        if ($lvCerts.SelectedItems.Count -eq 0) {
+            $lblInfo.Text = "Select a certificate from the list first."
+            return
+        }
+        $thumb = [string]$lvCerts.SelectedItems[0].Tag
+        $res = Add-VaultSmartcardProtector -DriveLetter $script:VaultMountLetter -Thumbprint $thumb
+        $lblInfo.Text = $res.Message
+        Write-Log ("Smartcard/YubiKey protector: " + $res.Message) $(if ($res.Success) { "OK" } else { "WARN" })
+        & $refreshProt
+        Show-MessageBox $res.Message "Smartcard / YubiKey Protector" ([System.Windows.Forms.MessageBoxButtons]::OK) $(if ($res.Success) { [System.Windows.Forms.MessageBoxIcon]::Information } else { [System.Windows.Forms.MessageBoxIcon]::Warning }) | Out-Null
+    })
+    $btnRemoveProt.Add_Click({
+        if (-not $script:VaultMountLetter) {
+            $lblInfo.Text = "Open the vault first — the vault must be unlocked to remove a protector."
+            return
+        }
+        if ($lvProt.SelectedItems.Count -eq 0) {
+            $lblInfo.Text = "Select a protector from the list first."
+            return
+        }
+        $item = $lvProt.SelectedItems[0]
+        if ([string]$item.Text -ne "PublicKey") {
+            $lblInfo.Text = "Only smartcard/certificate (PublicKey) protectors can be removed here."
+            return
+        }
+        $id = [string]$item.Tag
+        $ans = Show-MessageBox (
+            "Remove this smartcard/YubiKey protector from the vault?`n`n" +
+            "KeyProtectorId: $id`n`nThe password and recovery-key protectors will be kept.") `
+            "Remove Protector" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+        $res = Remove-VaultSmartcardProtector -DriveLetter $script:VaultMountLetter -KeyProtectorId $id
+        $lblInfo.Text = $res.Message
+        Write-Log ("Smartcard/YubiKey protector: " + $res.Message) $(if ($res.Success) { "OK" } else { "WARN" })
+        & $refreshProt
+        Show-MessageBox $res.Message "Smartcard / YubiKey Protector" ([System.Windows.Forms.MessageBoxButtons]::OK) $(if ($res.Success) { [System.Windows.Forms.MessageBoxIcon]::Information } else { [System.Windows.Forms.MessageBoxIcon]::Warning }) | Out-Null
+    })
+
+    Update-SmartcardCertificateList -ListView $lvCerts
+    & $refreshProt
+    if ($script:VaultMountLetter) {
+        $lblInfo.Text = "Loaded $(@($lvCerts.Items).Count) certificate(s) and $(@($lvProt.Items).Count) protector(s)."
+    } else {
+        $lblInfo.Text = "Open the vault first to manage protectors. Certificates can still be inspected."
+    }
+    $dlg.ShowDialog() | Out-Null
+    $dlg.Dispose()
+}
+
+# ─── ADV-05: Windows Hello configuration + auto-lock helpers ────────────────
+function Test-VaultWindowsHelloConfigured {
+    if ($script:chkWindowsHello) { return [bool]$script:chkWindowsHello.Checked }
+    $entry = Get-SelectedVaultEntry
+    if ($entry) { return [bool](Get-VaultEntryField $entry 'UseWindowsHelloUnlock' $false) }
+    return $false
+}
+
+function Get-VaultAutoLockMinutes {
+    $mins = 0
+    if ($script:numAutoLock) {
+        $mins = [int]$script:numAutoLock.Value
+    } else {
+        $entry = Get-SelectedVaultEntry
+        if ($entry) {
+            $raw = Get-VaultEntryField $entry 'AutoLockMinutes' 0
+            if ("$raw" -match '^\d+$') { $mins = [int]$raw }
+        }
+    }
+    if ($mins -lt 0) { $mins = 0 }
+    if ($mins -gt 1440) { $mins = 1440 }
+    return $mins
+}
+
+function Stop-AutoLockTimer {
+    if ($script:AutoLockTimer) {
+        try { $script:AutoLockTimer.Stop() } catch { }
+    }
+    $script:AutoLockOpenedAt = $null
+}
+
+function Start-AutoLockTimer {
+    if (-not $script:AutoLockTimer) { return }
+    $mins = Get-VaultAutoLockMinutes
+    if ($mins -le 0 -or -not $script:VaultMountLetter) {
+        Stop-AutoLockTimer
+        return
+    }
+    $script:AutoLockOpenedAt = Get-Date
+    try {
+        $script:AutoLockTimer.Stop()
+        $script:AutoLockTimer.Interval = 15000
+        $script:AutoLockTimer.Start()
+        Write-Log "Auto-lock timer armed: vault will lock after $mins minute(s) open." "INFO"
+    } catch {
+        Write-Log "Could not start auto-lock timer: $_" "WARN"
+    }
+}
+
+function Invoke-VaultAutoLock {
+    if (-not $script:VaultMountLetter) { Stop-AutoLockTimer; return $false }
+    if ($script:LockInProgress -or $script:BackupInProgress) { return $false }
+    $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { if ($script:txtVhdPath) { $script:txtVhdPath.Text.Trim() } else { "" } }
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) { Stop-AutoLockTimer; return $false }
+    $letter = $script:VaultMountLetter
+    $script:LockInProgress = $true
+    try {
+        $mins = Get-VaultAutoLockMinutes
+        Write-Log "Auto-lock timeout reached (${mins} min) — locking vault ${letter}:." "INFO"
+        $secPath = if ($script:txtSecondary) { $script:txtSecondary.Text.Trim() } else { "" }
+        $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter `
+                    -ApplyReadOnly ([bool]($script:chkReadOnly -and $script:chkReadOnly.Checked)) `
+                    -ApplyVSS ([bool]($script:chkVSS -and $script:chkVSS.Checked)) `
+                    -SecondaryPath $secPath `
+                    -ApplyWorm ([bool]($script:chkWorm -and $script:chkWorm.Checked))
+        $lockWarnings = @($lockRes.Warnings)
+        foreach ($w in $lockWarnings) { Write-Log "Auto-lock warning: $w" "WARN" }
+        Stop-AutoLockTimer
+        if ($lockWarnings.Count -gt 0) {
+            if ($script:lblStatus) {
+                $script:lblStatus.Text = "Vault AUTO-LOCKED (timeout) — warnings reported (see log)"
+                $script:lblStatus.ForeColor = $clrOrange
+            }
+            if (Get-Command Update-Dashboard -ErrorAction SilentlyContinue) { Update-Dashboard }
+            if (Get-Command Show-BalloonTip -ErrorAction SilentlyContinue) {
+                Show-BalloonTip "Vault auto-locked with warnings" "Auto-lock locked the vault, but one or more protection layers warned." "Warning"
+            }
+            Write-Log ("Vault auto-locked after timeout with warnings: " + ($lockWarnings -join " | ")) "WARN"
+        } else {
+            if ($script:lblStatus) {
+                $script:lblStatus.Text = "Vault AUTO-LOCKED (timeout) — offline and protected"
+                $script:lblStatus.ForeColor = $clrGreen
+            }
+            if (Get-Command Update-Dashboard -ErrorAction SilentlyContinue) { Update-Dashboard }
+            if (Get-Command Show-BalloonTip -ErrorAction SilentlyContinue) {
+                Show-BalloonTip "Vault auto-locked" "Auto-lock timeout reached — the vault is offline." "Info"
+            }
+            Write-Log "Vault auto-locked after timeout." "OK"
+        }
+        return $true
+    } catch {
+        Stop-AutoLockTimer
+        Write-Log "Auto-lock timeout failed: $_" "ERR"
+        if ($script:lblStatus) {
+            $script:lblStatus.Text = "Auto-lock failed — vault may still be open"
+            $script:lblStatus.ForeColor = $clrAccent2
+        }
+        return $false
+    } finally {
+        $script:LockInProgress = $false
+    }
+}
+
 # ─── DPAPI: Save / Load vault password (encrypted, this PC + user only) ──────
 function Save-VaultPassword {
     param([string]$PlainPassword)
@@ -958,8 +1599,10 @@ function Save-VaultPassword {
                         [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
         [System.IO.File]::WriteAllBytes($script:PwdFile, $encrypted)
         Write-Log "Vault password saved (DPAPI-encrypted, this user only)." "OK"
+        return $true
     } catch {
         Write-Log "Could not save password: $_" "WARN"
+        return $false
     }
 }
 
@@ -999,12 +1642,42 @@ function Unlock-VaultBitLocker {
         return $true
     }
 
-    Write-Log "BitLocker drive ${DriveLetter}: is LOCKED — requesting password..."
+    Write-Log "BitLocker drive ${DriveLetter}: is LOCKED - requesting password..."
 
-    # Load saved password (used only to pre-fill the dialog — never unlocks silently)
+    # Load saved password (pre-fills the dialog / used with the Windows Hello gate)
     $savedPwd = Load-VaultPassword
 
-    # GUI password prompt (up to 3 attempts) — always shown
+    # ADV-05: optional Windows Hello / TPM-backed verification before unlock.
+    # Where supported, a successful Windows Hello check lets SecureVault use the
+    # DPAPI-protected saved password to unlock without typing the vault password.
+    # If Hello is unavailable, cancelled or fails, fall back to the password dialog.
+    if (Test-VaultWindowsHelloConfigured) {
+        if (-not $savedPwd) {
+            Write-Log "Windows Hello unlock is enabled, but no saved DPAPI password is available; using the password prompt." "WARN"
+        } else {
+            $hello = Request-WindowsHelloVerification -Message "Verify your identity to unlock SecureVault vault ${DriveLetter}:."
+            if ($hello.Verified) {
+                Write-Log "Windows Hello verification passed for ${DriveLetter}:." "OK"
+                try {
+                    $secHello = ConvertTo-SecureString $savedPwd -AsPlainText -Force
+                    Unlock-BitLocker -MountPoint "${DriveLetter}:" -Password $secHello -ErrorAction Stop
+                    if (Wait-VaultDrivePath -DriveLetter $DriveLetter -TimeoutSeconds 20) {
+                        Write-Log "BitLocker drive ${DriveLetter}: unlocked via Windows Hello + saved DPAPI password." "OK"
+                        return $true
+                    }
+                    Write-Log "Windows Hello verified and BitLocker unlocked, but drive ${DriveLetter}: did not become accessible." "ERR"
+                } catch {
+                    Write-Log "Windows Hello unlock with saved password failed ($_); falling back to password prompt." "WARN"
+                }
+            } elseif ($hello.Canceled) {
+                Write-Log "Windows Hello verification cancelled - falling back to password prompt." "WARN"
+            } else {
+                Write-Log ("Windows Hello verification unavailable/failed - falling back to password prompt: " + $hello.Message) "WARN"
+            }
+        }
+    }
+
+    # GUI password prompt (up to 3 attempts) - always shown
     $attempts = 0
     while ($attempts -lt 3) {
         $attempts++
@@ -1165,6 +1838,7 @@ function Get-VaultStoragePaths {
             History  = Join-Path $baseDir "backup_history.json"
             Hash     = Join-Path $baseDir "vault_hash.dat"
             Baseline = Join-Path $baseDir ("source_baseline$profTok.json")
+            Offsite  = Join-Path $baseDir ("offsite_status$profTok.json")
         }
     }
     if ($vid -eq "primary") {
@@ -1175,6 +1849,7 @@ function Get-VaultStoragePaths {
             History  = Join-Path $baseDir $histName
             Hash     = Join-Path $baseDir $hashName
             Baseline = Join-Path $baseDir ("source_baseline$profTok.json")
+            Offsite  = Join-Path $baseDir ("offsite_status$profTok.json")
         }
     }
     $vtok = "_" + ($vid -replace '[^A-Za-z0-9_]', '_')
@@ -1183,6 +1858,7 @@ function Get-VaultStoragePaths {
         History  = Join-Path $baseDir ("backup_history$profTok$vtok.json")
         Hash     = Join-Path $baseDir ("vault_hash$profTok$vtok.dat")
         Baseline = Join-Path $baseDir ("source_baseline$profTok$vtok.json")
+        Offsite  = Join-Path $baseDir ("offsite_status$profTok$vtok.json")
     }
 }
 
@@ -1192,6 +1868,7 @@ function Update-VaultStoragePaths {
     $script:PwdFile     = [string]$paths.Pwd
     $script:HistoryPath = [string]$paths.History
     $script:VhdHashPath = [string]$paths.Hash
+    $script:OffsiteStatusPath = [string]$paths.Offsite
 }
 
 # Migrate a legacy one-vault config's global history/hash into profile-scoped
@@ -1255,12 +1932,31 @@ function Get-DefaultVaultSettings {
         MonitorAllowedProcesses = 'explorer.exe, powershell.exe, pwsh.exe'
         MonitorBurstThreshold = 20
         MonitorBurstWindowSeconds = 10
+        # ADV-05: stronger authentication
+        PasswordChangedAt = ""
+        PasswordRotationDays = 90
+        UseWindowsHelloUnlock = $false
+        AutoLockMinutes = 0
+        # ADV-06: immutable offsite copies
+        OffsiteProvider = "Off"
+        OffsiteLocalPath = ""
+        OffsiteRetentionDays = 30
+        OffsiteKeepCopies = 5
+        OffsiteS3Endpoint = ""
+        OffsiteS3Region = "us-east-1"
+        OffsiteS3Bucket = ""
+        OffsiteS3Prefix = "securevault/"
+        OffsiteS3AccessKey = ""
+        OffsiteS3SecretKey = ""
+        OffsiteS3ObjectLockMode = "COMPLIANCE"
+        OffsiteAzureContainerUrl = ""
+        OffsiteAzurePrefix = "securevault/"
     }
 }
 
 function Get-VaultSettingsFromUI {
     Sync-SelectedSourceRules
-    return @{
+    $settings = @{
         VhdPath        = $script:txtVhdPath.Text.Trim()
         SizeMB         = $script:txtSize.Text.Trim()
         DriveLetterIdx = $script:cmbLetter.SelectedIndex
@@ -1286,7 +1982,17 @@ function Get-VaultSettingsFromUI {
         MonitorAllowedProcesses = if ($script:txtMonitorAllowed) { $script:txtMonitorAllowed.Text.Trim() } else { "" }
         MonitorBurstThreshold = [int]$script:MonitorBurstThreshold
         MonitorBurstWindowSeconds = [int]$script:MonitorBurstWindowSeconds
+        # ADV-05: stronger authentication
+        PasswordRotationDays = if ($script:numPasswordDays) { [int]$script:numPasswordDays.Value } else { 90 }
+        UseWindowsHelloUnlock = if ($script:chkWindowsHello) { [bool]$script:chkWindowsHello.Checked } else { $false }
+        AutoLockMinutes = if ($script:numAutoLock) { [int]$script:numAutoLock.Value } else { 0 }
     }
+    $offsiteFields = @{}
+    if (Get-Command Get-OffsiteConfigFieldsFromUI -ErrorAction SilentlyContinue) {
+        $offsiteFields = Get-OffsiteConfigFieldsFromUI
+    }
+    foreach ($k in @($offsiteFields.Keys)) { $settings[$k] = $offsiteFields[$k] }
+    return $settings
 }
 
 function ConvertTo-VaultEntryHashtable {
@@ -1413,6 +2119,14 @@ function ConvertTo-VaultConfigObject {
         }
     }
     return [PSCustomObject]$ht
+}
+
+function Get-SelectedVaultEntry {
+    $entry = Find-VaultEntry -Id $script:SelectedVaultId
+    if ($null -eq $entry -and @($script:ProfileVaults).Count -gt 0) {
+        $entry = @($script:ProfileVaults)[0]
+    }
+    return $entry
 }
 
 function Find-VaultEntry {
@@ -1846,6 +2560,29 @@ function Apply-VaultSettingsToUI {
         $script:SuppressMonitorEvents = $false
     }
 
+    # Stronger authentication settings (ADV-05)
+    $script:SuppressAuthEvents = $true
+    try {
+        if ($script:numPasswordDays) {
+            $rot = 90
+            $rawRot = & $getVal 'PasswordRotationDays' 90
+            if ("$rawRot" -match '^\d+$' -and [int]$rawRot -ge 0 -and [int]$rawRot -le 3650) { $rot = [int]$rawRot }
+            $script:numPasswordDays.Value = $rot
+        }
+        if ($script:chkWindowsHello) {
+            $script:chkWindowsHello.Checked = [bool](& $getVal 'UseWindowsHelloUnlock' $false)
+        }
+        if ($script:numAutoLock) {
+            $autoMin = 0
+            $rawAuto = & $getVal 'AutoLockMinutes' 0
+            if ("$rawAuto" -match '^\d+$' -and [int]$rawAuto -ge 0 -and [int]$rawAuto -le 1440) { $autoMin = [int]$rawAuto }
+            $script:numAutoLock.Value = $autoMin
+        }
+    } finally {
+        $script:SuppressAuthEvents = $false
+    }
+    Update-PasswordAgeStatus
+
     # Passwords are never stored in the config ? clear any half-typed values
     $script:txtPassword.Text  = ""
     $script:txtPassword2.Text = ""
@@ -2176,6 +2913,552 @@ function Copy-VaultToSecondary {
     }
 }
 
+# ─── ADV-06: IMMUTABLE OFFSITE COPIES ────────────────────────────────────────
+# Supports three offsite backends after every lock (Copy 3):
+#   Folder : rotated USB/folder copies with sequential numbering and retention
+#   S3     : S3-compatible buckets with Object Lock (COMPLIANCE/GOVERNANCE)
+#   Azure  : Azure Blob Storage with a locked time-based immutability policy
+# Provider credentials live only in the DPAPI-encrypted profile/vault config.
+
+function Get-OffsiteProp {
+    param($Obj, [string]$Name, $Default = $null)
+    if ($null -eq $Obj) { return $Default }
+    if ($Obj -is [System.Collections.IDictionary]) {
+        if ($Obj.Contains($Name) -and $null -ne $Obj[$Name]) { return $Obj[$Name] }
+        return $Default
+    }
+    $m = $Obj.PSObject.Properties.Match($Name)
+    if ($m.Count -gt 0) {
+        $v = $Obj.$Name
+        if ($null -ne $v) { return $v }
+    }
+    return $Default
+}
+
+function Convert-OffsiteProviderToCode {
+    param([string]$Provider = "Off")
+    $p = ([string]$Provider).Trim().ToLowerInvariant()
+    switch ($p) {
+        "folder"  { return "Folder" }
+        "usb"     { return "Folder" }
+        "local"   { return "Folder" }
+        "s3"      { return "S3" }
+        "objectlock" { return "S3" }
+        "azure"   { return "Azure" }
+        "blob"    { return "Azure" }
+        default   { return "Off" }
+    }
+}
+
+function Convert-OffsiteProviderIndexToCode {
+    param([int]$Index = 0)
+    switch ($Index) {
+        1 { return "Folder" }
+        2 { return "S3" }
+        3 { return "Azure" }
+        default { return "Off" }
+    }
+}
+
+function Convert-OffsiteProviderCodeToIndex {
+    param([string]$Code = "Off")
+    switch (Convert-OffsiteProviderToCode $Code) {
+        "Folder" { return 1 }
+        "S3"     { return 2 }
+        "Azure"  { return 3 }
+        default  { return 0 }
+    }
+}
+
+function Get-OffsiteProviderLabel {
+    param([string]$Provider = "Off")
+    switch (Convert-OffsiteProviderToCode $Provider) {
+        "Folder" { return "Rotated USB / folder" }
+        "S3"     { return "S3-compatible Object Lock" }
+        "Azure"  { return "Azure immutable blob" }
+        default  { return "Disabled" }
+    }
+}
+
+function Get-OffsiteOptionsFromSettings {
+    param($Settings)
+    $provider = Convert-OffsiteProviderToCode ([string](Get-OffsiteProp $Settings 'OffsiteProvider' 'Off'))
+
+    $days = 30
+    $rawDays = Get-OffsiteProp $Settings 'OffsiteRetentionDays' 30
+    if ("$rawDays" -match '^\d+$') { $days = [int]$rawDays }
+    if ($days -lt 0) { $days = 0 }
+    if ($days -gt 36500) { $days = 36500 }
+
+    $keep = 5
+    $rawKeep = Get-OffsiteProp $Settings 'OffsiteKeepCopies' 5
+    if ("$rawKeep" -match '^\d+$') { $keep = [int]$rawKeep }
+    if ($keep -lt 1) { $keep = 1 }
+    if ($keep -gt 100) { $keep = 100 }
+
+    $mode = ([string](Get-OffsiteProp $Settings 'OffsiteS3ObjectLockMode' 'COMPLIANCE')).Trim().ToUpperInvariant()
+    if ($mode -ne 'GOVERNANCE' -and $mode -ne 'COMPLIANCE') { $mode = 'COMPLIANCE' }
+
+    $region = ([string](Get-OffsiteProp $Settings 'OffsiteS3Region' 'us-east-1')).Trim()
+    if ([string]::IsNullOrWhiteSpace($region)) { $region = 'us-east-1' }
+
+    $s3Prefix = ([string](Get-OffsiteProp $Settings 'OffsiteS3Prefix' 'securevault/')).Trim().Trim('/')
+    $azPrefix = ([string](Get-OffsiteProp $Settings 'OffsiteAzurePrefix' 'securevault/')).Trim().Trim('/')
+
+    return @{
+        Provider = $provider
+        LocalPath = ([string](Get-OffsiteProp $Settings 'OffsiteLocalPath' '')).Trim()
+        RetentionDays = $days
+        KeepCopies = $keep
+        S3Endpoint = ([string](Get-OffsiteProp $Settings 'OffsiteS3Endpoint' '')).Trim()
+        S3Region = $region
+        S3Bucket = ([string](Get-OffsiteProp $Settings 'OffsiteS3Bucket' '')).Trim()
+        S3Prefix = $s3Prefix
+        S3AccessKey = ([string](Get-OffsiteProp $Settings 'OffsiteS3AccessKey' '')).Trim()
+        S3SecretKey = [string](Get-OffsiteProp $Settings 'OffsiteS3SecretKey' '')
+        S3ObjectLockMode = $mode
+        AzureContainerUrl = ([string](Get-OffsiteProp $Settings 'OffsiteAzureContainerUrl' '')).Trim()
+        AzurePrefix = $azPrefix
+    }
+}
+
+function Test-OffsiteOptions {
+    param($Options)
+    $provider = Convert-OffsiteProviderToCode ([string](Get-OffsiteProp $Options 'Provider' 'Off'))
+    if ($provider -eq 'Off') {
+        return [PSCustomObject]@{ Valid = $true; Message = 'Offsite copies are disabled.'; Provider = 'Off' }
+    }
+    $days = [int](Get-OffsiteProp $Options 'RetentionDays' 0)
+    $keep = [int](Get-OffsiteProp $Options 'KeepCopies' 0)
+    if ($keep -lt 1 -or $keep -gt 100) {
+        return [PSCustomObject]@{ Valid = $false; Message = 'Keep copies must be between 1 and 100.'; Provider = $provider }
+    }
+    if ($days -lt 0 -or $days -gt 36500) {
+        return [PSCustomObject]@{ Valid = $false; Message = 'Retention days must be between 0 and 36500.'; Provider = $provider }
+    }
+    if ($provider -eq 'Folder') {
+        $localPath = ([string](Get-OffsiteProp $Options 'LocalPath' '')).Trim()
+        if ([string]::IsNullOrWhiteSpace($localPath)) {
+            return [PSCustomObject]@{ Valid = $false; Message = 'USB / folder path is required for rotated offsite copies.'; Provider = $provider }
+        }
+        return [PSCustomObject]@{ Valid = $true; Message = 'Offsite USB / folder copy configured.'; Provider = $provider }
+    }
+    if ($days -lt 1) {
+        return [PSCustomObject]@{ Valid = $false; Message = 'Retention days must be at least 1 for immutable cloud copies.'; Provider = $provider }
+    }
+    if ($provider -eq 'S3') {
+        $endpoint = ([string](Get-OffsiteProp $Options 'S3Endpoint' '')).Trim()
+        $uri = $null
+        if (-not [Uri]::TryCreate($endpoint, [UriKind]::Absolute, [ref]$uri) -or ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') -or [string]::IsNullOrWhiteSpace($uri.Host)) {
+            return [PSCustomObject]@{ Valid = $false; Message = 'S3 endpoint must be an absolute http/https URL (e.g. https://s3.us-east-1.amazonaws.com).'; Provider = $provider }
+        }
+        $region = ([string](Get-OffsiteProp $Options 'S3Region' '')).Trim()
+        if ([string]::IsNullOrWhiteSpace($region)) {
+            return [PSCustomObject]@{ Valid = $false; Message = 'S3 region is required.'; Provider = $provider }
+        }
+        $bucket = ([string](Get-OffsiteProp $Options 'S3Bucket' '')).Trim()
+        if ([string]::IsNullOrWhiteSpace($bucket) -or $bucket -notmatch '^[A-Za-z0-9][A-Za-z0-9._-]{1,62}$') {
+            return [PSCustomObject]@{ Valid = $false; Message = 'S3 bucket name is missing or invalid.'; Provider = $provider }
+        }
+        $ak = ([string](Get-OffsiteProp $Options 'S3AccessKey' '')).Trim()
+        $sk = [string](Get-OffsiteProp $Options 'S3SecretKey' '')
+        if ([string]::IsNullOrWhiteSpace($ak) -or [string]::IsNullOrWhiteSpace($sk)) {
+            return [PSCustomObject]@{ Valid = $false; Message = 'S3 access key and secret key are required.'; Provider = $provider }
+        }
+        $mode = ([string](Get-OffsiteProp $Options 'S3ObjectLockMode' 'COMPLIANCE')).Trim().ToUpperInvariant()
+        if ($mode -ne 'COMPLIANCE' -and $mode -ne 'GOVERNANCE') {
+            return [PSCustomObject]@{ Valid = $false; Message = 'S3 Object Lock mode must be COMPLIANCE or GOVERNANCE.'; Provider = $provider }
+        }
+        return [PSCustomObject]@{ Valid = $true; Message = 'S3 Object Lock offsite copy configured.'; Provider = $provider }
+    }
+    if ($provider -eq 'Azure') {
+        $containerUrl = ([string](Get-OffsiteProp $Options 'AzureContainerUrl' '')).Trim()
+        $uri = $null
+        if (-not [Uri]::TryCreate($containerUrl, [UriKind]::Absolute, [ref]$uri) -or ($uri.Scheme -ne 'http' -and $uri.Scheme -ne 'https') -or [string]::IsNullOrWhiteSpace($uri.Host)) {
+            return [PSCustomObject]@{ Valid = $false; Message = 'Azure container SAS URL must be an absolute http/https URL.'; Provider = $provider }
+        }
+        if ([string]::IsNullOrWhiteSpace($uri.AbsolutePath.Trim('/'))) {
+            return [PSCustomObject]@{ Valid = $false; Message = 'Azure container SAS URL must include the container name in its path.'; Provider = $provider }
+        }
+        if ([string]::IsNullOrWhiteSpace($uri.Query) -or $uri.Query.Length -lt 4) {
+            return [PSCustomObject]@{ Valid = $false; Message = 'Azure container SAS URL must include its SAS query string (for example ?sv=...&sig=...).'; Provider = $provider }
+        }
+        return [PSCustomObject]@{ Valid = $true; Message = 'Azure immutable blob offsite copy configured.'; Provider = $provider }
+    }
+    return [PSCustomObject]@{ Valid = $false; Message = 'Unknown offsite provider.'; Provider = $provider }
+}
+
+function Get-OffsiteRetentionPolicyText {
+    param($Options)
+    $provider = Convert-OffsiteProviderToCode ([string](Get-OffsiteProp $Options 'Provider' 'Off'))
+    $days = [int](Get-OffsiteProp $Options 'RetentionDays' 0)
+    $keep = [int](Get-OffsiteProp $Options 'KeepCopies' 5)
+    switch ($provider) {
+        'Folder' {
+            if ($days -gt 0) {
+                return "Rotated copies; keep last $keep and never prune copies younger than $days day(s)"
+            }
+            return "Rotated copies; keep last $keep"
+        }
+        'S3' {
+            $mode = ([string](Get-OffsiteProp $Options 'S3ObjectLockMode' 'COMPLIANCE')).ToUpperInvariant()
+            return "S3 Object Lock $mode; retain $days day(s)"
+        }
+        'Azure' {
+            return "Azure immutable blob locked; retain $days day(s)"
+        }
+        default { return 'Not configured' }
+    }
+}
+
+function Get-OffsiteStatusPath {
+    $p = Get-Variable -Name OffsiteStatusPath -Scope Script -ErrorAction SilentlyContinue
+    if ($p -and -not [string]::IsNullOrWhiteSpace([string]$p.Value)) { return [string]$p.Value }
+    return Join-Path $env:APPDATA "SecureVaultTool\offsite_status.json"
+}
+
+function Get-OffsiteStatus {
+    param([string]$StatusPath = "")
+    if ([string]::IsNullOrWhiteSpace($StatusPath)) { $StatusPath = Get-OffsiteStatusPath }
+    $default = [PSCustomObject]@{
+        Provider = ''
+        LastAttempt = ''
+        LastSuccess = $false
+        LastError = ''
+        LastCopyNumber = 0
+        NextCopyNumber = 1
+        LastObject = ''
+        LastTarget = ''
+        LastRetainUntil = ''
+        LastMessage = ''
+        History = @()
+    }
+    if ([string]::IsNullOrWhiteSpace($StatusPath) -or -not (Test-Path -LiteralPath $StatusPath)) { return $default }
+    try {
+        $raw = Get-Content -LiteralPath $StatusPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $hist = @()
+        $rawHist = Get-OffsiteProp $raw 'History' @()
+        if ($null -ne $rawHist) { $hist = @($rawHist) }
+        $next = [int](Get-OffsiteProp $raw 'NextCopyNumber' 1)
+        if ($next -lt 1) { $next = 1 }
+        return [PSCustomObject]@{
+            Provider = [string](Get-OffsiteProp $raw 'Provider' '')
+            LastAttempt = [string](Get-OffsiteProp $raw 'LastAttempt' '')
+            LastSuccess = [bool](Get-OffsiteProp $raw 'LastSuccess' $false)
+            LastError = [string](Get-OffsiteProp $raw 'LastError' '')
+            LastCopyNumber = [int](Get-OffsiteProp $raw 'LastCopyNumber' 0)
+            NextCopyNumber = $next
+            LastObject = [string](Get-OffsiteProp $raw 'LastObject' '')
+            LastTarget = [string](Get-OffsiteProp $raw 'LastTarget' '')
+            LastRetainUntil = [string](Get-OffsiteProp $raw 'LastRetainUntil' '')
+            LastMessage = [string](Get-OffsiteProp $raw 'LastMessage' '')
+            History = @($hist)
+        }
+    } catch {
+        return $default
+    }
+}
+
+function Save-OffsiteStatus {
+    param([string]$StatusPath = "", $Status)
+    if ([string]::IsNullOrWhiteSpace($StatusPath)) { $StatusPath = Get-OffsiteStatusPath }
+    try {
+        $dir = Split-Path -Parent $StatusPath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $Status | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $StatusPath -Encoding UTF8
+        return $true
+    } catch {
+        Write-Log "Could not save offsite status: $_" "WARN"
+        return $false
+    }
+}
+
+function Update-OffsiteStatus {
+    param([string]$StatusPath = "", $Result)
+    if ([string]::IsNullOrWhiteSpace($StatusPath)) { $StatusPath = Get-OffsiteStatusPath }
+    $now = (Get-Date).ToString('o')
+    $old = Get-OffsiteStatus -StatusPath $StatusPath
+    $success = [bool](Get-OffsiteProp $Result 'Success' $false)
+    $created = [bool](Get-OffsiteProp $Result 'Created' $false)
+    $copyNum = [int](Get-OffsiteProp $Result 'CopyNumber' 0)
+    $provider = [string](Get-OffsiteProp $Result 'Provider' ($old.Provider))
+    $message = [string](Get-OffsiteProp $Result 'Message' '')
+    $objectName = [string](Get-OffsiteProp $Result 'ObjectName' '')
+    $target = [string](Get-OffsiteProp $Result 'Target' '')
+    $retainUntil = [string](Get-OffsiteProp $Result 'RetainUntil' '')
+    $sizeBytes = [long](Get-OffsiteProp $Result 'SizeBytes' 0)
+
+    $history = New-Object System.Collections.Generic.List[object]
+    if ($success -or $created) {
+        $history.Add([PSCustomObject]@{
+            Time = $now
+            Success = $success
+            CopyNumber = $copyNum
+            Provider = $provider
+            Target = $target
+            Object = $objectName
+            RetainUntil = $retainUntil
+            SizeBytes = $sizeBytes
+            Message = $message
+        }) | Out-Null
+    }
+    foreach ($h in @($old.History)) {
+        if ($history.Count -ge 20) { break }
+        if ($null -ne $h) { $history.Add($h) | Out-Null }
+    }
+
+    $nextNum = [int]$old.NextCopyNumber
+    if ($nextNum -lt 1) { $nextNum = 1 }
+    if (($success -or $created) -and $copyNum -ge $nextNum) { $nextNum = $copyNum + 1 }
+
+    $lastSuccess = $success
+    $lastAttempt = $now
+    $lastError = if ($success) { '' } else { $message }
+    $lastCopy = if ($success -or $created) { $copyNum } else { [int]$old.LastCopyNumber }
+    $lastObject = if ($success -or $created) { $objectName } else { [string]$old.LastObject }
+    $lastTarget = if ($success -or $created) { $target } else { [string]$old.LastTarget }
+    $lastRetain = if ($success -or $created) { $retainUntil } else { [string]$old.LastRetainUntil }
+
+    $newStatus = [PSCustomObject]@{
+        Provider = $provider
+        LastAttempt = $lastAttempt
+        LastSuccess = $lastSuccess
+        LastError = $lastError
+        LastCopyNumber = $lastCopy
+        NextCopyNumber = $nextNum
+        LastObject = $lastObject
+        LastTarget = $lastTarget
+        LastRetainUntil = $lastRetain
+        LastMessage = $message
+        History = @($history.ToArray())
+    }
+    $null = Save-OffsiteStatus -StatusPath $StatusPath -Status $newStatus
+    return $newStatus
+}
+
+function Format-OffsiteTimestamp {
+    param([string]$Value = "")
+    if ([string]::IsNullOrWhiteSpace($Value)) { return "" }
+    try {
+        $dt = [datetime]::Parse($Value, [System.Globalization.CultureInfo]::InvariantCulture,
+            ([System.Globalization.DateTimeStyles]::RoundtripKind -bor [System.Globalization.DateTimeStyles]::AllowWhiteSpaces))
+        return $dt.ToLocalTime().ToString('yyyy-MM-dd HH:mm')
+    } catch {
+        return $Value
+    }
+}
+
+function Get-OffsiteStatusSummary {
+    param($Options = $null, [string]$StatusPath = "")
+    if ($null -eq $Options) { $Options = Get-OffsiteOptionsFromCurrentContext }
+    if ([string]::IsNullOrWhiteSpace($StatusPath)) { $StatusPath = Get-OffsiteStatusPath }
+    $provider = Convert-OffsiteProviderToCode ([string](Get-OffsiteProp $Options 'Provider' 'Off'))
+    $label = Get-OffsiteProviderLabel $provider
+    $policy = Get-OffsiteRetentionPolicyText $Options
+    $validation = Test-OffsiteOptions $Options
+    $enabled = ($provider -ne 'Off')
+    $status = Get-OffsiteStatus -StatusPath $StatusPath
+
+    $targetText = ''
+    if ($provider -eq 'Folder') {
+        $targetText = [string](Get-OffsiteProp $Options 'LocalPath' '')
+    } elseif ($provider -eq 'S3') {
+        $bucket = [string](Get-OffsiteProp $Options 'S3Bucket' '')
+        $prefix = [string](Get-OffsiteProp $Options 'S3Prefix' '')
+        $targetText = "s3://$bucket"
+        if (-not [string]::IsNullOrWhiteSpace($prefix)) { $targetText += "/$prefix" }
+    } elseif ($provider -eq 'Azure') {
+        try {
+            $u = [Uri]([string](Get-OffsiteProp $Options 'AzureContainerUrl' ''))
+            $targetText = $u.GetLeftPart([UriPartial]::Path)
+        } catch { $targetText = '' }
+    }
+
+    $level = 'warn'
+    $stateText = ''
+    $lastSuccess = $false
+    $lastAttemptFmt = Format-OffsiteTimestamp ([string]$status.LastAttempt)
+    $lastRetainFmt = Format-OffsiteTimestamp ([string]$status.LastRetainUntil)
+    if (-not $enabled) {
+        $stateText = 'Not configured'
+        $level = 'warn'
+    } elseif (-not $validation.Valid) {
+        $stateText = "Invalid configuration: $($validation.Message)"
+        $level = 'error'
+    } elseif ([string]$status.Provider -eq $provider -and [bool]$status.LastSuccess) {
+        $lastSuccess = $true
+        $level = 'ok'
+        $stateText = "Last copy #$($status.LastCopyNumber) OK at $lastAttemptFmt"
+        if (-not [string]::IsNullOrWhiteSpace($lastRetainFmt)) {
+            $stateText += "; retain until $lastRetainFmt"
+        }
+    } elseif ([string]$status.Provider -eq $provider -and -not [string]::IsNullOrWhiteSpace([string]$status.LastAttempt) -and -not [bool]$status.LastSuccess) {
+        $level = 'error'
+        $stateText = "Last attempt FAILED at $lastAttemptFmt"
+        if (-not [string]::IsNullOrWhiteSpace([string]$status.LastError)) {
+            $stateText += ": $($status.LastError)"
+        }
+    } else {
+        $level = 'warn'
+        $stateText = "Configured - no copy yet ($policy)"
+    }
+
+    $panelText = ''
+    if (-not $enabled) {
+        $panelText = 'Copy 3 — Offsite/offline  |  NOT CONFIGURED — configure Offsite Immutable Copies in Section ⑤ or store a USB copy unplugged manually'
+    } else {
+        $panelText = "Copy 3 — Offsite/offline ($label)  |  $stateText"
+    }
+    $detailText = if (-not $enabled) {
+        'Offsite: disabled (select a provider above to add Copy 3 to the 3-2-1 status)'
+    } else {
+        "Offsite: $stateText  |  Policy: $policy"
+    }
+
+    return [PSCustomObject]@{
+        Provider = $provider
+        ProviderLabel = $label
+        Enabled = $enabled
+        Valid = [bool]$validation.Valid
+        ValidationMessage = $validation.Message
+        PolicyText = $policy
+        TargetText = $targetText
+        StatusText = $stateText
+        DetailText = $detailText
+        PanelText = $panelText
+        Level = $level
+        LastSuccess = $lastSuccess
+        LastAttempt = [string]$status.LastAttempt
+        LastAttemptDisplay = $lastAttemptFmt
+        LastCopyNumber = [int]$status.LastCopyNumber
+        LastTarget = [string]$status.LastTarget
+        LastRetainUntil = [string]$status.LastRetainUntil
+        LastRetainUntilDisplay = $lastRetainFmt
+        LastError = [string]$status.LastError
+        Status = $status
+    }
+}
+
+function Get-OffsiteLocalCopies {
+    param([string]$Destination, [string]$VaultBaseName)
+    $out = New-Object System.Collections.Generic.List[object]
+    if ([string]::IsNullOrWhiteSpace($Destination) -or [string]::IsNullOrWhiteSpace($VaultBaseName)) { return @() }
+    if (-not (Test-Path -LiteralPath $Destination)) { return @() }
+    $escaped = [regex]::Escape($VaultBaseName)
+    $pattern = '^' + $escaped + '_Offsite_(\d{4,})_(\d{8}_\d{6})\.vhd$'
+    try {
+        foreach ($f in @(Get-ChildItem -LiteralPath $Destination -Filter ($VaultBaseName + '_Offsite_*.vhd') -File -ErrorAction SilentlyContinue)) {
+            if ($f.Name -match $pattern) {
+                $out.Add([PSCustomObject]@{
+                    Name = $f.Name
+                    Path = $f.FullName
+                    CopyNumber = [int]$Matches[1]
+                    Stamp = [string]$Matches[2]
+                    Length = [long]$f.Length
+                    LastWriteTime = $f.LastWriteTime
+                    IsReadOnly = [bool]$f.IsReadOnly
+                }) | Out-Null
+            }
+        }
+    } catch { }
+    return @($out.ToArray())
+}
+
+function Get-OffsiteBaseName {
+    param([string]$VhdPath)
+    $leaf = Split-Path -Path $VhdPath -Leaf
+    $base = [System.IO.Path]::GetFileNameWithoutExtension($leaf)
+    if ([string]::IsNullOrWhiteSpace($base)) { $base = 'Vault' }
+    $base = $base -replace '[^A-Za-z0-9._-]', '_'
+    return $base
+}
+
+function Copy-VaultToOffsiteFolder {
+    param([string]$VhdPath, $Options, [int]$CopyNumber = 1, [string]$ObjectName = "")
+    $provider = 'Folder'
+    $localPath = ([string](Get-OffsiteProp $Options 'LocalPath' '')).Trim()
+    $days = [int](Get-OffsiteProp $Options 'RetentionDays' 0)
+    $keep = [int](Get-OffsiteProp $Options 'KeepCopies' 5)
+    if ($keep -lt 1) { $keep = 1 }
+    $result = [PSCustomObject]@{
+        Success = $false; Created = $false; Provider = $provider; CopyNumber = $CopyNumber
+        ObjectName = ''; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = ''; Pruned = @()
+    }
+    try {
+        if (-not (Test-Path -LiteralPath $localPath)) {
+            New-Item -ItemType Directory -Path $localPath -Force -ErrorAction Stop | Out-Null
+        }
+        $base = Get-OffsiteBaseName -VhdPath $VhdPath
+        $existing = @(Get-OffsiteLocalCopies -Destination $localPath -VaultBaseName $base)
+        $maxExisting = 0
+        foreach ($c in $existing) { if ([int]$c.CopyNumber -gt $maxExisting) { $maxExisting = [int]$c.CopyNumber } }
+        $num = [Math]::Max($CopyNumber, $maxExisting + 1)
+        $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+        $fileName = if (-not [string]::IsNullOrWhiteSpace($ObjectName)) { $ObjectName } else { "$base`_Offsite_$('{0:D4}' -f $num)_$stamp.vhd" }
+        $destFile = Join-Path $localPath $fileName
+        while (Test-Path -LiteralPath $destFile) {
+            $num++
+            $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+            $fileName = "$base`_Offsite_$('{0:D4}' -f $num)_$stamp.vhd"
+            $destFile = Join-Path $localPath $fileName
+        }
+        $result.CopyNumber = $num
+        $result.ObjectName = $fileName
+        $result.Target = $destFile
+        $srcLen = [long](Get-Item -LiteralPath $VhdPath -ErrorAction Stop).Length
+        Copy-Item -LiteralPath $VhdPath -Destination $destFile -Force -ErrorAction Stop
+        $result.Created = $true
+        $dstLen = [long](Get-Item -LiteralPath $destFile -ErrorAction Stop).Length
+        if ($dstLen -ne $srcLen) {
+            throw "Size mismatch after copy ($dstLen bytes vs $srcLen bytes)."
+        }
+        Set-ItemProperty -LiteralPath $destFile -Name IsReadOnly -Value $true -ErrorAction Stop
+        $result.SizeBytes = $dstLen
+        $now = Get-Date
+        if ($days -gt 0) { $result.RetainUntil = $now.ToUniversalTime().AddDays($days).ToString('o') }
+
+        # Retention policy: always keep the newest $keep copies; older copies are
+        # pruned only once they are also older than RetentionDays (when > 0).
+        $pruned = New-Object System.Collections.Generic.List[string]
+        $after = @(Get-OffsiteLocalCopies -Destination $localPath -VaultBaseName $base | Sort-Object CopyNumber)
+        if ($after.Count -gt $keep) {
+            $candidateCount = $after.Count - $keep
+            for ($i = 0; $i -lt $candidateCount; $i++) {
+                $c = $after[$i]
+                if ([int]$c.CopyNumber -eq $num) { continue }
+                $ageDays = ($now - [datetime]$c.LastWriteTime).TotalDays
+                if ($days -le 0 -or $ageDays -ge $days) {
+                    try {
+                        Set-ItemProperty -LiteralPath $c.Path -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+                        Remove-Item -LiteralPath $c.Path -Force -ErrorAction Stop
+                        $pruned.Add($c.Name) | Out-Null
+                    } catch {
+                        Write-Log "Offsite retention could not prune '$($c.Name)': $_" "WARN"
+                    }
+                }
+            }
+        }
+        $result.Pruned = @($pruned.ToArray())
+        $msg = "Copied to '$destFile' as copy #$num"
+        if ($pruned.Count -gt 0) { $msg += " (pruned $($pruned.Count) old copy/copies)" }
+        $result.Message = $msg
+        $result.Success = $true
+    } catch {
+        $result.Created = $false
+        $result.Success = $false
+        $result.Message = "USB / folder offsite copy failed: $($_.Exception.Message)"
+        if (-not [string]::IsNullOrWhiteSpace($result.Target) -and (Test-Path -LiteralPath $result.Target)) {
+            try {
+                Set-ItemProperty -LiteralPath $result.Target -Name IsReadOnly -Value $false -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $result.Target -Force -ErrorAction SilentlyContinue
+            } catch { }
+        }
+    }
+    return $result
+}
+
 # ─── PASSWORD STRENGTH ────────────────────────────────────────────────────────
 function Test-PasswordStrength {
     param([string]$Password)
@@ -2186,6 +3469,148 @@ function Test-PasswordStrength {
     if ($Password -notmatch '\d')             { $issues.Add("at least 1 digit (0-9)") }
     if ($Password -notmatch '[^A-Za-z0-9]')   { $issues.Add("at least 1 special character (!@#\$%^&*)") }
     return ,$issues   # comma prevents pipeline enumeration so empty list is never $null
+}
+
+# ─── ADV-05: PASSWORD ROTATION TRACKING ──────────────────────────────────────
+function Get-PasswordAgeInfo {
+    param(
+        [string]$ChangedAt = "",
+        [int]$RotationDays = 90,
+        [datetime]$Now = (Get-Date)
+    )
+    $rotation = if ($RotationDays -lt 0) { 0 } else { $RotationDays }
+    $changedDate = $null
+    if (-not [string]::IsNullOrWhiteSpace($ChangedAt)) {
+        try {
+            $changedDate = [datetime]::Parse(
+                $ChangedAt,
+                [System.Globalization.CultureInfo]::InvariantCulture,
+                ([System.Globalization.DateTimeStyles]::RoundtripKind -bor [System.Globalization.DateTimeStyles]::AllowWhiteSpaces))
+        } catch {
+            try { $changedDate = [datetime]::Parse($ChangedAt) } catch { $changedDate = $null }
+        }
+    }
+    if ($null -eq $changedDate) {
+        $untracked = if ($rotation -gt 0) {
+            "age not tracked yet (rotation reminder after $rotation days)"
+        } else {
+            "age not tracked yet"
+        }
+        return [PSCustomObject]@{
+            IsTracked = $false; ChangedAt = ""; AgeDays = $null; RotationDays = $rotation
+            RemainingDays = $null; IsOverdue = $false; DisplayText = $untracked
+        }
+    }
+    $days = [Math]::Floor(($Now.ToUniversalTime() - $changedDate.ToUniversalTime()).TotalDays)
+    if ($days -lt 0) { $days = 0 }
+    $days = [int]$days
+    $isOverdue = $false
+    $remaining = $null
+    if ($rotation -gt 0) {
+        $remaining = [int]($rotation - $days)
+        if ($remaining -le 0) {
+            $isOverdue = $true
+            $over = [Math]::Max(0, $days - $rotation)
+            $text = "changed $days day(s) ago - rotation due now ($over day(s) overdue, limit $rotation days)"
+        } else {
+            $text = "changed $days day(s) ago - rotation due in $remaining day(s) (limit $rotation days)"
+        }
+    } else {
+        $text = "changed $days day(s) ago - rotation reminder off"
+    }
+    return [PSCustomObject]@{
+        IsTracked = $true; ChangedAt = $changedDate.ToString("o"); AgeDays = $days; RotationDays = $rotation
+        RemainingDays = $remaining; IsOverdue = $isOverdue; DisplayText = $text
+    }
+}
+
+function Set-VaultPasswordChangedAt {
+    param([string]$VaultId = $script:SelectedVaultId, [string]$Timestamp = "", [string]$DriveLetter = "")
+    $vid = if ([string]::IsNullOrWhiteSpace($VaultId)) { "primary" } else { [string]$VaultId }
+    if ([string]::IsNullOrWhiteSpace($Timestamp)) { $Timestamp = (Get-Date).ToString("o") }
+    if (-not [string]::IsNullOrWhiteSpace($DriveLetter)) {
+        $ltr = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+        foreach ($raw in @($script:ProfileVaults)) {
+            $h = ConvertTo-VaultEntryHashtable -Entry $raw -DefaultId $vid -FallbackName $script:SelectedVaultName
+            if (([string]$h['MountLetter']).ToUpperInvariant() -eq $ltr) {
+                $vid = [string]$h['Id']
+                break
+            }
+        }
+    }
+    if (@($script:ProfileVaults).Count -eq 0 -and $script:txtVhdPath -and $script:cmbLetter) {
+        try { $null = Sync-CurrentVaultEntry } catch { }
+    }
+    $applyTimestamp = {
+        $updated = $false
+        $newList = New-Object System.Collections.Generic.List[object]
+        foreach ($raw in @($script:ProfileVaults)) {
+            $h = ConvertTo-VaultEntryHashtable -Entry $raw -DefaultId $vid -FallbackName $script:SelectedVaultName
+            if ([string]$h['Id'] -eq $vid) {
+                $h['PasswordChangedAt'] = $Timestamp
+                $updated = $true
+            }
+            $newList.Add($h)
+        }
+        if ($updated) { $script:ProfileVaults = @($newList.ToArray()) }
+        return $updated
+    }
+    $changed = & $applyTimestamp
+    if (-not $changed -and $script:txtVhdPath -and $script:cmbLetter) {
+        try {
+            $null = Sync-CurrentVaultEntry
+            $changed = & $applyTimestamp
+        } catch { }
+    }
+    if ($changed) { Update-PasswordAgeStatus }
+    return [bool]$changed
+}
+
+function Update-PasswordAgeStatus {
+    if (-not $script:lblPasswordAge) { return }
+    $entry = Get-SelectedVaultEntry
+    $changed = if ($entry) { [string](Get-VaultEntryField $entry 'PasswordChangedAt' '') } else { '' }
+    $rotation = 90
+    if ($script:numPasswordDays) {
+        $rotation = [int]$script:numPasswordDays.Value
+    } elseif ($entry) {
+        $raw = Get-VaultEntryField $entry 'PasswordRotationDays' 90
+        if ("$raw" -match '^\d+$') { $rotation = [int]$raw }
+    }
+    $info = Get-PasswordAgeInfo -ChangedAt $changed -RotationDays $rotation
+    $script:lblPasswordAge.Text = "Password: $($info.DisplayText)"
+    if ($info.IsOverdue) {
+        $script:lblPasswordAge.ForeColor = $clrAccent2
+    } elseif ($info.IsTracked) {
+        $script:lblPasswordAge.ForeColor = $clrGreen
+    } else {
+        $script:lblPasswordAge.ForeColor = $clrMuted
+    }
+}
+
+function Show-PasswordRotationReminder {
+    if ($script:SilentMode) { return }
+    $entry = Get-SelectedVaultEntry
+    if ($null -eq $entry) { return }
+    $changed = [string](Get-VaultEntryField $entry 'PasswordChangedAt' '')
+    $rotation = 90
+    if ($script:numPasswordDays) {
+        $rotation = [int]$script:numPasswordDays.Value
+    } else {
+        $raw = Get-VaultEntryField $entry 'PasswordRotationDays' 90
+        if ("$raw" -match '^\d+$') { $rotation = [int]$raw }
+    }
+    $info = Get-PasswordAgeInfo -ChangedAt $changed -RotationDays $rotation
+    if (-not $info.IsOverdue) { return }
+    if (-not $script:PasswordReminderShown) { $script:PasswordReminderShown = @{} }
+    $key = "$($script:CurrentProfile)|$($script:SelectedVaultId)|$($info.AgeDays)|$rotation"
+    if ($script:PasswordReminderShown.ContainsKey($key)) { return }
+    $script:PasswordReminderShown[$key] = $true
+    Write-Log ("Password rotation reminder: " + $info.DisplayText) "WARN"
+    Show-MessageBox (
+        "Password rotation reminder`n`nVault: $($script:SelectedVaultName)`n$($info.DisplayText)`n`n" +
+        "Change the password from Protection Layers -> Change Password, then export the recovery key again if needed.") `
+        "Password Rotation Reminder" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
 }
 
 # ─── CANARY / TRIPWIRE FILES ──────────────────────────────────────────────────
@@ -4259,68 +5684,173 @@ function Test-NetworkConnection {
 # ─── CHANGE BITLOCKER PASSWORD ────────────────────────────────────────────────
 function Change-VaultPassword {
     param([string]$DriveLetter)
+
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) {
+        Show-MessageBox "No open vault drive letter was provided." "Change Password Failed" `
+            ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        return $false
+    }
+
     try {
         $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
-        if ($vol.LockStatus -ne "Unlocked") {
+    } catch {
+        Write-Log "Change password error: $_" "ERR"
+        Show-MessageBox ("Could not read BitLocker status for ${DriveLetter}:`n`n$_`n`nMake sure the vault is open and SecureVault is running as Administrator.") `
+            "Change Password Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        return $false
+    }
+
+    if ($vol.LockStatus -ne "Unlocked") {
+        Write-Log "Vault must be unlocked to change password." "WARN"
+        Show-MessageBox "The vault must be open and unlocked before its password can be changed." `
+            "Change Password" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        return $false
+    }
+    if ($vol.VolumeStatus -eq "FullyDecrypted") {
+        Write-Log "Vault is not BitLocker-encrypted; cannot change password." "WARN"
+        Show-MessageBox "This vault is not BitLocker-encrypted, so it has no vault password to change." `
+            "Change Password" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        return $false
+    }
+
+    # Build change-password dialog
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "Change Vault Password"
+    $dlg.Size = New-Object System.Drawing.Size(420, 290)
+    $dlg.StartPosition = "CenterScreen"
+    $dlg.BackColor = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $dlg.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.TopMost = $true
+
+    $mk = { param($t,$x,$y,$w) $l=New-Object System.Windows.Forms.Label;$l.Text=$t;$l.Location=New-Object System.Drawing.Point($x,$y);$l.Size=New-Object System.Drawing.Size($w,18);$l.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$l.Font=New-Object System.Drawing.Font("Segoe UI",8.5);$dlg.Controls.Add($l) }
+    & $mk "New Password:" 16 18 380
+    $txtNew  = New-Object System.Windows.Forms.TextBox; $txtNew.Location=New-Object System.Drawing.Point(16,38);$txtNew.Size=New-Object System.Drawing.Size(374,26);$txtNew.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtNew.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtNew.BorderStyle="FixedSingle";$txtNew.Font=New-Object System.Drawing.Font("Consolas",10);$txtNew.PasswordChar='*';$dlg.Controls.Add($txtNew)
+    & $mk "Confirm New Password:" 16 74 380
+    $txtCnf  = New-Object System.Windows.Forms.TextBox; $txtCnf.Location=New-Object System.Drawing.Point(16,94);$txtCnf.Size=New-Object System.Drawing.Size(374,26);$txtCnf.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtCnf.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtCnf.BorderStyle="FixedSingle";$txtCnf.Font=New-Object System.Drawing.Font("Consolas",10);$txtCnf.PasswordChar='*';$dlg.Controls.Add($txtCnf)
+
+    $lblStrength = New-Object System.Windows.Forms.Label; $lblStrength.Location=New-Object System.Drawing.Point(16,126);$lblStrength.Size=New-Object System.Drawing.Size(374,32);$lblStrength.Font=New-Object System.Drawing.Font("Segoe UI",7.5);$lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$dlg.Controls.Add($lblStrength)
+    $txtNew.Add_TextChanged({
+        $iss = Test-PasswordStrength $txtNew.Text
+        if ($iss.Count -eq 0) {
+            $lblStrength.Text = "Strong password"
+            $lblStrength.ForeColor = [System.Drawing.Color]::FromArgb(0,210,120)
+        } else {
+            $lblStrength.Text = "Needs: " + ($iss -join ", ")
+            $lblStrength.ForeColor = [System.Drawing.Color]::FromArgb(255,165,0)
+        }
+    })
+
+    $chkSave = New-Object System.Windows.Forms.CheckBox; $chkSave.Text="Update saved password (DPAPI)";$chkSave.Location=New-Object System.Drawing.Point(16,164);$chkSave.Size=New-Object System.Drawing.Size(360,18);$chkSave.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$chkSave.BackColor=[System.Drawing.Color]::Transparent;$chkSave.Checked=$true;$chkSave.Font=New-Object System.Drawing.Font("Segoe UI",8);$dlg.Controls.Add($chkSave)
+
+    $btnOK=New-Object System.Windows.Forms.Button;$btnOK.Text="Change Password";$btnOK.Location=New-Object System.Drawing.Point(180,200);$btnOK.Size=New-Object System.Drawing.Size(130,28);$btnOK.BackColor=[System.Drawing.Color]::FromArgb(0,200,160);$btnOK.ForeColor=[System.Drawing.Color]::FromArgb(15,17,26);$btnOK.FlatStyle="Flat";$btnOK.FlatAppearance.BorderSize=0;$btnOK.Font=New-Object System.Drawing.Font("Segoe UI Semibold",9,[System.Drawing.FontStyle]::Bold);$dlg.AcceptButton=$btnOK;$dlg.Controls.Add($btnOK)
+    $btnCx=New-Object System.Windows.Forms.Button;$btnCx.Text="Cancel";$btnCx.Location=New-Object System.Drawing.Point(320,200);$btnCx.Size=New-Object System.Drawing.Size(70,28);$btnCx.BackColor=[System.Drawing.Color]::FromArgb(45,52,80);$btnCx.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$btnCx.FlatStyle="Flat";$btnCx.FlatAppearance.BorderSize=0;$btnCx.DialogResult=[System.Windows.Forms.DialogResult]::Cancel;$dlg.CancelButton=$btnCx;$dlg.Controls.Add($btnCx)
+
+    # Validate inside the dialog so a weak/mismatched entry keeps the dialog open
+    # and preserves what the user typed instead of closing the form.
+    $btnOK.Add_Click({
+        $pwd = $txtNew.Text
+        $iss = Test-PasswordStrength $pwd
+        if ($iss.Count -gt 0) {
+            $lblStrength.Text = "Too weak. Needs: " + ($iss -join ", ")
+            $lblStrength.ForeColor = [System.Drawing.Color]::FromArgb(255,80,100)
+            $txtNew.Focus()
+            return
+        }
+        if ($pwd -cne $txtCnf.Text) {
+            $lblStrength.Text = "Passwords do not match."
+            $lblStrength.ForeColor = [System.Drawing.Color]::FromArgb(255,80,100)
+            $txtCnf.Focus()
+            return
+        }
+        $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    })
+
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return $false }
+    $newPwd = $txtNew.Text
+    $cnfPwd = $txtCnf.Text
+    $updateSaved = [bool]$chkSave.Checked
+
+    $issues = Test-PasswordStrength $newPwd
+    if ($issues.Count -gt 0) {
+        Show-MessageBox ("Password too weak:`n" + ($issues -join "`n")) "Weak" | Out-Null
+        return $false
+    }
+    if ($newPwd -cne $cnfPwd) {
+        Show-MessageBox "Passwords do not match." "Mismatch" | Out-Null
+        return $false
+    }
+
+    try {
+        # Re-read the volume after the dialog to get the current protector list
+        $volNow = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+        if ($volNow.LockStatus -ne "Unlocked") {
             Write-Log "Vault must be unlocked to change password." "WARN"
+            Show-MessageBox "The vault was locked while the password dialog was open. Unlock it and try again." `
+                "Change Password" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
             return $false
         }
 
-        # Build change-password dialog
-        $dlg = New-Object System.Windows.Forms.Form
-        $dlg.Text = "Change Vault Password"
-        $dlg.Size = New-Object System.Drawing.Size(420, 260)
-        $dlg.StartPosition = "CenterScreen"
-        $dlg.BackColor = [System.Drawing.Color]::FromArgb(25, 29, 45)
-        $dlg.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
-        $dlg.FormBorderStyle = "FixedDialog"
-        $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false; $dlg.TopMost = $true
-
-        $mk = { param($t,$x,$y,$w) $l=New-Object System.Windows.Forms.Label;$l.Text=$t;$l.Location=New-Object System.Drawing.Point($x,$y);$l.Size=New-Object System.Drawing.Size($w,18);$l.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$l.Font=New-Object System.Drawing.Font("Segoe UI",8.5);$dlg.Controls.Add($l) }
-        & $mk "New Password:" 16 18 380
-        $txtNew  = New-Object System.Windows.Forms.TextBox; $txtNew.Location=New-Object System.Drawing.Point(16,38);$txtNew.Size=New-Object System.Drawing.Size(374,26);$txtNew.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtNew.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtNew.BorderStyle="FixedSingle";$txtNew.Font=New-Object System.Drawing.Font("Consolas",10);$txtNew.PasswordChar='*';$dlg.Controls.Add($txtNew)
-        & $mk "Confirm New Password:" 16 74 380
-        $txtCnf  = New-Object System.Windows.Forms.TextBox; $txtCnf.Location=New-Object System.Drawing.Point(16,94);$txtCnf.Size=New-Object System.Drawing.Size(374,26);$txtCnf.BackColor=[System.Drawing.Color]::FromArgb(30,35,55);$txtCnf.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$txtCnf.BorderStyle="FixedSingle";$txtCnf.Font=New-Object System.Drawing.Font("Consolas",10);$txtCnf.PasswordChar='*';$dlg.Controls.Add($txtCnf)
-
-        $lblStrength = New-Object System.Windows.Forms.Label; $lblStrength.Location=New-Object System.Drawing.Point(16,126);$lblStrength.Size=New-Object System.Drawing.Size(374,16);$lblStrength.Font=New-Object System.Drawing.Font("Segoe UI",7.5);$lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$dlg.Controls.Add($lblStrength)
-        $txtNew.Add_TextChanged({
-            $iss = Test-PasswordStrength $txtNew.Text
-            if ($iss.Count -eq 0) { $lblStrength.Text="Strong password"; $lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(0,210,120) }
-            else { $lblStrength.Text="Needs: "+($iss[0]); $lblStrength.ForeColor=[System.Drawing.Color]::FromArgb(255,165,0) }
-        })
-
-        $chkSave = New-Object System.Windows.Forms.CheckBox; $chkSave.Text="Update saved password (DPAPI)";$chkSave.Location=New-Object System.Drawing.Point(16,150);$chkSave.Size=New-Object System.Drawing.Size(360,18);$chkSave.ForeColor=[System.Drawing.Color]::FromArgb(110,120,155);$chkSave.BackColor=[System.Drawing.Color]::Transparent;$chkSave.Checked=$true;$chkSave.Font=New-Object System.Drawing.Font("Segoe UI",8);$dlg.Controls.Add($chkSave)
-
-        $btnOK=New-Object System.Windows.Forms.Button;$btnOK.Text="Change Password";$btnOK.Location=New-Object System.Drawing.Point(180,186);$btnOK.Size=New-Object System.Drawing.Size(130,28);$btnOK.BackColor=[System.Drawing.Color]::FromArgb(0,200,160);$btnOK.ForeColor=[System.Drawing.Color]::FromArgb(15,17,26);$btnOK.FlatStyle="Flat";$btnOK.FlatAppearance.BorderSize=0;$btnOK.Font=New-Object System.Drawing.Font("Segoe UI Semibold",9,[System.Drawing.FontStyle]::Bold);$btnOK.DialogResult=[System.Windows.Forms.DialogResult]::OK;$dlg.AcceptButton=$btnOK;$dlg.Controls.Add($btnOK)
-        $btnCx=New-Object System.Windows.Forms.Button;$btnCx.Text="Cancel";$btnCx.Location=New-Object System.Drawing.Point(320,186);$btnCx.Size=New-Object System.Drawing.Size(70,28);$btnCx.BackColor=[System.Drawing.Color]::FromArgb(45,52,80);$btnCx.ForeColor=[System.Drawing.Color]::FromArgb(220,225,240);$btnCx.FlatStyle="Flat";$btnCx.FlatAppearance.BorderSize=0;$btnCx.DialogResult=[System.Windows.Forms.DialogResult]::Cancel;$dlg.CancelButton=$btnCx;$dlg.Controls.Add($btnCx)
-
-        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return $false }
-        $newPwd = $txtNew.Text; $cnfPwd = $txtCnf.Text
-        $issues = Test-PasswordStrength $newPwd
-        if ($issues.Count -gt 0) {
-            Show-MessageBox ("Password too weak:`n" + ($issues -join "`n"), "Weak") | Out-Null; return $false
-        }
-        if ($newPwd -ne $cnfPwd) {
-            Show-MessageBox ("Passwords do not match.", "Mismatch") | Out-Null; return $false
-        }
-
         # Snapshot existing password protector IDs before adding the new one
-        $oldPwdIds = @($vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" } |
+        $oldPwdIds = @($volNow.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" } |
                        Select-Object -ExpandProperty KeyProtectorId)
 
         $secNew = ConvertTo-SecureString $newPwd -AsPlainText -Force
-        Add-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -Password $secNew -PasswordProtector -ErrorAction Stop | Out-Null
-
-        # Remove only the pre-existing password protectors; the newly-added one is preserved
-        foreach ($id in $oldPwdIds) {
-            Remove-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -KeyProtectorId $id | Out-Null
+        try {
+            Add-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -Password $secNew -PasswordProtector -ErrorAction Stop | Out-Null
+        } catch {
+            Write-Log "Change password error (adding new protector): $_" "ERR"
+            Show-MessageBox ("Windows could not add the new password protector:`n`n$_`n`nThe old password is still active.") `
+                "Change Password Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            return $false
         }
 
-        if ($chkSave.Checked) { Save-VaultPassword -PlainPassword $newPwd }
+        # Verify the new password protector really exists BEFORE removing the old ones.
+        # This prevents locking the user out if BitLocker silently rejected the new protector.
+        $volAfter = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+        $newPwdIds = @($volAfter.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" } |
+                       Select-Object -ExpandProperty KeyProtectorId |
+                       Where-Object { @($oldPwdIds) -notcontains $_ })
+        if ($newPwdIds.Count -eq 0) {
+            Write-Log "BitLocker did not create a new password protector; old password protectors were left intact." "ERR"
+            Show-MessageBox "Windows did not confirm the new password protector. The old password was left unchanged and still works.`n`nCheck the activity log and try again." `
+                "Change Password Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+            return $false
+        }
+
+        # Remove only the pre-existing password protectors; the newly-added one is preserved
+        $removeFailed = @()
+        foreach ($id in $oldPwdIds) {
+            try {
+                Remove-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -KeyProtectorId $id -ErrorAction Stop | Out-Null
+            } catch {
+                $removeFailed += "$id ($($_.Exception.Message))"
+            }
+        }
+
+        $savedOk = $true
+        if ($updateSaved) { $savedOk = [bool](Save-VaultPassword -PlainPassword $newPwd) }
+
+        if ($removeFailed.Count -gt 0) {
+            Write-Log ("BitLocker password changed, but old protector(s) could not be removed: " + ($removeFailed -join "; ")) "WARN"
+            Show-MessageBox ("The new password is active, but Windows could not remove the old protector(s):`n`n" +
+                ($removeFailed -join "`n") + "`n`nThe old password may still unlock this vault.") `
+                "Change Password — Warning" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+        if (-not $savedOk) {
+            Show-MessageBox "The BitLocker password was changed, but the saved DPAPI password could not be updated. Enter the new password manually next time." `
+                "Change Password — Warning" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+
+        if (Get-Command Set-VaultPasswordChangedAt -ErrorAction SilentlyContinue) {
+            try { $null = Set-VaultPasswordChangedAt -DriveLetter $DriveLetter } catch { Write-Log "Could not record password change date: $_" "WARN" }
+        }
         Write-Log "BitLocker password changed successfully on ${DriveLetter}:." "OK"
         return $true
     } catch {
         Write-Log "Change password error: $_" "ERR"
+        Show-MessageBox ("Could not change the vault password:`n`n$_") `
+            "Change Password Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
         return $false
     }
 }
@@ -5174,6 +6704,7 @@ function Lock-VaultVHD {
 
     if ($script:VaultMountLetter -and (-not $letter -or $script:VaultMountLetter -eq $letter)) {
         $script:VaultMountLetter = $null
+        if (Get-Command Stop-AutoLockTimer -ErrorAction SilentlyContinue) { Stop-AutoLockTimer }
     }
 
     if ($ApplyReadOnly) {
@@ -5448,6 +6979,15 @@ function Reset-ProfileFields {
     $script:txtPostScript.Text     = ""
     $script:txtPassword.Text       = ""
     $script:txtPassword2.Text      = ""
+    $script:SuppressAuthEvents = $true
+    try {
+        if ($script:numPasswordDays) { $script:numPasswordDays.Value = 90 }
+        if ($script:numAutoLock) { $script:numAutoLock.Value = 0 }
+        if ($script:chkWindowsHello) { $script:chkWindowsHello.Checked = $false }
+    } finally {
+        $script:SuppressAuthEvents = $false
+    }
+    Update-PasswordAgeStatus
     Update-VaultSelector
     $script:rdoNew.Checked         = $true
     Update-VaultMode
@@ -6396,7 +7936,7 @@ $btnSuggestSize.Add_Click({
 # ─── Section 4: Protection Layers ─────────────────────────────────────────────
 $pnlProtect = New-Object System.Windows.Forms.Panel
 $pnlProtect.Location  = New-Object System.Drawing.Point(10, 680)
-$pnlProtect.Size      = New-Object System.Drawing.Size(790, 344)
+$pnlProtect.Size      = New-Object System.Drawing.Size(790, 488)
 $pnlProtect.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlProtect)
 
@@ -6449,6 +7989,105 @@ $pnlProtect.Controls.Add($script:txtMonitorAllowed)
 $script:lblMonitor = New-Label "Monitor: disabled" 12 319 766 16 $clrMuted 7.5
 $pnlProtect.Controls.Add($script:lblMonitor)
 
+# Stronger Authentication (ADV-05)
+$pnlProtect.Controls.Add((New-Label "STRONGER AUTHENTICATION  — password rotation · Windows Hello · smartcard/YubiKey · auto-lock" 12 342 760 20 $clrAccent 9 Bold))
+
+$pnlProtect.Controls.Add((New-Label "Rotate password every:" 12 368 128 20))
+$script:numPasswordDays = New-Object System.Windows.Forms.NumericUpDown
+$script:numPasswordDays.Location    = New-Object System.Drawing.Point(142, 364)
+$script:numPasswordDays.Size        = New-Object System.Drawing.Size(56, 24)
+$script:numPasswordDays.Minimum     = 0
+$script:numPasswordDays.Maximum     = 3650
+$script:numPasswordDays.Value       = 90
+$script:numPasswordDays.BackColor   = $clrInput
+$script:numPasswordDays.ForeColor   = $clrText
+$script:numPasswordDays.BorderStyle = "FixedSingle"
+$pnlProtect.Controls.Add($script:numPasswordDays)
+$pnlProtect.Controls.Add((New-Label "days (0 = off)" 204 368 100 20))
+$script:lblPasswordAge = New-Label "Password: age not tracked yet" 308 368 468 20 $clrMuted 7.5
+$pnlProtect.Controls.Add($script:lblPasswordAge)
+
+$script:chkWindowsHello = New-Check "Require Windows Hello / TPM verification to unlock (where supported; uses saved DPAPI password)" 12 394 556 $false
+$pnlProtect.Controls.Add($script:chkWindowsHello)
+$btnCheckHello = New-Btn "Check Windows Hello" 578 391 198 24 $clrBorder $clrText
+$pnlProtect.Controls.Add($btnCheckHello)
+
+$pnlProtect.Controls.Add((New-Label "Auto-lock after:" 12 426 100 20))
+$script:numAutoLock = New-Object System.Windows.Forms.NumericUpDown
+$script:numAutoLock.Location    = New-Object System.Drawing.Point(114, 422)
+$script:numAutoLock.Size        = New-Object System.Drawing.Size(56, 24)
+$script:numAutoLock.Minimum     = 0
+$script:numAutoLock.Maximum     = 1440
+$script:numAutoLock.Value       = 0
+$script:numAutoLock.BackColor   = $clrInput
+$script:numAutoLock.ForeColor   = $clrText
+$script:numAutoLock.BorderStyle = "FixedSingle"
+$pnlProtect.Controls.Add($script:numAutoLock)
+$pnlProtect.Controls.Add((New-Label "minutes open (0 = off)" 176 426 140 20))
+$btnVerifyRecovery = New-Btn "Verify Recovery Key" 578 419 198 24 $clrBorder $clrText
+$pnlProtect.Controls.Add($btnVerifyRecovery)
+
+$btnSmartcard = New-Btn "Smartcard / YubiKey..." 12 448 198 24 $clrBorder $clrAccent
+$pnlProtect.Controls.Add($btnSmartcard)
+$pnlProtect.Controls.Add((New-Label "Add/remove a BitLocker certificate protector (PIV smartcard / YubiKey) while the vault is open" 220 452 560 18 $clrMuted 7.5))
+
+$script:numPasswordDays.Add_ValueChanged({
+    if ($script:SuppressAuthEvents) { return }
+    Update-PasswordAgeStatus
+})
+$script:numAutoLock.Add_ValueChanged({
+    if ($script:SuppressAuthEvents) { return }
+    if ($script:VaultMountLetter) { Start-AutoLockTimer }
+})
+$script:chkWindowsHello.Add_CheckedChanged({
+    if ($script:SuppressAuthEvents) { return }
+    if (-not $script:chkWindowsHello.Checked) { return }
+    $sup = Test-WindowsHelloSupport
+    if (-not $sup.Available) {
+        $script:SuppressAuthEvents = $true
+        try { $script:chkWindowsHello.Checked = $false } finally { $script:SuppressAuthEvents = $false }
+        Write-Log ("Windows Hello unlock not enabled: " + $sup.Message) "WARN"
+        Show-MessageBox ($sup.Message + "`n`nThe vault will keep using the password prompt.") "Windows Hello Unavailable" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    } elseif (-not (Load-VaultPassword)) {
+        $script:SuppressAuthEvents = $true
+        try { $script:chkWindowsHello.Checked = $false } finally { $script:SuppressAuthEvents = $false }
+        Write-Log "Windows Hello unlock not enabled: no saved DPAPI password is available for this vault." "WARN"
+        Show-MessageBox ("A saved DPAPI password is required for Windows Hello unlock, but none is stored for this vault.`n`nUse Change Password and enable updating the saved password (or create the vault with saving enabled), then tick Windows Hello again.") "Saved Password Required" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    } else {
+        Write-Log "Windows Hello unlock enabled for the selected vault." "OK"
+    }
+})
+$btnCheckHello.Add_Click({
+    $sup = Test-WindowsHelloSupport
+    $advice = if ($sup.Available) {
+        "To use it, tick 'Require Windows Hello / TPM verification to unlock' and keep a saved DPAPI password for the vault."
+    } else {
+        "Windows Hello cannot be enabled on this PC; the vault password prompt remains available."
+    }
+    Write-Log ("Windows Hello support check: " + $sup.Message) "INFO"
+    Show-MessageBox ($sup.Message + "`n`n" + $advice) "Windows Hello" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+})
+$btnVerifyRecovery.Add_Click({
+    if (-not $script:VaultMountLetter) {
+        Show-MessageBox "Open the vault first to verify its recovery-key protector." "Vault Not Open" | Out-Null; return
+    }
+    $rk = Test-VaultRecoveryKey -DriveLetter $script:VaultMountLetter
+    if (-not $rk.Ok -and -not $rk.HasProtector) {
+        $ans = Show-MessageBox ($rk.Message + "`n`nAdd a RecoveryPassword protector to this vault now?") "Verify Recovery Key" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Warning)
+        if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+            $rk = Test-VaultRecoveryKey -DriveLetter $script:VaultMountLetter -CreateIfMissing
+        }
+    }
+    if ($rk.Ok) {
+        Write-Log ("Recovery key verification PASSED: " + $rk.Message) "OK"
+        Show-MessageBox $rk.Message "Recovery Key Verified" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    } else {
+        Write-Log ("Recovery key verification FAILED: " + $rk.Message) "WARN"
+        Show-MessageBox ("Recovery key verification failed:`n`n" + $rk.Message) "Recovery Key Verification" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    }
+})
+$btnSmartcard.Add_Click({ Show-SmartcardDialog })
+
 $script:chkMonitor.Add_CheckedChanged({
     if ($script:SuppressMonitorEvents) { return }
     Update-RansomwareMonitorOptions
@@ -6471,6 +8110,8 @@ $btnChangePwd.Add_Click({
         Show-MessageBox ("Open the vault first to change its password.", "Vault Not Open") | Out-Null; return
     }
     if (Change-VaultPassword -DriveLetter $script:VaultMountLetter) {
+        try { Save-Config } catch { }
+        Update-PasswordAgeStatus
         Show-MessageBox ("Password changed successfully!`n`nNew password is now active for BitLocker.", "Password Changed") | Out-Null
     }
 })
@@ -6509,7 +8150,7 @@ $btnCFANow.Add_Click({
 
 # ─── Section 5: Scheduled Auto-Backup (multi-schedule) ───────────────────────
 $pnlSched = New-Object System.Windows.Forms.Panel
-$pnlSched.Location  = New-Object System.Drawing.Point(10, 1034)
+$pnlSched.Location  = New-Object System.Drawing.Point(10, 1178)
 $pnlSched.Size      = New-Object System.Drawing.Size(790, 220)
 $pnlSched.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlSched)
@@ -6687,7 +8328,7 @@ $btnRefreshSched.Add_Click({ Update-ScheduleList })
 
 # ─── Section 6: Pre/Post Scripts ─────────────────────────────────────────────
 $pnlScripts = New-Object System.Windows.Forms.Panel
-$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1264)
+$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1408)
 $pnlScripts.Size      = New-Object System.Drawing.Size(790, 80)
 $pnlScripts.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlScripts)
@@ -6710,7 +8351,7 @@ $btnBrowsePost.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.
 
 # ─── Section 7: 3-2-1 Backup Status ──────────────────────────────────────────
 $pnl321 = New-Object System.Windows.Forms.Panel
-$pnl321.Location  = New-Object System.Drawing.Point(10, 1354)
+$pnl321.Location  = New-Object System.Drawing.Point(10, 1498)
 $pnl321.Size      = New-Object System.Drawing.Size(790, 90)
 $pnl321.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnl321)
@@ -6739,7 +8380,7 @@ $script:txtSecondary.Add_TextChanged({ Update-321Status })
 
 # ─── Section 8: Action Buttons ────────────────────────────────────────────────
 $pnlActions = New-Object System.Windows.Forms.Panel
-$pnlActions.Location  = New-Object System.Drawing.Point(10, 1454)
+$pnlActions.Location  = New-Object System.Drawing.Point(10, 1598)
 $pnlActions.Size      = New-Object System.Drawing.Size(790, 50)
 $pnlActions.BackColor = $clrBg
 $scrollPanel.Controls.Add($pnlActions)
@@ -6772,12 +8413,12 @@ $pnlActions.Controls.Add($btnDrill)
 $pnlActions.Controls.Add($btnRepair)
 
 # ─── Section 9: Progress Bar ──────────────────────────────────────────────────
-$script:lblProgress = New-Label "Backing up..." 10 1542 400 18 $clrAccent 8
+$script:lblProgress = New-Label "Backing up..." 10 1686 400 18 $clrAccent 8
 $script:lblProgress.Visible = $false
 $scrollPanel.Controls.Add($script:lblProgress)
 
 $script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
-$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1564)
+$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1708)
 $script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 16)
 $script:ProgressBar.Style     = "Continuous"
 $script:ProgressBar.ForeColor = $clrAccent
@@ -6786,10 +8427,10 @@ $script:ProgressBar.Visible   = $false
 $scrollPanel.Controls.Add($script:ProgressBar)
 
 # ─── Section 10: Activity Log ─────────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1592 200 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1736 200 18 $clrMuted 8 Bold))
 
 $script:LogBox = New-Object System.Windows.Forms.RichTextBox
-$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1612)
+$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1756)
 $script:LogBox.Size        = New-Object System.Drawing.Size(786, 110)
 $script:LogBox.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
 $script:LogBox.ForeColor   = $clrAccent
@@ -6800,10 +8441,10 @@ $script:LogBox.ScrollBars  = "Vertical"
 $scrollPanel.Controls.Add($script:LogBox)
 
 # ─── Section 11: Backup History ───────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1734 400 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1878 400 18 $clrMuted 8 Bold))
 
 $script:lvHistory = New-Object System.Windows.Forms.ListView
-$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1754)
+$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1898)
 $script:lvHistory.Size          = New-Object System.Drawing.Size(786, 160)
 $script:lvHistory.BackColor     = $clrInput
 $script:lvHistory.ForeColor     = $clrText
@@ -6933,9 +8574,10 @@ $btnCreate.Add_Click({
         if ($script:chkEncrypt.Checked) {
             $encrypted = Enable-VaultBitLocker -DriveLetter $letter -Password $script:txtPassword.Text
             if ($encrypted) {
-                Save-VaultPassword -PlainPassword $script:txtPassword.Text
+                $null = Save-VaultPassword -PlainPassword $script:txtPassword.Text
+                $null = Set-VaultPasswordChangedAt
 
-                # Force recovery key export — vault is inaccessible without it if password is lost
+                # Force recovery key export - vault is inaccessible without it if password is lost
                 $keyExported = $false
                 while (-not $keyExported) {
                     $r = Show-MessageBox (
@@ -6966,8 +8608,20 @@ $btnCreate.Add_Click({
                         }
                     } else {
                         $keyExported = $true  # user accepted the risk
-                        Write-Log "WARNING: Recovery key NOT exported — vault may be unrecoverable if password is lost!" "WARN"
+                        Write-Log "WARNING: Recovery key NOT exported - vault may be unrecoverable if password is lost!" "WARN"
                     }
+                }
+
+                # ADV-05: recovery-key verification test during setup
+                $rkSetup = Test-VaultRecoveryKey -DriveLetter $letter
+                if ($rkSetup.Ok) {
+                    Write-Log ("Recovery key verification PASSED during setup: " + $rkSetup.Message) "OK"
+                } else {
+                    Write-Log ("Recovery key verification FAILED during setup: " + $rkSetup.Message) "ERR"
+                    Show-MessageBox (
+                        "Recovery-key verification failed during setup:`n`n" + $rkSetup.Message +
+                        "`n`nThe vault is open. Use Verify Recovery Key in Protection Layers after fixing the protector so you have a working recovery key.") `
+                        "Recovery Key Verification Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
                 }
             } else {
                 $encryptionFailed = $true
@@ -6981,6 +8635,9 @@ $btnCreate.Add_Click({
         }
 
         Save-Config   # remember this vault for next session
+        Update-PasswordAgeStatus
+        Start-AutoLockTimer
+        Update-Dashboard
 
         if ($encryptionFailed) {
             $script:lblStatus.Text      = "Vault created and OPEN on ${letter}:\ — NOT encrypted (BitLocker failed)"
@@ -7125,6 +8782,7 @@ $btnOpenBack.Add_Click({
 
         $script:VaultVhdPath     = $vhdPath
         $script:VaultMountLetter = $letter
+        Start-AutoLockTimer
 
         # Lift WORM deny-delete while the vault is mounted for this backup (mirror/prune need delete rights)
         try { $null = Set-VaultWormProtection -DriveLetter $letter -Enable $false } catch { Write-Log "Could not lift WORM mode: $_" "WARN" }
@@ -7166,6 +8824,9 @@ $btnOpenBack.Add_Click({
 
         Save-Config   # keep settings current
         Update-Dashboard
+        Start-AutoLockTimer
+        Update-PasswordAgeStatus
+        Show-PasswordRotationReminder
 
         $script:lblStatus.Text      = "Backup done! Vault still OPEN on ${letter}:\"
         $script:lblStatus.ForeColor = $clrOrange
@@ -7309,10 +8970,13 @@ $btnOpenOnly.Add_Click({
 
         $script:VaultVhdPath     = $vhdPath
         $script:VaultMountLetter = $letter
+        Start-AutoLockTimer
+        Update-PasswordAgeStatus
         $script:lblStatus.Text      = "Vault OPEN on ${letter}:\ — remember to LOCK after restoring!"
         $script:lblStatus.ForeColor = $clrOrange
 
         Start-Process "explorer.exe" -ArgumentList "${letter}:\"
+        Show-PasswordRotationReminder
         Show-MessageBox (
             "Vault mounted at ${letter}:\`nExplorer opened.`n`n⚠ LOCK the vault again when done!",
             "Vault Open") | Out-Null
@@ -7994,6 +9658,19 @@ if ($AutoBackup) {
     exit 0
 }
 
+# ─── ADV-05: AUTO-LOCK TIMER ─────────────────────────────────────────────────
+$script:AutoLockTimer = New-Object System.Windows.Forms.Timer
+$script:AutoLockTimer.Interval = 15000
+$script:AutoLockTimer.Add_Tick({
+    if (-not $script:VaultMountLetter) { Stop-AutoLockTimer; return }
+    $mins = Get-VaultAutoLockMinutes
+    if ($mins -le 0) { Stop-AutoLockTimer; return }
+    if ($script:BackupInProgress -or $script:LockInProgress) { return }
+    if ($null -eq $script:AutoLockOpenedAt) { $script:AutoLockOpenedAt = Get-Date; return }
+    $elapsed = ((Get-Date) - $script:AutoLockOpenedAt).TotalMinutes
+    if ($elapsed -ge $mins) { $null = Invoke-VaultAutoLock }
+})
+
 # ─── SYSTEM TRAY ─────────────────────────────────────────────────────────────
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $trayMenu.BackColor = $clrPanel
@@ -8043,6 +9720,7 @@ $form.Add_Resize({
 
 # Dispose tray on exit
 $form.Add_FormClosed({
+    if ($script:AutoLockTimer) { try { $script:AutoLockTimer.Stop(); $script:AutoLockTimer.Dispose() } catch { } }
     if ($script:trayIcon) { $script:trayIcon.Visible = $false; $script:trayIcon.Dispose() }
     Unregister-UsbWatcher
     Stop-RansomwareMonitor
@@ -8051,6 +9729,7 @@ $form.Add_FormClosed({
 # ─── AUTO-LOCK ON CLOSE ──────────────────────────────────────────────────────
 $form.Add_FormClosing({
     $closingArgs = $_   # keep the FormClosingEventArgs — inner catch blocks reuse $_
+    if ($script:AutoLockTimer) { try { $script:AutoLockTimer.Stop() } catch { } }
     Save-Config   # persist any settings edits before exit
     if (-not $script:VaultMountLetter) { return }   # vault already locked — nothing to do
 
@@ -8067,6 +9746,7 @@ $form.Add_FormClosing({
 
     if ($r -eq [System.Windows.Forms.DialogResult]::Cancel) {
         $closingArgs.Cancel = $true    # stay open
+        if ($script:VaultMountLetter) { Start-AutoLockTimer }
         return
     }
 
@@ -8085,6 +9765,7 @@ $form.Add_FormClosing({
             $errText = $_.Exception.Message
             Write-Log "Auto-lock on close error: $errText" "WARN"
             $closingArgs.Cancel = $true   # keep app open so the vault is not left mounted silently
+            if ($script:VaultMountLetter) { Start-AutoLockTimer }
             try {
                 Show-MessageBox (
                     "Auto-lock failed:`n$errText`n`nThe vault may still be mounted, so the app will stay open.`nClose any files or programs using the vault, then try again — or choose No when closing to leave it mounted.",
