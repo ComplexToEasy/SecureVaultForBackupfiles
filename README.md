@@ -37,6 +37,11 @@ from the operating system — and from any malware or ransomware running on it.
 Double-click **`Launch_SecureVault.bat`**. It requests Administrator privileges
 automatically and opens the SecureVault window.
 
+Click **User Guide** in the top-right header at any time to open the built-in README
+reader: it shows this guide with formatted headings, a **Jump to section** list,
+**Find / Find Next** (Enter or F3), **Top**, and **Open in Notepad**. The reader loads
+`README.md` from the same folder as `SecureVaultBackup.ps1`.
+
 ### 2. Configure Vault Settings
 | Field | What to enter |
 |---|---|
@@ -96,7 +101,7 @@ source baseline is saved after the backup succeeds.
 ### 7. Lock the Vault ← most important step
 Click **LOCK VAULT**. WORM deny-delete is applied while the vault is still mounted,
 then BitLocker is locked, the VHD is dismounted, and the remaining protection
-layers (read-only attribute, VSS snapshot, secondary copy) are applied. If a layer
+layers (read-only attribute, VSS snapshot, secondary copy, immutable offsite copy) are applied. If a layer
 reports a problem, the app tells you which layers warned rather than claiming full
 success. If the VHD cannot be detached (for example a file is still open from the
 vault), the lock stops with an error and the vault remains mounted.
@@ -119,11 +124,13 @@ vault), the lock stops with an error and the vault remains mounted.
 | **Verify Vault** | Full integrity scrub of `Backup_Current`: compares every file against the SHA-256 manifest and validates the chained manifest history |
 | **Restore Drill** | Restores up to 5 sample files to a temporary folder, verifies their SHA-256 hashes against the manifest, cleans up and records the result |
 | **Repair Vault** | Replaces a damaged offline `.vhd` from the secondary copy or a VSS snapshot, preserving the damaged file as `*.damaged_<timestamp>` |
-| **Change Password** | Changes the vault password (with strength meter, verification of the new protector before removing the old one, optional update of the saved password) and resets the password age |
+| **Change Password** | Changes the vault password in place via BitLocker `ChangePassphrase` (Windows allows only one `Password` protector per volume), with strength meter, confirmation of the new protector id, optional update of the saved password, and resets the password age |
 | **Verify Recovery Key** | Checks that the open vault has a readable `RecoveryPassword` protector with a valid 48-digit recovery key; offers to add one if missing (Protection Layers) |
 | **Smartcard / YubiKey...** | Opens the certificate protector dialog to add or remove a BitLocker `PublicKey` (PIV smartcard / YubiKey) protector while the vault is open |
 | **Windows Hello / TPM** | Optional unlock gate (checkbox + **Check Windows Hello**) using Windows Hello verification and the saved DPAPI password where supported |
 | **HTML Report** | Generates a backup report with history and per-vault status for the current profile |
+| **Copy Locked Vault Now** | Offsite panel: immediately copies the locked vault to the configured rotated USB/folder, S3-compatible Object Lock bucket or Azure immutable container |
+| **User Guide** | Opens the built-in README reader from the top-right header: formatted view of this guide with Jump to section, Find / Find Next (Enter/F3), Top and Open in Notepad |
 | **Secure Delete** | Securely removes files |
 | **Vault selector / + / Rename / Remove** | Choose, add, rename or remove vaults in the current profile (Section 1) |
 
@@ -186,6 +193,8 @@ Selectable in the **Protection Layers** section:
 4. **Controlled Folder Access (Windows Defender)** — blocks unauthorized writes to the vault folder. **Enable CFA Now** turns it on (and allowlists `attrib.exe` for read-only management only; PowerShell and other apps stay blocked).
 5. **Secondary copy** — copies the locked `.vhd` to a second path after every lock (USB drive, NAS, or cloud-sync folder).
 
+6. **Immutable offsite copies (ADV-06)** - copies the locked `.vhd` offsite on every lock with retention (rotated read-only USB/folder copies, S3-compatible Object Lock or Azure immutable blobs; see **Immutable Offsite Copies (ADV-06)** below).
+
 Additional options:
 
 - **WORM mode** — deny-delete on backup folders, so past backups cannot be deleted even by ransomware with admin rights. Re-applied automatically before lock and suspended only while the vault is open for backup/restore.
@@ -199,6 +208,49 @@ Additional options:
 
 ---
 
+## Immutable Offsite Copies (ADV-06)
+
+The **Immutable Offsite Copies** panel (Section 4, below Protection Layers) copies the
+locked, encrypted `.vhd` offsite after every lock so ransomware or a disaster on the
+primary machine cannot destroy the third copy. Settings are stored per vault in the
+DPAPI-encrypted profile config; provider credentials (S3 secret key, Azure SAS URL)
+are only kept there and are never written to logs, status files or reports. Choose
+one **Offsite provider**:
+
+| Provider | What it does | Required setup |
+|---|---|---|
+| **Rotated USB / folder** | Copies the locked `.vhd` to a local/USB/synced folder as read-only rotated copies named `<Vault>_Offsite_0001_<yyyyMMdd_HHmmss>.vhd`. Numbering never reuses a number, even if the status file is lost (it resumes after the highest existing copy). | A folder path (USB drive, NAS or cloud-sync folder) |
+| **S3-compatible Object Lock** | Uploads with a PutObject request signed with AWS Signature V4 and sends `x-amz-object-lock-mode` (`COMPLIANCE` or `GOVERNANCE`) and `x-amz-object-lock-retain-until-date` (now + Retention days). | Endpoint URL (`https://...`), region, bucket with Object Lock enabled, prefix, access key, secret key, lock mode |
+| **Azure immutable blob** | Uploads a Block Blob with `x-ms-immutability-policy-mode: locked` and `x-ms-immutability-policy-until-date` (now + Retention days, RFC 1123). | Container SAS URL with write permission on a container with version-level immutability enabled, blob prefix |
+
+- **Retention days** (0-36500, default 30): sets the locked retain-until date for
+  S3/Azure copies and the minimum age before old rotated folder copies may be pruned.
+- **Keep last** (1-100, default 5): the newest N rotated folder copies are always kept.
+  Older copies are deleted only when they are both beyond N and older than Retention
+  days (set Retention days to `0` to prune by Keep last only).
+- **Copy Locked Vault Now** runs an offsite copy immediately (requires the vault to be
+  closed/locked). **Validate Config** checks the selected provider without uploading
+  anything; **Save Settings** saves the panel to the encrypted config.
+- Locked vaults are copied offsite automatically after **LOCK VAULT**, auto-lock and
+  closing the app, and during scheduled auto-backup. Open vaults are never copied
+  offsite. If post-backup verification fails during auto-backup, the offsite copy is
+  skipped so the last good copy remains intact. Offsite failures never claim success:
+  they appear as lock warnings/log entries and keep the last error in the status JSON.
+- **Status:** the panel status line, the **3-2-1 Backup Status** panel (Copy 3 and the
+  policy detail line) and the HTML report (Offsite Immutable Copy, Offsite Provider,
+  Offsite Policy and Offsite Target rows) show the provider, last copy number/time,
+  next copy number, last error, retention policy and target. Azure SAS query strings
+  are stripped from displayed targets and status files.
+
+Enable object lock / version-level immutability on the bucket or container before
+enabling this feature; S3-compatible providers must support path-style Object Lock
+uploads. S3 PutObject and Azure Put Blob use a single upload request, so cloud copies
+are limited to about 5 GiB per copy (use the rotated folder backend for larger vaults).
+Test with **Validate Config** and **Copy Locked Vault Now** before relying on it in an
+emergency.
+
+---
+
 ## Stronger Authentication (ADV-05)
 
 The **Protection Layers** panel includes a **Stronger Authentication** block with these
@@ -209,7 +261,10 @@ optional controls (saved per vault in the profile config):
   changed, SecureVault records `PasswordChangedAt`; the status line shows the password
   age and days remaining until rotation is due (green when fresh, red when overdue).
   Opening/unlocking a vault whose password is overdue shows a one-time reminder per
-  session (age/rotation combination) telling you to use **Change Password**.
+  session (age/rotation combination) telling you to use **Change Password**. Changing
+  the password updates the existing BitLocker `Password` protector in place via
+  `Win32_EncryptableVolume.ChangePassphrase` (BitLocker rejects adding a second
+  `Password` protector with `0x80310031`) and confirms the returned protector id.
 - **Windows Hello / TPM-backed unlock (where supported)** — tick **Require Windows
   Hello / TPM verification to unlock** (use **Check Windows Hello** to probe support on
   this PC). On a locked vault, after Windows Hello verifies you, SecureVault uses the
@@ -385,7 +440,7 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings, monitor settings and per-vault authentication settings (`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`) |
+| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings, monitor settings and per-vault authentication settings (`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`) and offsite copy settings (`OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`) |
 | `config_<profile>.json` | Per-profile settings for named profiles, same format (DPAPI-encrypted) |
 | `vaultpwd.dat` / `vaultpwd_<profile>.dat` | Optional saved password for the primary vault of the Default/named profile (Windows DPAPI) |
 | `vaultpwd_<profile>_<vaultId>.dat` | Optional saved password for a non-primary vault (Windows DPAPI) |
@@ -396,6 +451,8 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 | `source_baseline.json` / `source_baseline_<profile>.json` | Pre-open source change-detection baseline for the primary vault (file sizes/timestamps) |
 | `source_baseline_<profile>_<vaultId>.json` | Pre-open source baseline for non-primary vaults (or `source_baseline_<vaultId>.json` for Default) |
 | `profiles.json` | Saved profile names and the last active profile |
+| `offsite_status.json` / `offsite_status_<profile>.json` | Offsite copy status for the primary vault (assigns next copy number, last result/error, target and retain-until; Azure SAS query strings and S3 secret keys are never stored) |
+| `offsite_status_<profile>_<vaultId>.json` | Offsite copy status for non-primary vaults (or `offsite_status_<vaultId>.json` for Default) |
 
 Inside the vault, SecureVault stores `_backup_sources.json` (original source path metadata), `_backup_manifest_sha256.json` (SHA-256 of every backed-up file), per-snapshot `_manifest_before.json` / `_manifest_after.json`, and `Backup_Integrity\manifest_chain.json` (hash-chained manifest history). These metadata files are excluded from manifests, integrity scans and restore trees.
 
@@ -414,6 +471,7 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 4. Add a **secondary copy** destination (external drive/NAS) for the 3-2-1 rule.
 5. Run backups on a **schedule before you shut down** for the night.
 6. Periodically copy the locked `.vhd` to an external drive kept offline.
+7. Configure **Immutable Offsite Copies (ADV-06)** so every lock also writes a retained, locked offsite copy.
 
 ---
 
@@ -448,7 +506,14 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | Windows Hello checkbox turns itself off / says unavailable | Run **Check Windows Hello** — this PC/user needs a PIN, fingerprint or face device configured. The password prompt always remains available, and Windows Hello unlock also needs a saved DPAPI password for the vault |
 | Smartcard / YubiKey protector cannot be added | Open and unlock the vault first, run SecureVault as Administrator, and make sure a current user certificate with a private key is present in `CurrentUser\My`. Remove only `PublicKey` protectors; the last password protector is never removed |
 | "Password rotation due" reminder | Change the vault password from **Protection Layers → Change Password** to reset the age, or set **Rotate password every** to `0` to turn reminders off |
+| Change Password fails with `0x80310031` / "Only one key protector of this type is allowed" | Current builds update the single BitLocker `Password` protector in place with `ChangePassphrase` instead of trying to add a second password protector. If you see this error, unlock the vault, update to the current build and retry; the old password stays active until the change succeeds |
 | Vault locks unexpectedly while open | Auto-lock timeout is active (**Auto-lock after N minutes open**). Set it to `0` to disable; auto-lock is deferred while a backup or lock is running |
+| Offsite copy failed after lock | Lock warnings and the activity log name the failing provider; the last error is also kept in the offsite status line/3-2-1 panel/report. Check the folder path, S3 endpoint/region/bucket/Object Lock/credentials or Azure SAS URL/immutability policy, then use **Validate Config** and **Copy Locked Vault Now** |
+| Offsite configuration is invalid | Open the Immutable Offsite Copies panel: Folder needs a valid path, S3 needs a valid http(s) endpoint, region, bucket, lock mode, access key and secret key, Azure needs a container SAS URL with a query string. Retention days 0-36500, keep last 1-100 |
+| S3 upload returns HTTP 403 / AccessDenied | Check access key/secret key and region, that the bucket exists with Object Lock enabled, and that the credentials allow PutObject with object lock retention headers |
+| Azure upload returns HTTP 403 / AuthorizationFailure | Check that the SAS URL is current, grants write permission on the container, and the storage account/container has version-level immutability enabled |
+| Offsite copy did not run on auto-backup | Auto-backup skips the offsite copy when post-backup verification fails (exit code 6). Check the Verify Vault result/log; open vaults and the Disabled provider are also skipped |
+| User Guide says README.md was not found | Keep `README.md` in the same folder as `SecureVaultBackup.ps1`. The built-in reader loads it from the application folder; **Open in Notepad** in the reader or viewing the file directly still works |
 
 ---
 

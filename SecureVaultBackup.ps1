@@ -54,6 +54,7 @@ $script:UsbWatcher       = $null
 $script:SilentMode        = $false  # Set to $true in AutoBackup mode
 $script:LockInProgress    = $false  # Guard against overlapping LOCK VAULT clicks
 $script:OffsiteStatusPath = Join-Path $env:APPDATA "SecureVaultTool\offsite_status.json"
+$script:AuditLogPath      = Join-Path $env:APPDATA "SecureVaultTool\audit_log.jsonl"
 $script:SuppressOffsiteEvents = $false
 $script:lblDashboard     = $null
 $script:CurrentProfile   = "Default"
@@ -937,6 +938,16 @@ function Start-VaultBackup {
     Add-BackupHistory -Status "OK" -Dest $currentDir -FileCount $fileCount -Duration "${duration}s"
     if ($script:lvHistory) { Update-HistoryList }
 
+    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+        try {
+            $auditBackupResult = if ($anomaly) { "WARN" } else { "OK" }
+            $auditBackupDetails = "Backup complete: $fileCount file(s) synced from $(@($SourcePaths).Count) source(s) to $currentDir in ${duration}s"
+            if ($snapDir) { $auditBackupDetails += "; version snapshot $(Split-Path $snapDir -Leaf)" }
+            if ($anomaly) { $auditBackupDetails += "; anomaly: $anomaly" }
+            Write-AuditEvent -Event "Backup" -Result $auditBackupResult -Details $auditBackupDetails | Out-Null
+        } catch { }
+    }
+
     return $currentDir
 }
 
@@ -1544,13 +1555,17 @@ function Invoke-VaultAutoLock {
         $mins = Get-VaultAutoLockMinutes
         Write-Log "Auto-lock timeout reached (${mins} min) — locking vault ${letter}:." "INFO"
         $secPath = if ($script:txtSecondary) { $script:txtSecondary.Text.Trim() } else { "" }
+        $offsiteOpts = $null
+        try { $offsiteOpts = Get-OffsiteOptionsFromCurrentContext } catch { $offsiteOpts = $null }
         $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter `
                     -ApplyReadOnly ([bool]($script:chkReadOnly -and $script:chkReadOnly.Checked)) `
                     -ApplyVSS ([bool]($script:chkVSS -and $script:chkVSS.Checked)) `
                     -SecondaryPath $secPath `
-                    -ApplyWorm ([bool]($script:chkWorm -and $script:chkWorm.Checked))
+                    -ApplyWorm ([bool]($script:chkWorm -and $script:chkWorm.Checked)) `
+                    -OffsiteOptions $offsiteOpts
         $lockWarnings = @($lockRes.Warnings)
         foreach ($w in $lockWarnings) { Write-Log "Auto-lock warning: $w" "WARN" }
+        try { if (Get-Command Update-OffsiteUiFromEvent -ErrorAction SilentlyContinue) { Update-OffsiteUiFromEvent } } catch { }
         Stop-AutoLockTimer
         if ($lockWarnings.Count -gt 0) {
             if ($script:lblStatus) {
@@ -1839,17 +1854,20 @@ function Get-VaultStoragePaths {
             Hash     = Join-Path $baseDir "vault_hash.dat"
             Baseline = Join-Path $baseDir ("source_baseline$profTok.json")
             Offsite  = Join-Path $baseDir ("offsite_status$profTok.json")
+            Audit    = Join-Path $baseDir "audit_log.jsonl"
         }
     }
     if ($vid -eq "primary") {
-        $histName = if ($profTok) { "backup_history$profTok.json" } else { "backup_history.json" }
-        $hashName = if ($profTok) { "vault_hash$profTok.dat" } else { "vault_hash.dat" }
+        $histName  = if ($profTok) { "backup_history$profTok.json" } else { "backup_history.json" }
+        $hashName  = if ($profTok) { "vault_hash$profTok.dat" } else { "vault_hash.dat" }
+        $auditName = if ($profTok) { "audit_log$profTok.jsonl" } else { "audit_log.jsonl" }
         return @{
             Pwd      = Join-Path $baseDir ("vaultpwd$profTok.dat")
             History  = Join-Path $baseDir $histName
             Hash     = Join-Path $baseDir $hashName
             Baseline = Join-Path $baseDir ("source_baseline$profTok.json")
             Offsite  = Join-Path $baseDir ("offsite_status$profTok.json")
+            Audit    = Join-Path $baseDir $auditName
         }
     }
     $vtok = "_" + ($vid -replace '[^A-Za-z0-9_]', '_')
@@ -1859,6 +1877,7 @@ function Get-VaultStoragePaths {
         Hash     = Join-Path $baseDir ("vault_hash$profTok$vtok.dat")
         Baseline = Join-Path $baseDir ("source_baseline$profTok$vtok.json")
         Offsite  = Join-Path $baseDir ("offsite_status$profTok$vtok.json")
+        Audit    = Join-Path $baseDir ("audit_log$profTok$vtok.jsonl")
     }
 }
 
@@ -1869,6 +1888,7 @@ function Update-VaultStoragePaths {
     $script:HistoryPath = [string]$paths.History
     $script:VhdHashPath = [string]$paths.Hash
     $script:OffsiteStatusPath = [string]$paths.Offsite
+    $script:AuditLogPath = [string]$paths.Audit
 }
 
 # Migrate a legacy one-vault config's global history/hash into profile-scoped
@@ -1878,7 +1898,10 @@ function ConvertTo-ScopedVaultStorage {
     try {
         $oldPaths = Get-VaultStoragePaths -ProfileName $script:CurrentProfile -VaultId 'primary' -Legacy
         $newPaths = Get-VaultStoragePaths -ProfileName $script:CurrentProfile -VaultId 'primary'
-        foreach ($pair in @(@($oldPaths.History, $newPaths.History), @($oldPaths.Hash, $newPaths.Hash))) {
+        $oldAuditHead = [System.IO.Path]::ChangeExtension([string]$oldPaths.Audit, '.head.json')
+        $newAuditHead = [System.IO.Path]::ChangeExtension([string]$newPaths.Audit, '.head.json')
+        foreach ($pair in @(@($oldPaths.History, $newPaths.History), @($oldPaths.Hash, $newPaths.Hash),
+                            @($oldPaths.Audit, $newPaths.Audit), @($oldAuditHead, $newAuditHead))) {
             if ($pair[0] -ne $pair[1] -and (Test-Path -LiteralPath $pair[0]) -and -not (Test-Path -LiteralPath $pair[1])) {
                 Copy-Item -LiteralPath $pair[0] -Destination $pair[1] -Force -ErrorAction SilentlyContinue
             }
@@ -2475,6 +2498,7 @@ function Update-VaultRelatedViews {
     if (Get-Command Update-Dashboard -ErrorAction SilentlyContinue) { Update-Dashboard }
     if (Get-Command Update-ScheduleList -ErrorAction SilentlyContinue) { Update-ScheduleList }
     if (Get-Command Update-321Status -ErrorAction SilentlyContinue) { Update-321Status }
+    if (Get-Command Update-AuditStatus -ErrorAction SilentlyContinue) { Update-AuditStatus }
     $monVar = Get-Variable -Name MonitorRunning -Scope Script -ErrorAction SilentlyContinue
     if ($monVar -and $monVar.Value -and (Get-Command Restart-RansomwareMonitor -ErrorAction SilentlyContinue)) {
         Restart-RansomwareMonitor
@@ -2582,6 +2606,45 @@ function Apply-VaultSettingsToUI {
         $script:SuppressAuthEvents = $false
     }
     Update-PasswordAgeStatus
+
+    # Immutable offsite copies (ADV-06)
+    $script:SuppressOffsiteEvents = $true
+    try {
+        $off = Get-OffsiteOptionsFromSettings $cfg
+        if ($script:cmbOffsiteProvider) {
+            $pIdx = Convert-OffsiteProviderCodeToIndex ([string]$off.Provider)
+            if ($pIdx -ge 0 -and $pIdx -lt $script:cmbOffsiteProvider.Items.Count) {
+                $script:cmbOffsiteProvider.SelectedIndex = $pIdx
+            }
+        }
+        if ($script:numOffsiteRetentionDays) {
+            $dVal = [int]$off.RetentionDays
+            if ($dVal -lt [int]$script:numOffsiteRetentionDays.Minimum) { $dVal = [int]$script:numOffsiteRetentionDays.Minimum }
+            if ($dVal -gt [int]$script:numOffsiteRetentionDays.Maximum) { $dVal = [int]$script:numOffsiteRetentionDays.Maximum }
+            $script:numOffsiteRetentionDays.Value = $dVal
+        }
+        if ($script:numOffsiteKeepCopies) {
+            $kVal = [int]$off.KeepCopies
+            if ($kVal -lt [int]$script:numOffsiteKeepCopies.Minimum) { $kVal = [int]$script:numOffsiteKeepCopies.Minimum }
+            if ($kVal -gt [int]$script:numOffsiteKeepCopies.Maximum) { $kVal = [int]$script:numOffsiteKeepCopies.Maximum }
+            $script:numOffsiteKeepCopies.Value = $kVal
+        }
+        if ($script:txtOffsiteLocalPath) { $script:txtOffsiteLocalPath.Text = [string]$off.LocalPath }
+        if ($script:txtOffsiteS3Endpoint) { $script:txtOffsiteS3Endpoint.Text = [string]$off.S3Endpoint }
+        if ($script:txtOffsiteS3Region) { $script:txtOffsiteS3Region.Text = [string]$off.S3Region }
+        if ($script:txtOffsiteS3Bucket) { $script:txtOffsiteS3Bucket.Text = [string]$off.S3Bucket }
+        if ($script:txtOffsiteS3Prefix) { $script:txtOffsiteS3Prefix.Text = [string]$off.S3Prefix }
+        if ($script:txtOffsiteS3AccessKey) { $script:txtOffsiteS3AccessKey.Text = [string]$off.S3AccessKey }
+        if ($script:txtOffsiteS3SecretKey) { $script:txtOffsiteS3SecretKey.Text = [string]$off.S3SecretKey }
+        if ($script:cmbOffsiteS3Mode) {
+            $script:cmbOffsiteS3Mode.SelectedIndex = if ([string]$off.S3ObjectLockMode -eq 'GOVERNANCE') { 1 } else { 0 }
+        }
+        if ($script:txtOffsiteAzureUrl) { $script:txtOffsiteAzureUrl.Text = [string]$off.AzureContainerUrl }
+        if ($script:txtOffsiteAzurePrefix) { $script:txtOffsiteAzurePrefix.Text = [string]$off.AzurePrefix }
+    } finally {
+        $script:SuppressOffsiteEvents = $false
+    }
+    if (Get-Command Update-OffsiteUIState -ErrorAction SilentlyContinue) { Update-OffsiteUIState }
 
     # Passwords are never stored in the config ? clear any half-typed values
     $script:txtPassword.Text  = ""
@@ -2986,13 +3049,13 @@ function Get-OffsiteOptionsFromSettings {
 
     $days = 30
     $rawDays = Get-OffsiteProp $Settings 'OffsiteRetentionDays' 30
-    if ("$rawDays" -match '^\d+$') { $days = [int]$rawDays }
+    if ("$rawDays" -match '^-?\d+$') { $days = [int]$rawDays }
     if ($days -lt 0) { $days = 0 }
     if ($days -gt 36500) { $days = 36500 }
 
     $keep = 5
     $rawKeep = Get-OffsiteProp $Settings 'OffsiteKeepCopies' 5
-    if ("$rawKeep" -match '^\d+$') { $keep = [int]$rawKeep }
+    if ("$rawKeep" -match '^-?\d+$') { $keep = [int]$rawKeep }
     if ($keep -lt 1) { $keep = 1 }
     if ($keep -gt 100) { $keep = 100 }
 
@@ -3457,6 +3520,597 @@ function Copy-VaultToOffsiteFolder {
         }
     }
     return $result
+}
+
+function Get-OffsiteConfigFieldsFromUI {
+    $provider = 'Off'
+    if ($script:cmbOffsiteProvider) {
+        $provider = Convert-OffsiteProviderIndexToCode -Index ([int]$script:cmbOffsiteProvider.SelectedIndex)
+    }
+    $days = 30
+    if ($script:numOffsiteRetentionDays) { $days = [int]$script:numOffsiteRetentionDays.Value }
+    $keep = 5
+    if ($script:numOffsiteKeepCopies) { $keep = [int]$script:numOffsiteKeepCopies.Value }
+    $localPath = ""
+    if ($script:txtOffsiteLocalPath) { $localPath = $script:txtOffsiteLocalPath.Text.Trim() }
+    $s3Endpoint = ""
+    if ($script:txtOffsiteS3Endpoint) { $s3Endpoint = $script:txtOffsiteS3Endpoint.Text.Trim() }
+    $s3Region = "us-east-1"
+    if ($script:txtOffsiteS3Region) { $s3Region = $script:txtOffsiteS3Region.Text.Trim() }
+    $s3Bucket = ""
+    if ($script:txtOffsiteS3Bucket) { $s3Bucket = $script:txtOffsiteS3Bucket.Text.Trim() }
+    $s3Prefix = "securevault/"
+    if ($script:txtOffsiteS3Prefix) { $s3Prefix = $script:txtOffsiteS3Prefix.Text.Trim() }
+    $s3AccessKey = ""
+    if ($script:txtOffsiteS3AccessKey) { $s3AccessKey = $script:txtOffsiteS3AccessKey.Text.Trim() }
+    $s3SecretKey = ""
+    if ($script:txtOffsiteS3SecretKey) { $s3SecretKey = [string]$script:txtOffsiteS3SecretKey.Text }
+    $s3Mode = "COMPLIANCE"
+    if ($script:cmbOffsiteS3Mode -and [int]$script:cmbOffsiteS3Mode.SelectedIndex -eq 1) { $s3Mode = "GOVERNANCE" }
+    $azureUrl = ""
+    if ($script:txtOffsiteAzureUrl) { $azureUrl = $script:txtOffsiteAzureUrl.Text.Trim() }
+    $azurePrefix = "securevault/"
+    if ($script:txtOffsiteAzurePrefix) { $azurePrefix = $script:txtOffsiteAzurePrefix.Text.Trim() }
+    return @{
+        OffsiteProvider = $provider
+        OffsiteLocalPath = $localPath
+        OffsiteRetentionDays = $days
+        OffsiteKeepCopies = $keep
+        OffsiteS3Endpoint = $s3Endpoint
+        OffsiteS3Region = $s3Region
+        OffsiteS3Bucket = $s3Bucket
+        OffsiteS3Prefix = $s3Prefix
+        OffsiteS3AccessKey = $s3AccessKey
+        OffsiteS3SecretKey = $s3SecretKey
+        OffsiteS3ObjectLockMode = $s3Mode
+        OffsiteAzureContainerUrl = $azureUrl
+        OffsiteAzurePrefix = $azurePrefix
+    }
+}
+
+function Get-OffsiteOptionsFromCurrentContext {
+    if ($script:cmbOffsiteProvider) {
+        return Get-OffsiteOptionsFromSettings (Get-OffsiteConfigFieldsFromUI)
+    }
+    $src = $null
+    try {
+        if (Get-Command Get-SelectedVaultEntry -ErrorAction SilentlyContinue) {
+            $src = Get-SelectedVaultEntry
+        }
+    } catch { $src = $null }
+    if ($null -eq $src) {
+        $src = Get-DefaultVaultSettings
+    }
+    return Get-OffsiteOptionsFromSettings $src
+}
+
+function Resolve-OffsiteOptions {
+    param($Options)
+    if ($null -eq $Options) {
+        if (Get-Command Get-OffsiteOptionsFromCurrentContext -ErrorAction SilentlyContinue) {
+            $Options = Get-OffsiteOptionsFromCurrentContext
+        } else {
+            $Options = @{}
+        }
+    }
+    $hasProvider = $false
+    if ($Options -is [System.Collections.IDictionary]) {
+        if ($Options.Contains('Provider')) { $hasProvider = $true }
+    } else {
+        if (($Options.PSObject.Properties.Match('Provider')).Count -gt 0) { $hasProvider = $true }
+    }
+    if ($hasProvider) { return $Options }
+    return Get-OffsiteOptionsFromSettings $Options
+}
+
+function ConvertTo-OffsiteUriEncode {
+    param([string]$Value)
+    if ([string]::IsNullOrEmpty($Value)) { return "" }
+    $sb = New-Object System.Text.StringBuilder
+    $bytes = [System.Text.Encoding]::UTF8.GetBytes($Value)
+    foreach ($b in $bytes) {
+        $isUnreserved = (($b -ge 0x41 -and $b -le 0x5A) -or ($b -ge 0x61 -and $b -le 0x7A) -or
+                         ($b -ge 0x30 -and $b -le 0x39) -or $b -eq 0x2D -or $b -eq 0x5F -or $b -eq 0x2E -or $b -eq 0x7E)
+        if ($isUnreserved) {
+            [void]$sb.Append([char]$b)
+        } else {
+            [void]$sb.Append(('%{0:X2}' -f $b))
+        }
+    }
+    return $sb.ToString()
+}
+
+function ConvertTo-OffsiteEncodedPath {
+    param([string]$Path)
+    if ([string]::IsNullOrEmpty($Path)) { return "" }
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($seg in @($Path -split '/')) {
+        if ([string]::IsNullOrEmpty($seg)) { continue }
+        $parts.Add((ConvertTo-OffsiteUriEncode -Value $seg)) | Out-Null
+    }
+    return ($parts.ToArray() -join '/')
+}
+
+function Get-OffsiteSha256Hex {
+    param([byte[]]$Bytes)
+    if ($null -eq $Bytes) { $Bytes = @() }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($Bytes)
+        return ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    } finally { $sha.Dispose() }
+}
+
+function Get-OffsiteStringSha256Hex {
+    param([string]$Text)
+    if ($null -eq $Text) { $Text = "" }
+    return Get-OffsiteSha256Hex -Bytes ([System.Text.Encoding]::UTF8.GetBytes($Text))
+}
+
+function Get-OffsiteFileSha256Hex {
+    param([string]$Path)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $fs = $null
+    try {
+        $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $hash = $sha.ComputeHash($fs)
+        return ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    } finally {
+        if ($fs) { $fs.Dispose() }
+        $sha.Dispose()
+    }
+}
+
+function Get-OffsiteHmacSha256Bytes {
+    param([byte[]]$Key, [string]$Text)
+    $hmac = New-Object System.Security.Cryptography.HMACSHA256
+    try {
+        $hmac.Key = $Key
+        return $hmac.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($Text))
+    } finally { $hmac.Dispose() }
+}
+
+function Get-OffsiteS3SignatureHeaders {
+    param(
+        [string]$Method = "PUT",
+        [Uri]$Uri,
+        [hashtable]$Headers,
+        [string]$AccessKey,
+        [string]$SecretKey,
+        [string]$Region,
+        [string]$Service = "s3",
+        [datetime]$Now = ([datetime]::UtcNow)
+    )
+    $all = @{}
+    if ($Headers) {
+        foreach ($k in @($Headers.Keys)) { $all[[string]$k] = [string]$Headers[$k] }
+    }
+    $all['host'] = $Uri.Authority
+    $nowUtc = $Now.ToUniversalTime()
+    $amzDate = $nowUtc.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+    if ($all.ContainsKey('x-amz-date')) {
+        $amzDate = [string]$all['x-amz-date']
+    } else {
+        $all['x-amz-date'] = $amzDate
+    }
+    $dateStamp = if ($amzDate.Length -ge 8) { $amzDate.Substring(0, 8) } else { $nowUtc.ToString('yyyyMMdd', [System.Globalization.CultureInfo]::InvariantCulture) }
+
+    $lowerKeys = New-Object System.Collections.Generic.List[string]
+    foreach ($k in @($all.Keys)) {
+        $lk = ([string]$k).ToLowerInvariant()
+        if (-not $lowerKeys.Contains($lk)) { $lowerKeys.Add($lk) | Out-Null }
+    }
+    $keyArray = $lowerKeys.ToArray()
+    [Array]::Sort($keyArray, [System.StringComparer]::Ordinal)
+
+    $canonicalLines = New-Object System.Collections.Generic.List[string]
+    foreach ($name in $keyArray) {
+        $value = ""
+        foreach ($k in @($all.Keys)) {
+            if (([string]$k).ToLowerInvariant() -eq $name) {
+                $value = ([string]$all[$k]).Trim() -replace '\s+', ' '
+                break
+            }
+        }
+        $canonicalLines.Add($name + ':' + $value) | Out-Null
+    }
+    $canonicalHeaders = (($canonicalLines.ToArray() -join "`n") + "`n")
+    $signedHeaders = ($keyArray -join ';')
+
+    $payloadHash = ""
+    if ($all.ContainsKey('x-amz-content-sha256')) {
+        $payloadHash = [string]$all['x-amz-content-sha256']
+    } else {
+        $payloadHash = Get-OffsiteStringSha256Hex ""
+    }
+    $canonicalUri = $Uri.AbsolutePath
+    if ([string]::IsNullOrEmpty($canonicalUri)) { $canonicalUri = "/" }
+    $canonicalQuery = $Uri.Query
+    if ($canonicalQuery.StartsWith("?")) { $canonicalQuery = $canonicalQuery.Substring(1) }
+
+    $canonicalRequest = $Method + "`n" + $canonicalUri + "`n" + $canonicalQuery + "`n" + $canonicalHeaders + "`n" + $signedHeaders + "`n" + $payloadHash
+    $scope = $dateStamp + "/" + $Region + "/" + $Service + "/aws4_request"
+    $stringToSign = "AWS4-HMAC-SHA256`n" + $amzDate + "`n" + $scope + "`n" + (Get-OffsiteStringSha256Hex -Text $canonicalRequest)
+
+    $kDate = Get-OffsiteHmacSha256Bytes -Key ([System.Text.Encoding]::UTF8.GetBytes("AWS4" + $SecretKey)) -Text $dateStamp
+    $kRegion = Get-OffsiteHmacSha256Bytes -Key $kDate -Text $Region
+    $kService = Get-OffsiteHmacSha256Bytes -Key $kRegion -Text $Service
+    $kSigning = Get-OffsiteHmacSha256Bytes -Key $kService -Text "aws4_request"
+    $sigBytes = Get-OffsiteHmacSha256Bytes -Key $kSigning -Text $stringToSign
+    $signature = ([BitConverter]::ToString($sigBytes) -replace '-', '').ToLowerInvariant()
+    $authorization = "AWS4-HMAC-SHA256 Credential=$AccessKey/$scope, SignedHeaders=$signedHeaders, Signature=$signature"
+    return [PSCustomObject]@{
+        Authorization = $authorization
+        Signature = $signature
+        SignedHeaders = $signedHeaders
+        Scope = $scope
+        AmzDate = $amzDate
+        CanonicalRequest = $canonicalRequest
+        StringToSign = $stringToSign
+    }
+}
+
+function Invoke-OffsiteHttpPut {
+    param(
+        [string]$Uri,
+        [hashtable]$Headers,
+        [string]$FilePath,
+        [long]$ContentLength = -1,
+        [int]$TimeoutMs = 3600000
+    )
+    $result = [PSCustomObject]@{ Success = $false; StatusCode = 0; ResponseBody = ''; ErrorMessage = '' }
+    if ($ContentLength -lt 0) {
+        $ContentLength = [long](Get-Item -LiteralPath $FilePath -ErrorAction Stop).Length
+    }
+    try {
+        try {
+            [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol -bor [System.Net.SecurityProtocolType]::Tls12
+        } catch { }
+        $req = [System.Net.HttpWebRequest]::Create($Uri)
+        $req.Method = 'PUT'
+        $req.ContentLength = $ContentLength
+        $req.Timeout = $TimeoutMs
+        $req.ReadWriteTimeout = $TimeoutMs
+        $req.AllowWriteStreamBuffering = $false
+        try { $req.ServicePoint.Expect100Continue = $false } catch { }
+        $req.KeepAlive = $true
+        if ($Headers) {
+            foreach ($k in @($Headers.Keys)) {
+                $name = [string]$k
+                $val = [string]$Headers[$k]
+                if ($name -ieq 'Content-Type') { $req.ContentType = $val }
+                elseif ($name -ieq 'Host') { $req.Host = $val }
+                elseif ($name -ieq 'Content-Length') { }
+                else { $req.Headers[$name] = $val }
+            }
+        }
+        $reqStream = $req.GetRequestStream()
+        $fs = $null
+        try {
+            $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+            $fs.CopyTo($reqStream, 65536)
+        } finally {
+            if ($fs) { $fs.Dispose() }
+            $reqStream.Dispose()
+        }
+        $resp = $null
+        try {
+            $resp = [System.Net.HttpWebResponse]$req.GetResponse()
+            $result.StatusCode = [int]$resp.StatusCode
+            $result.Success = ($result.StatusCode -ge 200 -and $result.StatusCode -lt 300)
+            $rs = $resp.GetResponseStream()
+            if ($rs) {
+                $sr = New-Object System.IO.StreamReader($rs)
+                try { $result.ResponseBody = $sr.ReadToEnd() } finally { $sr.Dispose(); $rs.Dispose() }
+            }
+        } finally {
+            if ($resp) { $resp.Dispose() }
+        }
+    } catch [System.Net.WebException] {
+        $we = $_.Exception
+        if ($we.Response) {
+            try {
+                $er = [System.Net.HttpWebResponse]$we.Response
+                $result.StatusCode = [int]$er.StatusCode
+                $es = $er.GetResponseStream()
+                if ($es) {
+                    $esr = New-Object System.IO.StreamReader($es)
+                    try { $result.ResponseBody = $esr.ReadToEnd() } finally { $esr.Dispose(); $es.Dispose() }
+                }
+                $er.Dispose()
+            } catch { }
+        }
+        $result.ErrorMessage = $we.Message
+    } catch {
+        $result.ErrorMessage = $_.Exception.Message
+    }
+    return $result
+}
+
+function Get-OffsiteHttpErrorText {
+    param($Result)
+    $status = [int](Get-OffsiteProp $Result 'StatusCode' 0)
+    $err = [string](Get-OffsiteProp $Result 'ErrorMessage' '')
+    $body = [string](Get-OffsiteProp $Result 'ResponseBody' '')
+    $detail = ''
+    if (-not [string]::IsNullOrWhiteSpace($body)) {
+        if ($body -match '(?s)<Message>(.*?)</Message>') { $detail = $Matches[1] }
+        elseif ($body -match '"message"\s*:\s*"([^"]+)"') { $detail = $Matches[1] }
+        else {
+            $detail = ($body -replace '\s+', ' ').Trim()
+            if ($detail.Length -gt 200) { $detail = $detail.Substring(0, 200) }
+        }
+    }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($status -gt 0) { $parts.Add("HTTP $status") | Out-Null }
+    if (-not [string]::IsNullOrWhiteSpace($err)) { $parts.Add($err) | Out-Null }
+    if (-not [string]::IsNullOrWhiteSpace($detail)) { $parts.Add($detail.Trim()) | Out-Null }
+    if ($parts.Count -eq 0) { return "Unknown HTTP error" }
+    return ($parts.ToArray() -join ' - ')
+}
+
+function New-OffsiteCopyObjectName {
+    param([string]$VhdPath, [int]$CopyNumber = 1)
+    $base = Get-OffsiteBaseName -VhdPath $VhdPath
+    $stamp = Get-Date -Format 'yyyyMMdd_HHmmss'
+    return ("{0}_Offsite_{1}_{2}.vhd" -f $base, ('{0:D4}' -f $CopyNumber), $stamp)
+}
+
+function Invoke-OffsiteS3Upload {
+    param(
+        [string]$VhdPath,
+        $Options,
+        [string]$ObjectName = "",
+        [int]$CopyNumber = 1
+    )
+    $opts = Resolve-OffsiteOptions $Options
+    $res = [PSCustomObject]@{
+        Success = $false; Created = $false; Provider = 'S3'; CopyNumber = $CopyNumber
+        ObjectName = $ObjectName; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = ''
+    }
+    try {
+        $validation = Test-OffsiteOptions $opts
+        if (-not $validation.Valid) { throw $validation.Message }
+        if (-not (Test-Path -LiteralPath $VhdPath -PathType Leaf)) { throw "Vault file not found: $VhdPath" }
+        $endpoint = ([string](Get-OffsiteProp $opts 'S3Endpoint' '')).Trim()
+        $bucket = ([string](Get-OffsiteProp $opts 'S3Bucket' '')).Trim()
+        $prefix = ([string](Get-OffsiteProp $opts 'S3Prefix' '')).Trim().Trim('/')
+        $region = ([string](Get-OffsiteProp $opts 'S3Region' '')).Trim()
+        $accessKey = ([string](Get-OffsiteProp $opts 'S3AccessKey' '')).Trim()
+        $secretKey = [string](Get-OffsiteProp $opts 'S3SecretKey' '')
+        $mode = ([string](Get-OffsiteProp $opts 'S3ObjectLockMode' 'COMPLIANCE')).Trim().ToUpperInvariant()
+        $days = [int](Get-OffsiteProp $opts 'RetentionDays' 30)
+        if ([string]::IsNullOrWhiteSpace($ObjectName)) {
+            $ObjectName = New-OffsiteCopyObjectName -VhdPath $VhdPath -CopyNumber $CopyNumber
+        }
+        $res.ObjectName = $ObjectName
+        $key = if ([string]::IsNullOrWhiteSpace($prefix)) { $ObjectName } else { "$prefix/$ObjectName" }
+        $res.Target = "s3://$bucket/$key"
+        $baseUri = [Uri]$endpoint
+        $basePath = $baseUri.AbsolutePath.TrimEnd('/')
+        $bucketEnc = ConvertTo-OffsiteUriEncode -Value $bucket
+        $keyEnc = ConvertTo-OffsiteEncodedPath -Path $key
+        $url = $baseUri.GetLeftPart([UriPartial]::Authority) + $basePath + '/' + $bucketEnc + '/' + $keyEnc
+        $uri = [Uri]$url
+        $size = [long](Get-Item -LiteralPath $VhdPath -ErrorAction Stop).Length
+        if ($size -gt (5L * 1024L * 1024L * 1024L)) {
+            throw "S3 PutObject supports files up to 5 GiB; this vault is $([Math]::Round($size / 1GB, 2)) GiB. Use the folder backend for larger vaults."
+        }
+        $res.SizeBytes = $size
+        $now = [DateTime]::UtcNow
+        $amzDate = $now.ToString('yyyyMMddTHHmmssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        $retainUtc = $now.AddDays($days)
+        $retainHeader = $retainUtc.ToString('yyyy-MM-ddTHH:mm:ssZ', [System.Globalization.CultureInfo]::InvariantCulture)
+        $payloadHash = Get-OffsiteFileSha256Hex -Path $VhdPath
+        $headers = @{
+            'Content-Type' = 'application/octet-stream'
+            'x-amz-content-sha256' = $payloadHash
+            'x-amz-date' = $amzDate
+            'x-amz-object-lock-mode' = $mode
+            'x-amz-object-lock-retain-until-date' = $retainHeader
+        }
+        $sig = Get-OffsiteS3SignatureHeaders -Method 'PUT' -Uri $uri -Headers $headers -AccessKey $accessKey -SecretKey $secretKey -Region $region -Service 's3' -Now $now
+        $headers['Authorization'] = $sig.Authorization
+        $http = Invoke-OffsiteHttpPut -Uri $uri.AbsoluteUri -Headers $headers -FilePath $VhdPath -ContentLength $size
+        if (-not $http.Success) {
+            $detail = Get-OffsiteHttpErrorText $http
+            throw "S3 Object Lock upload failed: $detail"
+        }
+        $res.Created = $true
+        $res.Success = $true
+        $res.RetainUntil = $retainUtc.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+        $res.Message = "Uploaded to $($res.Target) as copy #$CopyNumber (Object Lock $mode until $retainHeader)"
+    } catch {
+        $res.Created = $false
+        $res.Success = $false
+        $res.Message = $_.Exception.Message
+    }
+    return $res
+}
+
+function Invoke-OffsiteAzureUpload {
+    param(
+        [string]$VhdPath,
+        $Options,
+        [string]$ObjectName = "",
+        [int]$CopyNumber = 1
+    )
+    $opts = Resolve-OffsiteOptions $Options
+    $res = [PSCustomObject]@{
+        Success = $false; Created = $false; Provider = 'Azure'; CopyNumber = $CopyNumber
+        ObjectName = $ObjectName; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = ''
+    }
+    try {
+        $validation = Test-OffsiteOptions $opts
+        if (-not $validation.Valid) { throw $validation.Message }
+        if (-not (Test-Path -LiteralPath $VhdPath -PathType Leaf)) { throw "Vault file not found: $VhdPath" }
+        $containerUrl = ([string](Get-OffsiteProp $opts 'AzureContainerUrl' '')).Trim()
+        $prefix = ([string](Get-OffsiteProp $opts 'AzurePrefix' '')).Trim().Trim('/')
+        $days = [int](Get-OffsiteProp $opts 'RetentionDays' 30)
+        if ([string]::IsNullOrWhiteSpace($ObjectName)) {
+            $ObjectName = New-OffsiteCopyObjectName -VhdPath $VhdPath -CopyNumber $CopyNumber
+        }
+        $res.ObjectName = $ObjectName
+        $size = [long](Get-Item -LiteralPath $VhdPath -ErrorAction Stop).Length
+        if ($size -gt (5000L * 1024L * 1024L)) {
+            throw "Azure Put Blob supports files up to 5000 MiB; this vault is $([Math]::Round($size / 1MB, 1)) MiB. Use the folder backend for larger vaults."
+        }
+        $res.SizeBytes = $size
+        $key = if ([string]::IsNullOrWhiteSpace($prefix)) { $ObjectName } else { "$prefix/$ObjectName" }
+        $u = [Uri]$containerUrl
+        $authority = $u.GetLeftPart([UriPartial]::Authority)
+        $basePath = $u.AbsolutePath.TrimEnd('/')
+        $keyEnc = ConvertTo-OffsiteEncodedPath -Path $key
+        $blobUrl = $authority + $basePath + '/' + $keyEnc + $u.Query
+        $uri = [Uri]$blobUrl
+        $res.Target = $authority + $basePath + '/' + $key
+        $now = [DateTime]::UtcNow
+        $retainUtc = $now.AddDays($days)
+        $headers = @{
+            'Content-Type' = 'application/octet-stream'
+            'x-ms-blob-type' = 'BlockBlob'
+            'x-ms-version' = '2021-12-02'
+            'x-ms-date' = $now.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
+            'x-ms-immutability-policy-until-date' = $retainUtc.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
+            'x-ms-immutability-policy-mode' = 'locked'
+        }
+        $http = Invoke-OffsiteHttpPut -Uri $uri.AbsoluteUri -Headers $headers -FilePath $VhdPath -ContentLength $size
+        if (-not $http.Success) {
+            $detail = Get-OffsiteHttpErrorText $http
+            throw "Azure immutable blob upload failed: $detail"
+        }
+        $res.Created = $true
+        $res.Success = $true
+        $res.RetainUntil = $retainUtc.ToString('o', [System.Globalization.CultureInfo]::InvariantCulture)
+        $res.Message = "Uploaded to $($res.Target) as copy #$CopyNumber (immutability policy locked until $($headers['x-ms-immutability-policy-until-date']))"
+    } catch {
+        $res.Created = $false
+        $res.Success = $false
+        $res.Message = $_.Exception.Message
+    }
+    return $res
+}
+
+function Invoke-OffsiteCopy {
+    param(
+        [string]$VhdPath,
+        $Options = $null,
+        [string]$StatusPath = "",
+        [int]$CopyNumber = 0
+    )
+    if ([string]::IsNullOrWhiteSpace($StatusPath)) { $StatusPath = Get-OffsiteStatusPath }
+    $opts = Resolve-OffsiteOptions $Options
+    $provider = Convert-OffsiteProviderToCode ([string](Get-OffsiteProp $opts 'Provider' 'Off'))
+    $result = [PSCustomObject]@{
+        Success = $true; Created = $false; Skipped = $true; Provider = $provider; CopyNumber = 0
+        ObjectName = ''; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = ''; Pruned = @()
+    }
+    if ($provider -eq 'Off') {
+        $result.Message = 'Offsite copies are disabled.'
+        return $result
+    }
+    $result.Skipped = $false
+    $validation = Test-OffsiteOptions $opts
+    if (-not $validation.Valid) {
+        $fail = [PSCustomObject]@{
+            Success = $false; Created = $false; Skipped = $false; Provider = $provider; CopyNumber = 0
+            ObjectName = ''; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = ("Invalid offsite configuration: " + $validation.Message); Pruned = @()
+        }
+        $null = Update-OffsiteStatus -StatusPath $StatusPath -Result $fail
+        return $fail
+    }
+    if ([string]::IsNullOrWhiteSpace($VhdPath) -or -not (Test-Path -LiteralPath $VhdPath -PathType Leaf)) {
+        $fail = [PSCustomObject]@{
+            Success = $false; Created = $false; Skipped = $false; Provider = $provider; CopyNumber = 0
+            ObjectName = ''; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = "Vault file not found: $VhdPath"; Pruned = @()
+        }
+        $null = Update-OffsiteStatus -StatusPath $StatusPath -Result $fail
+        return $fail
+    }
+    $status = Get-OffsiteStatus -StatusPath $StatusPath
+    $next = [int]$status.NextCopyNumber
+    if ($next -lt 1) { $next = 1 }
+    if ($CopyNumber -gt 0) { $next = $CopyNumber }
+    $upload = $null
+    try {
+        switch ($provider) {
+            'Folder' {
+                $upload = Copy-VaultToOffsiteFolder -VhdPath $VhdPath -Options $opts -CopyNumber $next
+            }
+            'S3' {
+                $name = New-OffsiteCopyObjectName -VhdPath $VhdPath -CopyNumber $next
+                $upload = Invoke-OffsiteS3Upload -VhdPath $VhdPath -Options $opts -ObjectName $name -CopyNumber $next
+            }
+            'Azure' {
+                $name = New-OffsiteCopyObjectName -VhdPath $VhdPath -CopyNumber $next
+                $upload = Invoke-OffsiteAzureUpload -VhdPath $VhdPath -Options $opts -ObjectName $name -CopyNumber $next
+            }
+            default {
+                $upload = [PSCustomObject]@{
+                    Success = $false; Created = $false; Provider = $provider; CopyNumber = $next
+                    ObjectName = ''; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = 'Unknown offsite provider.'; Pruned = @()
+                }
+            }
+        }
+    } catch {
+        $upload = [PSCustomObject]@{
+            Success = $false; Created = $false; Provider = $provider; CopyNumber = $next
+            ObjectName = ''; Target = ''; RetainUntil = ''; SizeBytes = 0; Message = $_.Exception.Message; Pruned = @()
+        }
+    }
+    $updateResult = [PSCustomObject]@{
+        Success = [bool]$upload.Success
+        Created = [bool]$upload.Created
+        Provider = $provider
+        CopyNumber = [int]$upload.CopyNumber
+        ObjectName = [string]$upload.ObjectName
+        Target = [string]$upload.Target
+        RetainUntil = [string]$upload.RetainUntil
+        SizeBytes = [long]$upload.SizeBytes
+        Message = [string]$upload.Message
+    }
+    $null = Update-OffsiteStatus -StatusPath $StatusPath -Result $updateResult
+    $out = [PSCustomObject]@{
+        Success = [bool]$upload.Success
+        Created = [bool]$upload.Created
+        Skipped = $false
+        Provider = $provider
+        CopyNumber = [int]$upload.CopyNumber
+        ObjectName = [string]$upload.ObjectName
+        Target = [string]$upload.Target
+        RetainUntil = [string]$upload.RetainUntil
+        SizeBytes = [long]$upload.SizeBytes
+        Message = [string]$upload.Message
+        Pruned = @($upload.Pruned)
+    }
+    return $out
+}
+
+function Update-OffsiteUIState {
+    if (-not $script:cmbOffsiteProvider) { return }
+    try {
+        $provider = Convert-OffsiteProviderIndexToCode -Index ([int]$script:cmbOffsiteProvider.SelectedIndex)
+        if ($script:pnlOffsiteFolder) { $script:pnlOffsiteFolder.Visible = ($provider -eq 'Folder') }
+        if ($script:pnlOffsiteS3) { $script:pnlOffsiteS3.Visible = ($provider -eq 'S3') }
+        if ($script:pnlOffsiteAzure) { $script:pnlOffsiteAzure.Visible = ($provider -eq 'Azure') }
+        $opts = Get-OffsiteOptionsFromSettings (Get-OffsiteConfigFieldsFromUI)
+        $summary = Get-OffsiteStatusSummary -Options $opts
+        if ($script:lblOffsiteStatus) {
+            $txt = "Status: " + $summary.StatusText
+            if ($summary.Enabled) { $txt = "Status: " + $summary.ProviderLabel + " - " + $summary.StatusText }
+            if (-not [string]::IsNullOrWhiteSpace($summary.TargetText)) { $txt += "  |  Target: " + $summary.TargetText }
+            $script:lblOffsiteStatus.Text = $txt
+            if ($summary.Level -eq 'ok') { $script:lblOffsiteStatus.ForeColor = $clrGreen }
+            elseif ($summary.Level -eq 'error') { $script:lblOffsiteStatus.ForeColor = $clrAccent2 }
+            else { $script:lblOffsiteStatus.ForeColor = $clrOrange }
+        }
+    } catch { }
+}
+
+function Update-OffsiteUiFromEvent {
+    if ($script:SuppressOffsiteEvents) { return }
+    Update-OffsiteUIState
+    if (Get-Command Update-321Status -ErrorAction SilentlyContinue) { Update-321Status }
 }
 
 # ─── PASSWORD STRENGTH ────────────────────────────────────────────────────────
@@ -4235,6 +4889,583 @@ function Test-ManifestChain {
     }
 }
 
+# ─── TAMPER-EVIDENT AUDIT LOG (ADV-07) ───────────────────────────────────────
+# Append-only JSON Lines log (%APPDATA%\SecureVaultTool\audit_log.jsonl). Every
+# entry carries Seq, PrevHash and Hash (SHA-256 over the canonical fields) so
+# editing, reordering or deleting entries breaks the chain. audit_log.head.json
+# stores the latest head so deletion/truncation of the tail is detectable too.
+function Get-AuditLogPathValue {
+    param([string]$LogPath = "")
+    if (-not [string]::IsNullOrWhiteSpace($LogPath)) { return $LogPath }
+    $lpVar = Get-Variable -Name AuditLogPath -Scope Script -ErrorAction SilentlyContinue
+    if ($lpVar -and -not [string]::IsNullOrWhiteSpace([string]$lpVar.Value)) { return [string]$lpVar.Value }
+    return (Join-Path $env:APPDATA "SecureVaultTool\audit_log.jsonl")
+}
+
+function Get-AuditHeadPathValue {
+    param([string]$HeadPath = "", [string]$LogPath = "")
+    if (-not [string]::IsNullOrWhiteSpace($HeadPath)) { return $HeadPath }
+    $lp = Get-AuditLogPathValue -LogPath $LogPath
+    return [System.IO.Path]::ChangeExtension($lp, '.head.json')
+}
+
+function Get-AuditStringHash {
+    param([string]$Text)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$Text)
+        $hash  = $sha.ComputeHash($bytes)
+        return (($hash | ForEach-Object { $_.ToString('X2') }) -join '')
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function ConvertTo-AuditLogDetails {
+    param([string]$Text, [int]$MaxLength = 2000)
+    if ($null -eq $Text) { return "" }
+    $s = [string]$Text
+    # Never record signed URL query strings or key=value secrets.
+    $s = [regex]::Replace($s, '(?i)(https?://[^\s?]+)\?[^\s]*', '$1')
+    $s = [regex]::Replace($s, '(?i)\b(sig|sas|password|pwd|secret|token|accesskey|secretkey)\s*=\s*[^&\s;]+', '$1=<redacted>')
+    $s = $s -replace "`r`n", ' | '
+    $s = $s -replace "[`r`n`t]+", ' | '
+    $s = $s.Trim()
+    if ($MaxLength -gt 0 -and $s.Length -gt $MaxLength) {
+        $s = $s.Substring(0, $MaxLength) + '...'
+    }
+    return $s
+}
+
+function Get-AuditEntryField {
+    param($Entry, [string]$Name, [string]$Default = "")
+    if ($null -eq $Entry) { return $Default }
+    try {
+        $props = @($Entry.PSObject.Properties.Match($Name))
+        if ($props.Count -gt 0 -and $null -ne $props[0].Value) {
+            return [string]$props[0].Value
+        }
+    } catch { }
+    return $Default
+}
+
+function Get-AuditEntryHash {
+    param($Entry)
+    $material = @(
+        (Get-AuditEntryField $Entry 'Seq'),
+        (Get-AuditEntryField $Entry 'Timestamp'),
+        (Get-AuditEntryField $Entry 'Event'),
+        (Get-AuditEntryField $Entry 'Result'),
+        (Get-AuditEntryField $Entry 'Profile'),
+        (Get-AuditEntryField $Entry 'VaultId'),
+        (Get-AuditEntryField $Entry 'VaultName'),
+        (Get-AuditEntryField $Entry 'Actor'),
+        (Get-AuditEntryField $Entry 'Machine'),
+        (Get-AuditEntryField $Entry 'Details'),
+        (Get-AuditEntryField $Entry 'PrevHash')
+    ) -join '|'
+    return (Get-AuditStringHash -Text $material)
+}
+
+function Format-AuditLogTime {
+    param([string]$Timestamp)
+    if ([string]::IsNullOrWhiteSpace($Timestamp)) { return "" }
+    try {
+        $dt = [DateTime]::Parse($Timestamp, [System.Globalization.CultureInfo]::InvariantCulture,
+                                 [System.Globalization.DateTimeStyles]::RoundtripKind)
+        return $dt.ToLocalTime().ToString('yyyy-MM-dd HH:mm:ss')
+    } catch {
+        return $Timestamp
+    }
+}
+
+function Add-AuditLogEntry {
+    param(
+        [Parameter(Mandatory = $true)][string]$Event,
+        [string]$Result = "OK",
+        [string]$Details = "",
+        [string]$Profile = "",
+        [string]$VaultId = "",
+        [string]$VaultName = "",
+        [string]$Actor = "",
+        [string]$Machine = "",
+        [string]$Timestamp = "",
+        [string]$LogPath = "",
+        [string]$HeadPath = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($Event)) { throw "Audit event name is required." }
+    $lp = Get-AuditLogPathValue -LogPath $LogPath
+    $hp = Get-AuditHeadPathValue -HeadPath $HeadPath -LogPath $lp
+    $dir = Split-Path -Parent $lp
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    }
+
+    $lastSeq  = 0
+    $prevHash = "GENESIS"
+    if (Test-Path -LiteralPath $lp -PathType Leaf) {
+        $raw = [System.IO.File]::ReadAllText($lp, [System.Text.Encoding]::UTF8)
+        if (-not [string]::IsNullOrEmpty($raw)) {
+            $lines = @($raw -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+            if ($lines.Count -gt 0) {
+                $lastLine = [string]$lines[$lines.Count - 1]
+                try {
+                    $lastEntry = $lastLine | ConvertFrom-Json -ErrorAction Stop
+                } catch {
+                    throw "Audit log tail is not valid JSON; refusing to append."
+                }
+                $seqRaw  = Get-AuditEntryField $lastEntry 'Seq'
+                $hashRaw = Get-AuditEntryField $lastEntry 'Hash'
+                if ([string]::IsNullOrWhiteSpace($seqRaw) -or [string]::IsNullOrWhiteSpace($hashRaw)) {
+                    throw "Audit log tail is missing Seq/Hash; refusing to append."
+                }
+                $lastSeq  = [int]$seqRaw
+                $prevHash = $hashRaw
+            }
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($Profile)) {
+        $pv = Get-Variable -Name CurrentProfile -Scope Script -ErrorAction SilentlyContinue
+        if ($pv -and -not [string]::IsNullOrWhiteSpace([string]$pv.Value)) { $Profile = [string]$pv.Value }
+        if ([string]::IsNullOrWhiteSpace($Profile)) { $Profile = "Default" }
+    }
+    if ([string]::IsNullOrWhiteSpace($VaultId)) {
+        $vv = Get-Variable -Name SelectedVaultId -Scope Script -ErrorAction SilentlyContinue
+        if ($vv -and -not [string]::IsNullOrWhiteSpace([string]$vv.Value)) { $VaultId = [string]$vv.Value }
+        if ([string]::IsNullOrWhiteSpace($VaultId)) { $VaultId = "primary" }
+    }
+    if ([string]::IsNullOrWhiteSpace($VaultName)) {
+        $vn = Get-Variable -Name SelectedVaultName -Scope Script -ErrorAction SilentlyContinue
+        if ($vn -and -not [string]::IsNullOrWhiteSpace([string]$vn.Value)) { $VaultName = [string]$vn.Value }
+        if ([string]::IsNullOrWhiteSpace($VaultName)) { $VaultName = "Main Vault" }
+    }
+    if ([string]::IsNullOrWhiteSpace($Actor))   { $Actor   = [Environment]::UserName }
+    if ([string]::IsNullOrWhiteSpace($Machine)) { $Machine = [Environment]::MachineName }
+    if ([string]::IsNullOrWhiteSpace($Timestamp)) {
+        $Timestamp = (Get-Date).ToUniversalTime().ToString('o')
+    }
+
+    $seq = $lastSeq + 1
+    $entry = [PSCustomObject]@{
+        Seq       = $seq
+        Timestamp = $Timestamp
+        Event     = $Event.Trim()
+        Result    = $Result
+        Profile   = $Profile
+        VaultId   = $VaultId
+        VaultName = $VaultName
+        Actor     = $Actor
+        Machine   = $Machine
+        Details   = (ConvertTo-AuditLogDetails -Text $Details)
+        PrevHash  = $prevHash
+        Hash      = ""
+    }
+    $hash = Get-AuditEntryHash -Entry $entry
+    $entry.Hash = $hash
+
+    $json = $entry | ConvertTo-Json -Compress -Depth 3
+    $utf8 = [System.Text.UTF8Encoding]::new($false)
+    [System.IO.File]::AppendAllText($lp, $json + "`r`n", $utf8)
+
+    $head = [PSCustomObject]@{
+        Count     = $seq
+        LastSeq   = $seq
+        LastHash  = $hash
+        UpdatedAt = $Timestamp
+    }
+    $headDir = Split-Path -Parent $hp
+    if ($headDir -and -not (Test-Path -LiteralPath $headDir)) {
+        New-Item -ItemType Directory -Path $headDir -Force | Out-Null
+    }
+    [System.IO.File]::WriteAllText($hp, ($head | ConvertTo-Json -Compress -Depth 3), $utf8)
+    return $entry
+}
+
+function Write-AuditEvent {
+    param(
+        [Parameter(Mandatory = $true)][string]$Event,
+        [string]$Result = "OK",
+        [string]$Details = "",
+        [string]$Profile = "",
+        [string]$VaultId = "",
+        [string]$VaultName = ""
+    )
+    try {
+        $null = Add-AuditLogEntry -Event $Event -Result $Result -Details $Details `
+                    -Profile $Profile -VaultId $VaultId -VaultName $VaultName
+        if (Get-Command Update-AuditStatus -ErrorAction SilentlyContinue) {
+            try { Update-AuditStatus } catch { }
+        }
+        return $true
+    } catch {
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) {
+            try { Write-Log "Audit log write failed: $($_.Exception.Message)" "WARN" } catch { }
+        }
+        return $false
+    }
+}
+
+function Update-AuditStatus {
+    $lblVar = Get-Variable -Name lblAuditStatus -Scope Script -ErrorAction SilentlyContinue
+    if (-not $lblVar -or -not $lblVar.Value) { return }
+    try {
+        $summary = Get-AuditLogSummary
+        $label = $lblVar.Value
+        $text = "Audit: $($summary.StatusText)  |  Last: $($summary.LastText)  |  $($summary.EventsText)"
+        $label.Text = $text
+        $greenVar   = Get-Variable -Name clrGreen -Scope Script -ErrorAction SilentlyContinue
+        $orangeVar  = Get-Variable -Name clrOrange -Scope Script -ErrorAction SilentlyContinue
+        $mutedVar   = Get-Variable -Name clrMuted -Scope Script -ErrorAction SilentlyContinue
+        $accent2Var = Get-Variable -Name clrAccent2 -Scope Script -ErrorAction SilentlyContinue
+        if ($summary.Level -eq 'ok' -and $greenVar) { $label.ForeColor = $greenVar.Value }
+        elseif ($summary.Level -eq 'error' -and $accent2Var) { $label.ForeColor = $accent2Var.Value }
+        elseif ($summary.Level -eq 'none' -and $orangeVar) { $label.ForeColor = $orangeVar.Value }
+        elseif ($mutedVar) { $label.ForeColor = $mutedVar.Value }
+        $tipVar = Get-Variable -Name auditTip -Scope Script -ErrorAction SilentlyContinue
+        if ($tipVar -and $tipVar.Value) {
+            $tipText = "$($summary.Message)`nLog: $($summary.LogPath)`nHead: $($summary.HeadPath)"
+            $tipVar.Value.SetToolTip($label, $tipText)
+        }
+    } catch { }
+}
+
+function Get-AuditLogEntries {
+    param([string]$LogPath = "", [string]$HeadPath = "")
+    $lp = Get-AuditLogPathValue -LogPath $LogPath
+    $entries = New-Object System.Collections.Generic.List[object]
+    if (-not (Test-Path -LiteralPath $lp -PathType Leaf)) { return @() }
+    try {
+        $raw = [System.IO.File]::ReadAllText($lp, [System.Text.Encoding]::UTF8)
+    } catch {
+        return @()
+    }
+    if ([string]::IsNullOrEmpty($raw)) { return @() }
+    foreach ($line in @($raw -split "`r?`n")) {
+        if ([string]::IsNullOrWhiteSpace($line)) { continue }
+        try {
+            $e = $line | ConvertFrom-Json -ErrorAction Stop
+            if ($null -ne $e) { $entries.Add($e) | Out-Null }
+        } catch { }
+    }
+    return @($entries.ToArray())
+}
+
+function Test-AuditLog {
+    param([string]$LogPath = "", [string]$HeadPath = "")
+    $lp = Get-AuditLogPathValue -LogPath $LogPath
+    $hp = Get-AuditHeadPathValue -HeadPath $HeadPath -LogPath $lp
+    $result = [PSCustomObject]@{
+        Valid          = $true
+        Exists         = $false
+        EntryCount     = 0
+        BrokenAt       = 0
+        AnchorChecked  = $false
+        AnchorMismatch = $false
+        LastSeq        = 0
+        LastHash       = ""
+        Error          = ""
+        Message        = "No audit log yet."
+        LogPath        = $lp
+        HeadPath       = $hp
+    }
+    try {
+        $anchorSeq  = 0
+        $anchorHash = ""
+        $hasAnchor  = $false
+        if (Test-Path -LiteralPath $hp -PathType Leaf) {
+            $result.AnchorChecked = $true
+            try {
+                $headRaw = [System.IO.File]::ReadAllText($hp, [System.Text.Encoding]::UTF8)
+                $headObj = $headRaw | ConvertFrom-Json -ErrorAction Stop
+                $aSeqRaw = Get-AuditEntryField $headObj 'LastSeq'
+                if ([string]::IsNullOrWhiteSpace($aSeqRaw)) { $aSeqRaw = Get-AuditEntryField $headObj 'Count' }
+                [void][int]::TryParse($aSeqRaw, [ref]$anchorSeq)
+                $anchorHash = Get-AuditEntryField $headObj 'LastHash'
+                $hasAnchor  = $true
+            } catch {
+                $result.Valid = $false
+                $result.Error = "Audit head anchor is unreadable or corrupt."
+                $result.Message = $result.Error
+                return $result
+            }
+        }
+
+        if (-not (Test-Path -LiteralPath $lp -PathType Leaf)) {
+            if ($hasAnchor -and $anchorSeq -gt 0) {
+                $result.Valid = $false
+                $result.AnchorMismatch = $true
+                $result.Error = "Audit log file is missing but the head anchor expects $anchorSeq entries (possible deletion)."
+                $result.Message = $result.Error
+            }
+            return $result
+        }
+        $result.Exists = $true
+        if (-not $hasAnchor) {
+            $result.Valid = $false
+            $result.Error = "Audit head anchor is missing while the log exists (possible deletion or tail truncation)."
+            $result.Message = $result.Error
+            return $result
+        }
+        $raw = [System.IO.File]::ReadAllText($lp, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrEmpty($raw)) {
+            $result.Valid = $false
+            $result.Error = "Audit log file is empty."
+            $result.Message = $result.Error
+            return $result
+        }
+        $lines = @($raw -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        if ($lines.Count -eq 0) {
+            $result.Valid = $false
+            $result.Error = "Audit log file has no entries."
+            $result.Message = $result.Error
+            return $result
+        }
+
+        $prev = "GENESIS"
+        $count = 0
+        for ($i = 0; $i -lt $lines.Count; $i++) {
+            $lineNo = $i + 1
+            try {
+                $e = $lines[$i] | ConvertFrom-Json -ErrorAction Stop
+            } catch {
+                $result.Valid = $false
+                $result.BrokenAt = $lineNo
+                $result.Error = "Malformed audit log entry #$lineNo (invalid JSON)."
+                $result.Message = $result.Error
+                return $result
+            }
+            if ($null -eq $e) {
+                $result.Valid = $false
+                $result.BrokenAt = $lineNo
+                $result.Error = "Malformed audit log entry #$lineNo (empty object)."
+                $result.Message = $result.Error
+                return $result
+            }
+            $seqRaw = Get-AuditEntryField $e 'Seq'
+            $seq = 0
+            if (-not [int]::TryParse($seqRaw, [ref]$seq)) {
+                $result.Valid = $false
+                $result.BrokenAt = $lineNo
+                $result.Error = "Invalid sequence number at audit log entry #$lineNo."
+                $result.Message = $result.Error
+                return $result
+            }
+            $storedHash = Get-AuditEntryField $e 'Hash'
+            $prevHash   = Get-AuditEntryField $e 'PrevHash'
+            if ($seq -ne $lineNo) {
+                $result.Valid = $false
+                $result.BrokenAt = $lineNo
+                $result.Error = "Audit log sequence break at entry #$lineNo (expected $lineNo, found $seq; entries may have been inserted or deleted)."
+                $result.Message = $result.Error
+                return $result
+            }
+            if ($prevHash -ne $prev) {
+                $result.Valid = $false
+                $result.BrokenAt = $lineNo
+                $result.Error = "Audit log hash chain break at entry #$lineNo (previous hash mismatch; entries may have been deleted or reordered)."
+                $result.Message = $result.Error
+                return $result
+            }
+            $expectedHash = Get-AuditEntryHash -Entry $e
+            if ($storedHash -ne $expectedHash) {
+                $result.Valid = $false
+                $result.BrokenAt = $lineNo
+                $result.Error = "Audit log hash mismatch at entry #$lineNo (entry content was modified)."
+                $result.Message = $result.Error
+                return $result
+            }
+            $prev = $storedHash
+            $count = $lineNo
+            $result.LastSeq = $seq
+            $result.LastHash = $storedHash
+        }
+        $result.EntryCount = $count
+
+        if ($anchorSeq -ne $count -or $anchorHash -ne $prev) {
+            $result.Valid = $false
+            $result.AnchorMismatch = $true
+            $result.Error = "Audit log does not match the head anchor (expected $anchorSeq entries; found $count; tail entries may have been deleted or truncated)."
+            $result.Message = $result.Error
+            return $result
+        }
+        $result.Message = "Audit log valid ($count entries); hash chain and head anchor verified."
+        return $result
+    } catch {
+        $result.Valid = $false
+        $result.Error = "Audit log verification error: $($_.Exception.Message)"
+        $result.Message = $result.Error
+        return $result
+    }
+}
+
+function Get-AuditLogSummary {
+    param([string]$LogPath = "", [string]$HeadPath = "")
+    $lp = Get-AuditLogPathValue -LogPath $LogPath
+    $hp = Get-AuditHeadPathValue -HeadPath $HeadPath -LogPath $lp
+    $verify = Test-AuditLog -LogPath $lp -HeadPath $hp
+    $entries = @(Get-AuditLogEntries -LogPath $lp -HeadPath $hp)
+    $counts = [ordered]@{
+        Create = 0; Open = 0; Backup = 0; Lock = 0; Restore = 0; Alert = 0; Verify = 0; Repair = 0
+    }
+    $otherCount = 0
+    $failedCount = 0
+    $lastEntry = $null
+    foreach ($e in $entries) {
+        $ev = Get-AuditEntryField $e 'Event'
+        if ($counts.Contains($ev)) { $counts[$ev] = [int]$counts[$ev] + 1 } else { $otherCount++ }
+        $res = Get-AuditEntryField $e 'Result'
+        if ($res -match 'FAIL|ERR|WARN|ALERT|ABORT') { $failedCount++ }
+        $lastEntry = $e
+    }
+    $eventParts = New-Object System.Collections.Generic.List[string]
+    foreach ($k in @('Create','Open','Backup','Lock','Restore','Alert','Verify')) {
+        $eventParts.Add("$k $($counts[$k])") | Out-Null
+    }
+    if ([int]$counts['Repair'] -gt 0) { $eventParts.Add("Repair $($counts['Repair'])") | Out-Null }
+    if ($otherCount -gt 0) { $eventParts.Add("Other $otherCount") | Out-Null }
+
+    $level = 'none'
+    $statusText = 'No audit events yet'
+    if ($verify.Valid) {
+        if ($verify.Exists) {
+            $level = 'ok'
+            $statusText = "Valid - $($verify.EntryCount) entries"
+        } else {
+            $level = 'none'
+            $statusText = 'No audit events yet'
+        }
+    } else {
+        $level = 'error'
+        $statusText = "TAMPERED - $($verify.Message)"
+    }
+
+    $lastTimestamp = ""
+    $lastEvent = ""
+    $lastResult = ""
+    $lastDetails = ""
+    $lastText = "None"
+    if ($null -ne $lastEntry) {
+        $lastTimestamp = Get-AuditEntryField $lastEntry 'Timestamp'
+        $lastEvent = Get-AuditEntryField $lastEntry 'Event'
+        $lastResult = Get-AuditEntryField $lastEntry 'Result'
+        $lastDetails = Get-AuditEntryField $lastEntry 'Details'
+        $lastText = (Format-AuditLogTime -Timestamp $lastTimestamp) + " | " + $lastEvent + " [" + $lastResult + "]"
+        if (-not [string]::IsNullOrWhiteSpace($lastDetails)) { $lastText += " | " + $lastDetails }
+    }
+
+    $recent = New-Object System.Collections.Generic.List[object]
+    $n = $entries.Count
+    $start = [Math]::Max(0, $n - 10)
+    for ($i = $n - 1; $i -ge $start -and $i -ge 0; $i--) {
+        $recent.Add($entries[$i]) | Out-Null
+    }
+
+    return [PSCustomObject]@{
+        Exists         = [bool]$verify.Exists
+        Valid          = [bool]$verify.Valid
+        EntryCount     = [int]$verify.EntryCount
+        BrokenAt       = [int]$verify.BrokenAt
+        AnchorChecked  = [bool]$verify.AnchorChecked
+        AnchorMismatch = [bool]$verify.AnchorMismatch
+        Error          = [string]$verify.Error
+        Message        = [string]$verify.Message
+        Level          = $level
+        StatusText     = $statusText
+        EventsText     = ($eventParts -join ' | ')
+        EventCounts    = $counts
+        FailedCount    = $failedCount
+        LastTimestamp  = $lastTimestamp
+        LastEvent      = $lastEvent
+        LastResult     = $lastResult
+        LastDetails    = $lastDetails
+        LastText       = $lastText
+        RecentEntries  = @($recent.ToArray())
+        LogPath        = $lp
+        HeadPath       = $hp
+    }
+}
+
+function Export-AuditLog {
+    param(
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [ValidateSet('Csv','Json','Jsonl')][string]$Format = 'Csv',
+        [string]$LogPath = "",
+        [string]$HeadPath = ""
+    )
+    $lp = Get-AuditLogPathValue -LogPath $LogPath
+    $hp = Get-AuditHeadPathValue -HeadPath $HeadPath -LogPath $lp
+    $res = [PSCustomObject]@{
+        Success = $false; Path = $Destination; Format = $Format
+        EntryCount = 0; VerificationValid = $false; Message = ""
+    }
+    try {
+        $dest = $Destination
+        $ext = if ($Format -eq 'Csv') { 'csv' } elseif ($Format -eq 'Json') { 'json' } else { 'jsonl' }
+        if (Test-Path -LiteralPath $dest -PathType Container) {
+            $dest = Join-Path $dest ("SecureVault_Audit_" + (Get-Date -Format 'yyyyMMdd_HHmmss') + "." + $ext)
+        }
+        $parent = Split-Path -Parent $dest
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) {
+            New-Item -ItemType Directory -Path $parent -Force | Out-Null
+        }
+        $verify = Test-AuditLog -LogPath $lp -HeadPath $hp
+        $entries = @(Get-AuditLogEntries -LogPath $lp -HeadPath $hp)
+        $utf8 = [System.Text.UTF8Encoding]::new($false)
+        if ($Format -eq 'Csv') {
+            $rows = @(foreach ($e in $entries) {
+                [PSCustomObject]@{
+                    Seq       = (Get-AuditEntryField $e 'Seq')
+                    Timestamp = (Get-AuditEntryField $e 'Timestamp')
+                    Event     = (Get-AuditEntryField $e 'Event')
+                    Result    = (Get-AuditEntryField $e 'Result')
+                    Profile   = (Get-AuditEntryField $e 'Profile')
+                    VaultId   = (Get-AuditEntryField $e 'VaultId')
+                    VaultName = (Get-AuditEntryField $e 'VaultName')
+                    Actor     = (Get-AuditEntryField $e 'Actor')
+                    Machine   = (Get-AuditEntryField $e 'Machine')
+                    Details   = (Get-AuditEntryField $e 'Details')
+                    PrevHash  = (Get-AuditEntryField $e 'PrevHash')
+                    Hash      = (Get-AuditEntryField $e 'Hash')
+                }
+            })
+            $csv = if ($rows.Count -gt 0) {
+                @($rows | ConvertTo-Csv -NoTypeInformation)
+            } else {
+                @('"Seq","Timestamp","Event","Result","Profile","VaultId","VaultName","Actor","Machine","Details","PrevHash","Hash"')
+            }
+            [System.IO.File]::WriteAllText($dest, (($csv -join "`r`n") + "`r`n"), $utf8)
+        } elseif ($Format -eq 'Json') {
+            $payload = [PSCustomObject]@{
+                ExportedAt   = (Get-Date).ToUniversalTime().ToString('o')
+                LogPath      = $lp
+                Verification = $verify
+                EntryCount   = $entries.Count
+                Entries      = @($entries)
+            }
+            $json = $payload | ConvertTo-Json -Depth 8
+            [System.IO.File]::WriteAllText($dest, $json, $utf8)
+        } else {
+            $lines = @($entries | ForEach-Object { $_ | ConvertTo-Json -Compress -Depth 4 })
+            $outText = if ($lines.Count -gt 0) { (($lines -join "`r`n") + "`r`n") } else { "" }
+            [System.IO.File]::WriteAllText($dest, $outText, $utf8)
+        }
+        $res.Success = $true
+        $res.Path = $dest
+        $res.EntryCount = $entries.Count
+        $res.VerificationValid = [bool]$verify.Valid
+        $res.Message = "Exported $($entries.Count) audit entries ($Format) to $dest"
+        if (-not $verify.Valid) {
+            $res.Message += " - WARNING: audit verification failed: $($verify.Message)"
+        }
+        return $res
+    } catch {
+        $res.Success = $false
+        $res.Message = "Audit export failed: $($_.Exception.Message)"
+        return $res
+    }
+}
+
 function Get-BackupFiles {
     param([string]$RootPath)
     if ([string]::IsNullOrWhiteSpace($RootPath) -or -not (Test-Path -LiteralPath $RootPath)) { return @() }
@@ -4443,6 +5674,12 @@ function Invoke-VaultVerification {
     }
     Add-BackupHistory -Status $status -Dest "Vault integrity ($Origin)" -FileCount $res.Total `
         -Duration "$($res.Duration)s" -Details $details
+    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+        try {
+            Write-AuditEvent -Event "Verify" -Result $(if ($res.Verified) { "OK" } else { "FAIL" }) `
+                -Details ("Vault verification ($Origin): " + $details) | Out-Null
+        } catch { }
+    }
     return $res
 }
 
@@ -4513,6 +5750,9 @@ function Start-RestoreDrill {
         $msg = "No backup manifest found in vault — run a backup first."
         Write-Log "Restore drill FAILED — $msg" "ERR"
         Add-BackupHistory -Status "DRILL-FAIL" -Dest "Restore drill" -FileCount 0 -Duration "0s" -Details $msg
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Verify" -Result "FAIL" -Details "Restore drill failed: $msg" | Out-Null } catch { }
+        }
         return [PSCustomObject]@{
             Passed = $false; Checked = 0; VerifiedCount = 0; FailedCount = 0
             Failures = @("Manifest missing"); Details = $msg; Duration = 0
@@ -4535,6 +5775,12 @@ function Start-RestoreDrill {
         $status = if ($passed) { "DRILL" } else { "DRILL-FAIL" }
         Add-BackupHistory -Status $status -Dest "Restore drill ($sampleLabel)" -FileCount $res.Checked `
             -Duration "${dur}s" -Details $details
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try {
+                Write-AuditEvent -Event "Verify" -Result $(if ($passed) { "OK" } else { "FAIL" }) `
+                    -Details ("Restore drill ($sampleLabel): " + $details) | Out-Null
+            } catch { }
+        }
         return [PSCustomObject]@{
             Passed = $passed; Checked = [int]$res.Checked; VerifiedCount = [int]$res.Verified
             FailedCount = [int]$res.Failed; Failures = @($res.Failures); Details = $details; Duration = $dur
@@ -4685,8 +5931,18 @@ function Restore-VaultFromCandidate {
         $msg = "Vault restored from: $CandidatePath"
         if ($forensic) { $msg += "`nDamaged copy preserved at: $forensic" }
         Write-Log $msg "OK"
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try {
+                $auditRepair = "Vault file restored from candidate: $CandidatePath -> $VhdPath"
+                if ($forensic) { $auditRepair += "; damaged copy preserved at $forensic" }
+                Write-AuditEvent -Event "Restore" -Result "OK" -Details $auditRepair | Out-Null
+            } catch { }
+        }
         return [PSCustomObject]@{ Success = $true; Message = $msg; ForensicPath = $forensic; Size = $size }
     } catch {
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Restore" -Result "FAIL" -Details "Vault repair failed for ${VhdPath}: $($_.Exception.Message)" | Out-Null } catch { }
+        }
         return [PSCustomObject]@{ Success = $false; Message = "Repair failed: $_"; ForensicPath = ""; Size = 0 }
     }
 }
@@ -5200,6 +6456,13 @@ function Invoke-RansomwareAlert {
         Message = $Message
         Sources = @($SourcePaths)
     }
+    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+        try {
+            $alertDetails = "Ransomware monitor alert [$Kind]: $Message"
+            if (@($SourcePaths).Count -gt 0) { $alertDetails += " | sources: " + (@($SourcePaths) -join ", ") }
+            Write-AuditEvent -Event "Alert" -Result "ALERT" -Details $alertDetails | Out-Null
+        } catch { }
+    }
 
     if ($backupActive -or $DuringBackup) {
         $script:MonitorBackupPaused = $true
@@ -5682,6 +6945,125 @@ function Test-NetworkConnection {
 }
 
 # ─── CHANGE BITLOCKER PASSWORD ────────────────────────────────────────────────
+function Invoke-BitLockerPasswordChange {
+    param(
+        [string]$DriveLetter,
+        [string]$NewPassword
+    )
+
+    $res = [ordered]@{
+        Success = $false
+        Action = ""
+        ProtectorId = ""
+        OldProtectorId = ""
+        ErrorCode = 0
+        Message = ""
+    }
+
+    if ([string]::IsNullOrWhiteSpace($DriveLetter) -or [string]::IsNullOrWhiteSpace($NewPassword)) {
+        $res.Message = "A drive letter and new password are required."
+        return [PSCustomObject]$res
+    }
+    $letter = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+    if ($letter -notmatch '^[A-Z]$') {
+        $res.Message = "Invalid drive letter: '$DriveLetter'."
+        return [PSCustomObject]$res
+    }
+
+    try {
+        $vol = Get-BitLockerVolume -MountPoint "${letter}:" -ErrorAction Stop
+        if ($vol.LockStatus -ne "Unlocked") {
+            $res.Message = "The vault must be open and unlocked before its password can be changed."
+            return [PSCustomObject]$res
+        }
+
+        $pwdProtectors = @($vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" })
+        if ($pwdProtectors.Count -gt 1) {
+            $res.Message = "Windows reported more than one password protector on ${letter}:. Refusing to change the password while the protector state is inconsistent."
+            return [PSCustomObject]$res
+        }
+
+        if ($pwdProtectors.Count -eq 0) {
+            $secNew = ConvertTo-SecureString $NewPassword -AsPlainText -Force
+            Add-BitLockerKeyProtector -MountPoint "${letter}:" -Password $secNew -PasswordProtector -ErrorAction Stop | Out-Null
+            $volAdded = Get-BitLockerVolume -MountPoint "${letter}:" -ErrorAction Stop
+            $addedPwds = @($volAdded.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" })
+            if ($addedPwds.Count -eq 0) {
+                $res.Message = "Windows did not confirm the new password protector. The vault has no password protector."
+                return [PSCustomObject]$res
+            }
+            $res.Success = $true
+            $res.Action = "added"
+            $res.ProtectorId = [string]$addedPwds[0].KeyProtectorId
+            $res.Message = "Password protector added."
+            return [PSCustomObject]$res
+        }
+
+        # BitLocker allows only one Password protector per volume (adding a second
+        # fails with 0x80310031). ChangePassphrase updates the existing protector
+        # in place, so there is no unprotected gap with no password protector.
+        $oldId = [string]$pwdProtectors[0].KeyProtectorId
+        $res.OldProtectorId = $oldId
+        $instance = Get-CimInstance -Namespace 'root\CIMV2\Security\MicrosoftVolumeEncryption' `
+            -ClassName 'Win32_EncryptableVolume' -Filter "DriveLetter='${letter}:'" -ErrorAction Stop
+        if ($null -eq $instance) {
+            $res.Message = "Could not open the BitLocker volume control for ${letter}:. The old password was left unchanged."
+            return [PSCustomObject]$res
+        }
+
+        $change = Invoke-CimMethod -InputObject $instance -MethodName 'ChangePassphrase' `
+            -Arguments @{ VolumeKeyProtectorID = $oldId; NewPassphrase = $NewPassword } -ErrorAction Stop
+        if ($null -eq $change) {
+            $res.Message = "Windows did not return a result while changing the password protector. The old password was left unchanged."
+            return [PSCustomObject]$res
+        }
+        $rvRaw = $change.ReturnValue
+        if ($null -eq $rvRaw) {
+            $res.Message = "Windows did not return a result code while changing the password protector. The old password was left unchanged."
+            return [PSCustomObject]$res
+        }
+        $rv64 = [int64]$rvRaw
+        if ($rv64 -lt 0) { $rv64 += 4294967296 }
+        $rv = [uint32]$rv64
+        if ($rv -ne 0) {
+            $res.ErrorCode = $rv
+            $hrMsg = ""
+            try {
+                $hr = [BitConverter]::ToInt32([BitConverter]::GetBytes($rv), 0)
+                $ex = [System.Runtime.InteropServices.Marshal]::GetExceptionForHR($hr)
+                if ($null -ne $ex -and -not [string]::IsNullOrWhiteSpace($ex.Message)) { $hrMsg = " " + $ex.Message }
+            } catch { }
+            $res.Message = ("Windows could not change the password protector (0x{0:X8}).{1} The old password was left unchanged." -f $rv, $hrMsg)
+            return [PSCustomObject]$res
+        }
+
+        $newId = ""
+        if ($change.PSObject.Properties['NewProtectorID'] -and $null -ne $change.NewProtectorID) {
+            $newId = [string]$change.NewProtectorID
+        }
+        $volAfter = Get-BitLockerVolume -MountPoint "${letter}:" -ErrorAction Stop
+        $afterPwds = @($volAfter.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" })
+        if ($newId) {
+            $confirmed = @($afterPwds | Where-Object { [string]$_.KeyProtectorId -eq $newId })
+        } else {
+            $confirmed = $afterPwds
+        }
+        if ($confirmed.Count -eq 0) {
+            $res.Message = "Windows reported success but did not confirm the changed password protector. If the new password does not unlock the vault, use the recovery key."
+            return [PSCustomObject]$res
+        }
+
+        $res.Success = $true
+        $res.Action = "changed"
+        $res.ProtectorId = if ($newId) { $newId } else { [string]$confirmed[0].KeyProtectorId }
+        $res.Message = "Password protector updated."
+        return [PSCustomObject]$res
+    } catch {
+        $res.Message = "Could not change the password protector: $_"
+        return [PSCustomObject]$res
+    }
+}
+
 function Change-VaultPassword {
     param([string]$DriveLetter)
 
@@ -5782,61 +7164,18 @@ function Change-VaultPassword {
     }
 
     try {
-        # Re-read the volume after the dialog to get the current protector list
-        $volNow = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
-        if ($volNow.LockStatus -ne "Unlocked") {
-            Write-Log "Vault must be unlocked to change password." "WARN"
-            Show-MessageBox "The vault was locked while the password dialog was open. Unlock it and try again." `
-                "Change Password" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        $pwdChange = Invoke-BitLockerPasswordChange -DriveLetter $DriveLetter -NewPassword $newPwd
+        if (-not $pwdChange.Success) {
+            Write-Log "Change password error: $($pwdChange.Message)" "ERR"
+            Show-MessageBox $pwdChange.Message "Change Password Failed" `
+                ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
             return $false
         }
-
-        # Snapshot existing password protector IDs before adding the new one
-        $oldPwdIds = @($volNow.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" } |
-                       Select-Object -ExpandProperty KeyProtectorId)
-
-        $secNew = ConvertTo-SecureString $newPwd -AsPlainText -Force
-        try {
-            Add-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -Password $secNew -PasswordProtector -ErrorAction Stop | Out-Null
-        } catch {
-            Write-Log "Change password error (adding new protector): $_" "ERR"
-            Show-MessageBox ("Windows could not add the new password protector:`n`n$_`n`nThe old password is still active.") `
-                "Change Password Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
-            return $false
-        }
-
-        # Verify the new password protector really exists BEFORE removing the old ones.
-        # This prevents locking the user out if BitLocker silently rejected the new protector.
-        $volAfter = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
-        $newPwdIds = @($volAfter.KeyProtector | Where-Object { $_.KeyProtectorType -eq "Password" } |
-                       Select-Object -ExpandProperty KeyProtectorId |
-                       Where-Object { @($oldPwdIds) -notcontains $_ })
-        if ($newPwdIds.Count -eq 0) {
-            Write-Log "BitLocker did not create a new password protector; old password protectors were left intact." "ERR"
-            Show-MessageBox "Windows did not confirm the new password protector. The old password was left unchanged and still works.`n`nCheck the activity log and try again." `
-                "Change Password Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
-            return $false
-        }
-
-        # Remove only the pre-existing password protectors; the newly-added one is preserved
-        $removeFailed = @()
-        foreach ($id in $oldPwdIds) {
-            try {
-                Remove-BitLockerKeyProtector -MountPoint "${DriveLetter}:" -KeyProtectorId $id -ErrorAction Stop | Out-Null
-            } catch {
-                $removeFailed += "$id ($($_.Exception.Message))"
-            }
-        }
+        Write-Log ("BitLocker password protector updated (" + $pwdChange.Action + ", id " + $pwdChange.ProtectorId + ").") "INFO"
 
         $savedOk = $true
         if ($updateSaved) { $savedOk = [bool](Save-VaultPassword -PlainPassword $newPwd) }
 
-        if ($removeFailed.Count -gt 0) {
-            Write-Log ("BitLocker password changed, but old protector(s) could not be removed: " + ($removeFailed -join "; ")) "WARN"
-            Show-MessageBox ("The new password is active, but Windows could not remove the old protector(s):`n`n" +
-                ($removeFailed -join "`n") + "`n`nThe old password may still unlock this vault.") `
-                "Change Password — Warning" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
-        }
         if (-not $savedOk) {
             Show-MessageBox "The BitLocker password was changed, but the saved DPAPI password could not be updated. Enter the new password manually next time." `
                 "Change Password — Warning" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
@@ -6529,6 +7868,13 @@ function Show-RestoreDialog {
             Add-BackupHistory -Status $status -Dest $destLabel -FileCount $restored -Duration "${dur}s" -Details $summary
             if ($script:lvHistory) { Update-HistoryList }
         } catch { }
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try {
+                $auditRestoreResult = if ($failed -gt 0) { "WARN" } elseif ($aborted) { "ABORT" } else { "OK" }
+                $auditRestoreDetails = "Restore point '$($snapList[$idx].Label)' to $destLabel (conflict policy: $policy): $summary"
+                Write-AuditEvent -Event "Restore" -Result $auditRestoreResult -Details $auditRestoreDetails | Out-Null
+            } catch { }
+        }
         $resIcon = if ($failed -gt 0) { [System.Windows.Forms.MessageBoxIcon]::Warning } else { [System.Windows.Forms.MessageBoxIcon]::Information }
         Show-MessageBox ("Restore finished.`n`n$summary", "Restore Complete",
             [System.Windows.Forms.MessageBoxButtons]::OK, $resIcon) | Out-Null
@@ -6542,6 +7888,586 @@ function Show-RestoreDialog {
     $dlg.ShowDialog() | Out-Null
     if ($picPreview.Image) { try { $picPreview.Image.Dispose() } catch { } }
     $dlg.Dispose()
+}
+
+# ─── BUILT-IN USER GUIDE (README READER) ───────────────────────────────────────
+function ConvertFrom-ReadmeMarkdown {
+    param([string]$Markdown)
+
+    $blocks = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $Markdown) { $Markdown = "" }
+    $normalized = $Markdown -replace "`r`n", "`n" -replace "`r", "`n"
+    $lines = @($normalized -split "`n")
+
+    $isSpecialStart = {
+        param([string]$ln)
+        $t = $ln.Trim()
+        if ($t.Length -eq 0) { return $true }
+        if ($t.StartsWith('```')) { return $true }
+        if ($t.StartsWith('|')) { return $true }
+        if ($t.StartsWith('>')) { return $true }
+        if ($t -match '^#{1,6}\s+') { return $true }
+        if ($t -match '^(-{3,}|\*{3,}|_{3,})$') { return $true }
+        if ($ln -match '^(\s*)[-*+]\s+') { return $true }
+        if ($ln -match '^(\s*)\d+\.\s+') { return $true }
+        return $false
+    }
+    $isTableRow = {
+        param([string]$ln)
+        $t = $ln.Trim()
+        return ($t.StartsWith('|') -and $t.Length -gt 1)
+    }
+    $isTableSeparator = {
+        param([string]$ln)
+        $t = $ln.Trim()
+        if ($t -notmatch '^[\|\s:\-]+$') { return $false }
+        if ($t -notmatch '-') { return $false }
+        if ($t -notmatch '\|') { return $false }
+        return $true
+    }
+    $splitTableRow = {
+        param([string]$ln)
+        $t = $ln.Trim()
+        if ($t.StartsWith('|')) { $t = $t.Substring(1) }
+        if ($t.EndsWith('|')) { $t = $t.Substring(0, $t.Length - 1) }
+        $cells = @()
+        foreach ($part in ($t -split '\|')) { $cells += $part.Trim() }
+        return ,$cells
+    }
+
+    $inCode = $false
+    $codeLines = New-Object System.Collections.Generic.List[string]
+    $i = 0
+    while ($i -lt $lines.Count) {
+        $line = $lines[$i]
+        $trim = $line.Trim()
+
+        if ($inCode) {
+            if ($trim.StartsWith('```')) {
+                $blocks.Add([PSCustomObject]@{ Kind = 'Code'; Text = ($codeLines -join "`n") }) | Out-Null
+                $codeLines.Clear()
+                $inCode = $false
+            } else {
+                $codeLines.Add($line)
+            }
+            $i++
+            continue
+        }
+
+        if ($trim.StartsWith('```')) {
+            $inCode = $true
+            $codeLines.Clear()
+            $i++
+            continue
+        }
+
+        if ($trim.Length -eq 0) { $i++; continue }
+
+        if (& $isTableRow $line) {
+            if (& $isTableSeparator $line) { $i++; continue }
+            $isHeader = $false
+            if ($i + 1 -lt $lines.Count -and (& $isTableSeparator $lines[$i + 1])) { $isHeader = $true }
+            $cells = & $splitTableRow $line
+            $blocks.Add([PSCustomObject]@{ Kind = 'TableRow'; Header = $isHeader; Cells = @($cells) }) | Out-Null
+            $i++
+            continue
+        }
+
+        if ($trim -match '^(#{1,6})\s+(.+?)\s*#*\s*$') {
+            $level = $Matches[1].Length
+            $headingText = $Matches[2].Trim()
+            $blocks.Add([PSCustomObject]@{ Kind = 'Heading'; Level = $level; Text = $headingText }) | Out-Null
+            $i++
+            continue
+        }
+
+        if ($trim -match '^(-{3,}|\*{3,}|_{3,})$') {
+            $blocks.Add([PSCustomObject]@{ Kind = 'Rule'; Text = '' }) | Out-Null
+            $i++
+            continue
+        }
+
+        if ($trim -match '^>\s?(.*)$') {
+            $blocks.Add([PSCustomObject]@{ Kind = 'Quote'; Text = $Matches[1].Trim() }) | Out-Null
+            $i++
+            continue
+        }
+
+        if ($line -match '^(\s*)[-*+]\s+(.*)$') {
+            $indent = $Matches[1].Length
+            $level = [int][Math]::Floor($indent / 2)
+            $itemText = $Matches[2].Trim()
+            $i++
+            # Markdown list items may continue on indented following lines
+            while ($i -lt $lines.Count -and $lines[$i] -match '^\s+' -and -not (& $isSpecialStart $lines[$i])) {
+                $itemText = $itemText + ' ' + $lines[$i].Trim()
+                $i++
+            }
+            $blocks.Add([PSCustomObject]@{ Kind = 'Bullet'; Level = $level; Text = $itemText }) | Out-Null
+            continue
+        }
+
+        if ($line -match '^(\s*)(\d+)\.\s+(.*)$') {
+            $indent = $Matches[1].Length
+            $level = [int][Math]::Floor($indent / 2)
+            $itemText = $Matches[3].Trim()
+            $i++
+            while ($i -lt $lines.Count -and $lines[$i] -match '^\s+' -and -not (& $isSpecialStart $lines[$i])) {
+                $itemText = $itemText + ' ' + $lines[$i].Trim()
+                $i++
+            }
+            $blocks.Add([PSCustomObject]@{ Kind = 'Number'; Level = $level; Marker = ($Matches[2] + '.'); Text = $itemText }) | Out-Null
+            continue
+        }
+
+        # Paragraph: join consecutive normal lines into one wrapped block
+        $para = New-Object System.Collections.Generic.List[string]
+        $para.Add($trim)
+        $i++
+        while ($i -lt $lines.Count) {
+            if (& $isSpecialStart $lines[$i]) { break }
+            $para.Add($lines[$i].Trim())
+            $i++
+        }
+        $blocks.Add([PSCustomObject]@{ Kind = 'Paragraph'; Text = ($para -join ' ') }) | Out-Null
+    }
+
+    if ($inCode) {
+        $blocks.Add([PSCustomObject]@{ Kind = 'Code'; Text = ($codeLines -join "`n") }) | Out-Null
+    }
+
+    return $blocks.ToArray()
+}
+
+function Add-ReadmeBlocks {
+    param(
+        [System.Windows.Forms.RichTextBox]$Box,
+        [object[]]$Blocks,
+        [hashtable]$Style
+    )
+
+    $headings = New-Object System.Collections.Generic.List[object]
+    if ($null -eq $Box) { return @() }
+    if ($null -eq $Blocks) { $Blocks = @() }
+
+    $appendRun = {
+        param([string]$Text, [System.Drawing.Font]$Font, [System.Drawing.Color]$Color)
+        if ([string]::IsNullOrEmpty($Text)) { return }
+        $Box.SelectionStart = $Box.TextLength
+        $Box.SelectionLength = 0
+        $Box.SelectionFont = $Font
+        $Box.SelectionColor = $Color
+        $Box.SelectedText = $Text
+    }
+
+    $appendInline = {
+        param([string]$Text, [System.Drawing.Font]$Font, [System.Drawing.Font]$BoldFont,
+              [System.Drawing.Font]$CodeFont, [System.Drawing.Color]$Color, [System.Drawing.Color]$CodeColor)
+        if ([string]::IsNullOrEmpty($Text)) { return }
+        $pos = 0
+        foreach ($m in [regex]::Matches($Text, '\*\*([^*]+)\*\*|`([^`]+)`')) {
+            if ($m.Index -gt $pos) {
+                & $appendRun $Text.Substring($pos, $m.Index - $pos) $Font $Color
+            }
+            if ($m.Groups[1].Success) {
+                # Bold text may itself contain inline code spans
+                $boldText = $m.Groups[1].Value
+                $cpos = 0
+                foreach ($cm in [regex]::Matches($boldText, '`([^`]+)`')) {
+                    if ($cm.Index -gt $cpos) {
+                        & $appendRun $boldText.Substring($cpos, $cm.Index - $cpos) $BoldFont $Color
+                    }
+                    & $appendRun $cm.Groups[1].Value $CodeFont $CodeColor
+                    $cpos = $cm.Index + $cm.Length
+                }
+                if ($cpos -lt $boldText.Length) {
+                    & $appendRun $boldText.Substring($cpos) $BoldFont $Color
+                }
+            } elseif ($m.Groups[2].Success) {
+                & $appendRun $m.Groups[2].Value $CodeFont $CodeColor
+            }
+            $pos = $m.Index + $m.Length
+        }
+        if ($pos -lt $Text.Length) {
+            & $appendRun $Text.Substring($pos) $Font $Color
+        }
+    }
+
+    $bulletChar = [string][char]0x2022
+    $barChar = [string][char]0x2502
+    $lineChar = [string][char]0x2500
+    $ruleText = $lineChar * 60
+    $tableUnderline = '  ' + ($lineChar * 40)
+
+    for ($bi = 0; $bi -lt $Blocks.Count; $bi++) {
+        $b = $Blocks[$bi]
+        $kind = [string]$b.Kind
+        $nextKind = ''
+        if ($bi + 1 -lt $Blocks.Count) { $nextKind = [string]$Blocks[$bi + 1].Kind }
+
+        if ($kind -eq 'Heading') {
+            $level = [int]$b.Level
+            $headings.Add([PSCustomObject]@{ Level = $level; Text = [string]$b.Text; Offset = $Box.TextLength }) | Out-Null
+            if ($level -le 1) { $font = $Style.H1Font; $color = $Style.AccentColor }
+            elseif ($level -eq 2) { $font = $Style.H2Font; $color = $Style.AccentColor }
+            else { $font = $Style.H3Font; $color = $Style.BrandColor }
+            & $appendInline ([string]$b.Text) $font $font $Style.CodeFont $color $Style.CodeColor
+            & $appendRun "`n" $Style.BodyFont $Style.TextColor
+            if ($level -le 2) { & $appendRun "`n" $Style.BodyFont $Style.TextColor }
+        }
+        elseif ($kind -eq 'Paragraph') {
+            & $appendInline ([string]$b.Text) $Style.BodyFont $Style.BoldFont $Style.CodeFont $Style.TextColor $Style.CodeColor
+            & $appendRun "`n`n" $Style.BodyFont $Style.TextColor
+        }
+        elseif ($kind -eq 'Bullet') {
+            $indent = '  ' * [Math]::Max(0, [int]$b.Level)
+            & $appendRun ($indent + $bulletChar + '  ') $Style.BodyFont $Style.AccentColor
+            & $appendInline ([string]$b.Text) $Style.BodyFont $Style.BoldFont $Style.CodeFont $Style.TextColor $Style.CodeColor
+            & $appendRun "`n" $Style.BodyFont $Style.TextColor
+            if ($nextKind -ne 'Bullet' -and $nextKind -ne 'Number') { & $appendRun "`n" $Style.BodyFont $Style.TextColor }
+        }
+        elseif ($kind -eq 'Number') {
+            $indent = '  ' * [Math]::Max(0, [int]$b.Level)
+            & $appendRun ($indent + [string]$b.Marker + '  ') $Style.BodyFont $Style.AccentColor
+            & $appendInline ([string]$b.Text) $Style.BodyFont $Style.BoldFont $Style.CodeFont $Style.TextColor $Style.CodeColor
+            & $appendRun "`n" $Style.BodyFont $Style.TextColor
+            if ($nextKind -ne 'Number' -and $nextKind -ne 'Bullet') { & $appendRun "`n" $Style.BodyFont $Style.TextColor }
+        }
+        elseif ($kind -eq 'Quote') {
+            & $appendRun ('    ' + $barChar + ' ') $Style.BodyFont $Style.MutedColor
+            & $appendInline ([string]$b.Text) $Style.ItalicFont $Style.BoldFont $Style.CodeFont $Style.MutedColor $Style.CodeColor
+            & $appendRun "`n" $Style.BodyFont $Style.TextColor
+            if ($nextKind -ne 'Quote') { & $appendRun "`n" $Style.BodyFont $Style.TextColor }
+        }
+        elseif ($kind -eq 'TableRow') {
+            $cells = @($b.Cells)
+            if ([bool]$b.Header) {
+                & $appendRun '  ' $Style.BodyFont $Style.TextColor
+                & $appendInline ($cells -join '  |  ') $Style.BoldFont $Style.BoldFont $Style.CodeFont $Style.AccentColor $Style.CodeColor
+                & $appendRun "`n" $Style.BodyFont $Style.TextColor
+                & $appendRun $tableUnderline $Style.BodyFont $Style.RuleColor
+                & $appendRun "`n" $Style.BodyFont $Style.TextColor
+            } else {
+                & $appendRun ('  ' + $bulletChar + '  ') $Style.BodyFont $Style.AccentColor
+                if ($cells.Count -ge 2) {
+                    & $appendInline ([string]$cells[0]) $Style.BoldFont $Style.BoldFont $Style.CodeFont $Style.TextColor $Style.CodeColor
+                    & $appendRun '  -  ' $Style.BodyFont $Style.MutedColor
+                    $rest = @($cells[1..($cells.Count - 1)]) -join '  |  '
+                    & $appendInline $rest $Style.BodyFont $Style.BoldFont $Style.CodeFont $Style.TextColor $Style.CodeColor
+                } elseif ($cells.Count -eq 1) {
+                    & $appendInline ([string]$cells[0]) $Style.BodyFont $Style.BoldFont $Style.CodeFont $Style.TextColor $Style.CodeColor
+                }
+                & $appendRun "`n" $Style.BodyFont $Style.TextColor
+            }
+            if ($nextKind -ne 'TableRow') { & $appendRun "`n" $Style.BodyFont $Style.TextColor }
+        }
+        elseif ($kind -eq 'Rule') {
+            & $appendRun $ruleText $Style.BodyFont $Style.RuleColor
+            & $appendRun "`n`n" $Style.BodyFont $Style.TextColor
+        }
+        elseif ($kind -eq 'Code') {
+            $codeText = [string]$b.Text
+            if (-not $codeText.EndsWith("`n")) { $codeText += "`n" }
+            & $appendRun $codeText $Style.CodeFont $Style.CodeColor
+            & $appendRun "`n" $Style.BodyFont $Style.TextColor
+        }
+    }
+
+    return $headings.ToArray()
+}
+
+function Show-ReadmeDialog {
+    param([string]$ReadmePath = "")
+
+    if ([string]::IsNullOrWhiteSpace($ReadmePath)) {
+        $baseDir = $PSScriptRoot
+        if ([string]::IsNullOrWhiteSpace($baseDir)) { $baseDir = (Get-Location).Path }
+        $ReadmePath = Join-Path $baseDir "README.md"
+    }
+
+    if (-not (Test-Path -LiteralPath $ReadmePath -PathType Leaf)) {
+        $missing = "The user guide README.md was not found at:`n`n$ReadmePath`n`nKeep README.md in the same folder as SecureVaultBackup.ps1."
+        if (Get-Command Show-MessageBox -ErrorAction SilentlyContinue) {
+            Show-MessageBox $missing "User Guide Not Found" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        } else {
+            [System.Windows.Forms.MessageBox]::Show($missing, "User Guide Not Found", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+        return $false
+    }
+
+    try {
+        $markdownText = [System.IO.File]::ReadAllText($ReadmePath, [System.Text.Encoding]::UTF8)
+    } catch {
+        $errMsg = "The user guide could not be read:`n`n$ReadmePath`n`n$($_.Exception.Message)"
+        if (Get-Command Show-MessageBox -ErrorAction SilentlyContinue) {
+            Show-MessageBox $errMsg "User Guide Error" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        } else {
+            [System.Windows.Forms.MessageBox]::Show($errMsg, "User Guide Error", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        }
+        return $false
+    }
+
+    $blocks = @(ConvertFrom-ReadmeMarkdown -Markdown $markdownText)
+
+    $cBg     = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $cPanel  = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $cBorder = [System.Drawing.Color]::FromArgb(52, 60, 92)
+    $cAccent = [System.Drawing.Color]::FromArgb(0, 200, 160)
+    $cText   = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $cMuted  = [System.Drawing.Color]::FromArgb(139, 149, 184)
+    $cInput  = [System.Drawing.Color]::FromArgb(30, 35, 55)
+    $cBrand  = [System.Drawing.Color]::FromArgb(245, 197, 81)
+    $cCode   = [System.Drawing.Color]::FromArgb(120, 220, 240)
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = "SecureVault User Guide - README Reader"
+    $dlg.ClientSize      = New-Object System.Drawing.Size(920, 680)
+    $dlg.MinimumSize     = New-Object System.Drawing.Size(940, 560)
+    $dlg.StartPosition   = "CenterScreen"
+    $dlg.BackColor       = $cBg
+    $dlg.ForeColor       = $cText
+    $dlg.Font            = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.FormBorderStyle = "Sizable"
+    $dlg.MaximizeBox     = $true
+    $dlg.MinimizeBox     = $false
+    $dlg.ShowInTaskbar   = $false
+    $dlg.KeyPreview      = $true
+    $dlg.Icon            = [System.Drawing.SystemIcons]::Shield
+
+    $bodyFont   = New-Object System.Drawing.Font("Segoe UI", 9.5)
+    $boldFont   = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Bold)
+    $italicFont = New-Object System.Drawing.Font("Segoe UI", 9.5, [System.Drawing.FontStyle]::Italic)
+    $h1Font     = New-Object System.Drawing.Font("Segoe UI", 18, [System.Drawing.FontStyle]::Bold)
+    $h2Font     = New-Object System.Drawing.Font("Segoe UI", 13, [System.Drawing.FontStyle]::Bold)
+    $h3Font     = New-Object System.Drawing.Font("Segoe UI", 10.5, [System.Drawing.FontStyle]::Bold)
+    $codeFont   = New-Object System.Drawing.Font("Consolas", 9)
+    $style = @{
+        BodyFont    = $bodyFont
+        BoldFont    = $boldFont
+        ItalicFont  = $italicFont
+        H1Font      = $h1Font
+        H2Font      = $h2Font
+        H3Font      = $h3Font
+        CodeFont    = $codeFont
+        TextColor   = $cText
+        MutedColor  = $cMuted
+        AccentColor = $cAccent
+        BrandColor  = $cBrand
+        CodeColor   = $cCode
+        RuleColor   = $cBorder
+    }
+
+    $makeButton = {
+        param([string]$Text, [int]$X, [int]$Y, [int]$W, [int]$H, [System.Drawing.Color]$BG, [System.Drawing.Color]$FG)
+        $b = New-Object System.Windows.Forms.Button
+        $b.Text      = $Text
+        $b.Location  = New-Object System.Drawing.Point($X, $Y)
+        $b.Size      = New-Object System.Drawing.Size($W, $H)
+        $b.BackColor = $BG
+        $b.ForeColor = $FG
+        $b.FlatStyle = "Flat"
+        $b.FlatAppearance.BorderSize = 0
+        $b.Font      = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5, [System.Drawing.FontStyle]::Bold)
+        $b.Cursor    = [System.Windows.Forms.Cursors]::Hand
+        return $b
+    }
+
+    $lblTitle = New-Object System.Windows.Forms.Label
+    $lblTitle.Text      = "SecureVault User Guide"
+    $lblTitle.Location  = New-Object System.Drawing.Point(16, 12)
+    $lblTitle.AutoSize  = $true
+    $lblTitle.Font      = New-Object System.Drawing.Font("Segoe UI", 14, [System.Drawing.FontStyle]::Bold)
+    $lblTitle.ForeColor = $cAccent
+    $dlg.Controls.Add($lblTitle)
+
+    $lblSub = New-Object System.Windows.Forms.Label
+    $lblSub.Text      = "What you can do and how to do it  -  loaded from README.md (read-only)"
+    $lblSub.Location  = New-Object System.Drawing.Point(18, 40)
+    $lblSub.AutoSize  = $true
+    $lblSub.Font      = New-Object System.Drawing.Font("Segoe UI", 8.5)
+    $lblSub.ForeColor = $cMuted
+    $dlg.Controls.Add($lblSub)
+
+    $lblJump = New-Object System.Windows.Forms.Label
+    $lblJump.Text      = "Jump to section:"
+    $lblJump.Location  = New-Object System.Drawing.Point(16, 72)
+    $lblJump.Size      = New-Object System.Drawing.Size(104, 20)
+    $lblJump.Font      = New-Object System.Drawing.Font("Segoe UI", 8.5)
+    $lblJump.ForeColor = $cMuted
+    $dlg.Controls.Add($lblJump)
+
+    $cmbSections = New-Object System.Windows.Forms.ComboBox
+    $cmbSections.Location      = New-Object System.Drawing.Point(124, 68)
+    $cmbSections.Size          = New-Object System.Drawing.Size(330, 24)
+    $cmbSections.DropDownStyle = "DropDownList"
+    $cmbSections.FlatStyle     = "Flat"
+    $cmbSections.BackColor     = $cInput
+    $cmbSections.ForeColor     = $cText
+    $cmbSections.Font          = New-Object System.Drawing.Font("Segoe UI", 8.5)
+    if (Get-Command Enable-DarkCombo -ErrorAction SilentlyContinue) { Enable-DarkCombo $cmbSections }
+    $dlg.Controls.Add($cmbSections)
+
+    $lblFind = New-Object System.Windows.Forms.Label
+    $lblFind.Text      = "Find:"
+    $lblFind.Location  = New-Object System.Drawing.Point(468, 72)
+    $lblFind.Size      = New-Object System.Drawing.Size(38, 20)
+    $lblFind.Font      = New-Object System.Drawing.Font("Segoe UI", 8.5)
+    $lblFind.ForeColor = $cMuted
+    $dlg.Controls.Add($lblFind)
+
+    $txtFind = New-Object System.Windows.Forms.TextBox
+    $txtFind.Location    = New-Object System.Drawing.Point(512, 68)
+    $txtFind.Size        = New-Object System.Drawing.Size(190, 24)
+    $txtFind.BackColor   = $cInput
+    $txtFind.ForeColor   = $cText
+    $txtFind.BorderStyle = "FixedSingle"
+    $txtFind.Font        = New-Object System.Drawing.Font("Segoe UI", 9)
+    $dlg.Controls.Add($txtFind)
+
+    $btnFind = & $makeButton "Find Next" 708 66 94 28 $cBorder $cAccent
+    $btnFind.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $dlg.Controls.Add($btnFind)
+
+    $btnTop = & $makeButton "Top" 810 66 94 28 $cBorder $cText
+    $btnTop.Anchor = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right
+    $dlg.Controls.Add($btnTop)
+
+    $rtb = New-Object System.Windows.Forms.RichTextBox
+    $rtb.Location    = New-Object System.Drawing.Point(16, 104)
+    $rtb.Size        = New-Object System.Drawing.Size(888, 512)
+    $rtb.Anchor      = [System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right
+    $rtb.BackColor   = [System.Drawing.Color]::FromArgb(16, 19, 30)
+    $rtb.ForeColor   = $cText
+    $rtb.BorderStyle = "FixedSingle"
+    $rtb.Font        = $bodyFont
+    $rtb.ReadOnly    = $true
+    $rtb.WordWrap    = $true
+    $rtb.ScrollBars  = [System.Windows.Forms.RichTextBoxScrollBars]::Vertical
+    $rtb.DetectUrls  = $false
+    $rtb.HideSelection = $false
+    $dlg.Controls.Add($rtb)
+
+    $lblReaderStatus = New-Object System.Windows.Forms.Label
+    $lblReaderStatus.Location    = New-Object System.Drawing.Point(16, 632)
+    $lblReaderStatus.Size        = New-Object System.Drawing.Size(610, 20)
+    $lblReaderStatus.Anchor      = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left
+    $lblReaderStatus.ForeColor   = $cMuted
+    $lblReaderStatus.Font        = New-Object System.Drawing.Font("Segoe UI", 8)
+    $lblReaderStatus.AutoEllipsis = $true
+    $dlg.Controls.Add($lblReaderStatus)
+
+    $btnNotepad = & $makeButton "Open in Notepad" 640 624 156 30 $cBorder $cText
+    $btnNotepad.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+    $dlg.Controls.Add($btnNotepad)
+
+    $btnClose = & $makeButton "Close" 804 624 100 30 $cAccent $cBg
+    $btnClose.Anchor = [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnClose
+    $dlg.Controls.Add($btnClose)
+
+    try {
+        $headingInfo = @(Add-ReadmeBlocks -Box $rtb -Blocks $blocks -Style $style)
+
+        $loadingSections = $true
+        foreach ($h in $headingInfo) {
+            $labelText = [string]$h.Text
+            $labelText = [regex]::Replace($labelText, '\*\*([^*]+)\*\*', '$1')
+            $labelText = [regex]::Replace($labelText, '`([^`]+)`', '$1')
+            if ([int]$h.Level -eq 2) { $labelText = "    " + $labelText }
+            elseif ([int]$h.Level -ge 3) { $labelText = "        " + $labelText }
+            [void]$cmbSections.Items.Add($labelText)
+        }
+        $loadingSections = $false
+        if ($cmbSections.Items.Count -gt 0) { $cmbSections.SelectedIndex = -1 }
+
+        $lblReaderStatus.Text = ("Loaded {0}  -  {1} sections  -  use Jump to section or Find (F3)" -f [System.IO.Path]::GetFileName($ReadmePath), $headingInfo.Count)
+
+        $jumpToSection = {
+            if ($loadingSections) { return }
+            $idx = $cmbSections.SelectedIndex
+            if ($idx -lt 0 -or $idx -ge $headingInfo.Count) { return }
+            $offset = [int]$headingInfo[$idx].Offset
+            if ($offset -gt $rtb.TextLength) { $offset = $rtb.TextLength }
+            $rtb.SelectionStart = $offset
+            $rtb.SelectionLength = 0
+            $rtb.ScrollToCaret()
+            $rtb.Focus()
+        }
+        $cmbSections.Add_SelectedIndexChanged({ & $jumpToSection })
+
+        $findNext = {
+            $query = $txtFind.Text
+            if ([string]::IsNullOrWhiteSpace($query)) {
+                $lblReaderStatus.Text = "Enter text to find in the user guide."
+                $txtFind.Focus()
+                return
+            }
+            $startPos = $rtb.SelectionStart + $rtb.SelectionLength
+            if ($startPos -ge $rtb.TextLength) { $startPos = 0 }
+            $found = $rtb.Find($query, $startPos, [System.Windows.Forms.RichTextBoxFinds]::None)
+            $wrapped = $false
+            if ($found -lt 0 -and $startPos -gt 0) {
+                $found = $rtb.Find($query, 0, [System.Windows.Forms.RichTextBoxFinds]::None)
+                $wrapped = ($found -ge 0)
+            }
+            if ($found -lt 0) {
+                $lblReaderStatus.Text = "No matches for '$query'."
+                return
+            }
+            $rtb.Select($found, $query.Length)
+            $rtb.ScrollToCaret()
+            if ($wrapped) { $lblReaderStatus.Text = "Found '$query' (wrapped to top)." }
+            else { $lblReaderStatus.Text = "Found '$query'." }
+        }
+
+        $btnFind.Add_Click({ & $findNext })
+        $txtFind.Add_KeyDown({
+            param($s, $e)
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::Enter) {
+                $e.SuppressKeyPress = $true
+                & $findNext
+            }
+        })
+        $dlg.Add_KeyDown({
+            param($s, $e)
+            if ($e.KeyCode -eq [System.Windows.Forms.Keys]::F3) {
+                $e.SuppressKeyPress = $true
+                & $findNext
+            }
+        })
+        $btnTop.Add_Click({
+            $rtb.SelectionStart = 0
+            $rtb.SelectionLength = 0
+            $rtb.ScrollToCaret()
+            $rtb.Focus()
+        })
+        $btnNotepad.Add_Click({
+            try {
+                Start-Process -FilePath "notepad.exe" -ArgumentList ('"' + $ReadmePath + '"')
+            } catch {
+                $openMsg = "Could not open Notepad:`n`n$($_.Exception.Message)"
+                if (Get-Command Show-MessageBox -ErrorAction SilentlyContinue) {
+                    Show-MessageBox $openMsg "User Guide" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                } else {
+                    [System.Windows.Forms.MessageBox]::Show($openMsg, "User Guide", [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+                }
+            }
+        })
+        $dlg.Add_Shown({
+            $rtb.SelectionStart = 0
+            $rtb.SelectionLength = 0
+            $rtb.Focus()
+        })
+
+        $dlg.ShowDialog() | Out-Null
+    } finally {
+        try { $dlg.Dispose() } catch { }
+        foreach ($f in @($bodyFont, $boldFont, $italicFont, $h1Font, $h2Font, $h3Font, $codeFont)) {
+            if ($f) { try { $f.Dispose() } catch { } }
+        }
+    }
+    return $true
 }
 
 # ─── VAULT HEALTH CHECK ───────────────────────────────────────────────────────
@@ -6681,7 +8607,9 @@ function Lock-VaultVHD {
         [bool]$ApplyReadOnly = $false,
         [bool]$ApplyVSS = $false,
         [string]$SecondaryPath = "",
-        [bool]$ApplyWorm = $false
+        [bool]$ApplyWorm = $false,
+        [object]$OffsiteOptions = $null,
+        [string]$OffsiteStatusPath = ""
     )
 
     $warnings = New-Object System.Collections.Generic.List[string]
@@ -6722,8 +8650,38 @@ function Lock-VaultVHD {
             $warnings.Add("Secondary vault copy failed: $SecondaryPath")
         }
     }
+    $offsiteResult = $null
+    if ($null -ne $OffsiteOptions) {
+        try {
+            $offsiteResult = Invoke-OffsiteCopy -VhdPath $VhdPath -Options $OffsiteOptions -StatusPath $OffsiteStatusPath
+            if ($null -ne $offsiteResult -and -not [bool]$offsiteResult.Skipped) {
+                if ([bool]$offsiteResult.Success -and [bool]$offsiteResult.Created) {
+                    Write-Log ("Offsite copy #" + $offsiteResult.CopyNumber + " complete: " + $offsiteResult.Message) "OK"
+                } elseif (-not [bool]$offsiteResult.Success) {
+                    $warnings.Add("Offsite copy failed: " + [string]$offsiteResult.Message)
+                    Write-Log ("Offsite copy failed: " + [string]$offsiteResult.Message) "WARN"
+                }
+            }
+        } catch {
+            $warnings.Add("Offsite copy failed: $($_.Exception.Message)")
+            Write-Log "Offsite copy error: $_" "WARN"
+        }
+    }
 
-    return [PSCustomObject]@{ Warnings = @($warnings.ToArray()) }
+    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+        try {
+            $auditLockResult = if ($warnings.Count -gt 0) { "WARN" } else { "OK" }
+            $auditLockDetails = "Vault locked and dismounted: $VhdPath"
+            if ($letter) { $auditLockDetails += " (drive ${letter}:)" }
+            if ($warnings.Count -gt 0) { $auditLockDetails += "; warnings: " + (@($warnings.ToArray()) -join " | ") }
+            if ($null -ne $offsiteResult -and -not [bool]$offsiteResult.Skipped) {
+                $auditLockDetails += "; offsite: " + [string]$offsiteResult.Message
+            }
+            Write-AuditEvent -Event "Lock" -Result $auditLockResult -Details $auditLockDetails | Out-Null
+        } catch { }
+    }
+
+    return [PSCustomObject]@{ Warnings = @($warnings.ToArray()); OffsiteResult = $offsiteResult }
 }
 
 # ─── WEBHOOK / EMAIL ALERT ─────────────────────────────────────────────────────
@@ -6805,6 +8763,25 @@ function New-BackupReport {
     $dSummary = if ($lastDrill.Count -gt 0)  { "$($lastDrill[0].Status) — $($lastDrill[0].Date)" } else { "No restore drill yet" }
     $aSummary = if ($lastAlert.Count -gt 0)  { "$($lastAlert[0].Dest) — $($lastAlert[0].Date)" } else { "No ransomware monitor alerts" }
 
+    $offSummary = $null
+    try {
+        $offOpts = Get-OffsiteOptionsFromCurrentContext
+        $offSummary = Get-OffsiteStatusSummary -Options $offOpts
+    } catch { $offSummary = $null }
+    $offState = 'Status unavailable'
+    $offPolicy = 'Not configured'
+    $offTarget = 'N/A'
+    $offProvider = 'Disabled'
+    $offClass = ''
+    if ($null -ne $offSummary) {
+        $offState = & $enc $offSummary.StatusText
+        $offPolicy = & $enc $offSummary.PolicyText
+        $offProvider = & $enc $offSummary.ProviderLabel
+        $targetRaw = [string]$offSummary.TargetText
+        if (-not [string]::IsNullOrWhiteSpace($targetRaw)) { $offTarget = & $enc $targetRaw }
+        if ($offSummary.Level -eq 'ok') { $offClass = 'ok' }
+        elseif ($offSummary.Level -eq 'error') { $offClass = 'err' }
+    }
     $html = @"
 <!DOCTYPE html><html><head><meta charset="UTF-8">
 <title>SecureVault Backup Report</title>
@@ -6834,6 +8811,10 @@ $rows
 <tr><td>Shadow Copies (VSS)</td><td class='ok'>Active</td></tr>
 <tr><td>Controlled Folder Access</td><td class='ok'>Active</td></tr>
 <tr><td>Secondary Copy</td><td>See config</td></tr>
+<tr><td>Offsite Immutable Copy</td><td class='$offClass'>$offState</td></tr>
+<tr><td>Offsite Provider</td><td>$offProvider</td></tr>
+<tr><td>Offsite Policy</td><td>$offPolicy</td></tr>
+<tr><td>Offsite Target</td><td>$offTarget</td></tr>
 <tr><td>VHD Integrity Hash</td><td class='ok'>Active</td></tr>
 <tr><td>Canary Files</td><td class='ok'>Active</td></tr>
 <tr><td>Continuous ransomware monitor</td><td>Canary watch + burst detection</td></tr>
@@ -6988,6 +8969,25 @@ function Reset-ProfileFields {
         $script:SuppressAuthEvents = $false
     }
     Update-PasswordAgeStatus
+    $script:SuppressOffsiteEvents = $true
+    try {
+        if ($script:cmbOffsiteProvider) { $script:cmbOffsiteProvider.SelectedIndex = 0 }
+        if ($script:numOffsiteRetentionDays) { $script:numOffsiteRetentionDays.Value = 30 }
+        if ($script:numOffsiteKeepCopies) { $script:numOffsiteKeepCopies.Value = 5 }
+        if ($script:txtOffsiteLocalPath) { $script:txtOffsiteLocalPath.Text = "" }
+        if ($script:txtOffsiteS3Endpoint) { $script:txtOffsiteS3Endpoint.Text = "" }
+        if ($script:txtOffsiteS3Region) { $script:txtOffsiteS3Region.Text = "us-east-1" }
+        if ($script:txtOffsiteS3Bucket) { $script:txtOffsiteS3Bucket.Text = "" }
+        if ($script:txtOffsiteS3Prefix) { $script:txtOffsiteS3Prefix.Text = "securevault/" }
+        if ($script:txtOffsiteS3AccessKey) { $script:txtOffsiteS3AccessKey.Text = "" }
+        if ($script:txtOffsiteS3SecretKey) { $script:txtOffsiteS3SecretKey.Text = "" }
+        if ($script:cmbOffsiteS3Mode) { $script:cmbOffsiteS3Mode.SelectedIndex = 0 }
+        if ($script:txtOffsiteAzureUrl) { $script:txtOffsiteAzureUrl.Text = "" }
+        if ($script:txtOffsiteAzurePrefix) { $script:txtOffsiteAzurePrefix.Text = "securevault/" }
+    } finally {
+        $script:SuppressOffsiteEvents = $false
+    }
+    if (Get-Command Update-OffsiteUIState -ErrorAction SilentlyContinue) { Update-OffsiteUIState }
     Update-VaultSelector
     $script:rdoNew.Checked         = $true
     Update-VaultMode
@@ -7505,7 +9505,7 @@ $lblSub = New-Label "Encrypted Offline Vault · 5-Layer Anti-Ransomware · Windo
 $pnlHeader.Controls.Add($lblSub)
 
 # Dashboard line
-$script:lblDashboard = New-Label "Vault: Not configured" 22 64 680 18 $clrOrange 7.5
+$script:lblDashboard = New-Label "Vault: Not configured" 22 64 640 18 $clrOrange 7.5
 $pnlHeader.Controls.Add($script:lblDashboard)
 $script:dashboardTip = New-Object System.Windows.Forms.ToolTip
 $script:dashboardTip.SetToolTip($script:lblDashboard, "Selected vault status")
@@ -7532,6 +9532,13 @@ $pnlHeader.Controls.Add($btnNewProfile)
 $lblAdmin = New-Label "" 580 36 224 18 $clrOrange 7.5
 $lblAdmin.TextAlign = "MiddleRight"
 $pnlHeader.Controls.Add($lblAdmin)
+
+# Built-in README reader (User Guide)
+$btnUserGuide = New-Btn "User Guide" 676 62 130 22 $clrBorder $clrAccent
+$btnUserGuide.Add_Click({ Show-ReadmeDialog | Out-Null })
+$pnlHeader.Controls.Add($btnUserGuide)
+$guideTip = New-Object System.Windows.Forms.ToolTip
+$guideTip.SetToolTip($btnUserGuide, "Open the built-in README reader - what SecureVault can do and how to use it")
 if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
         [Security.Principal.WindowsBuiltInRole]::Administrator)) {
     $lblAdmin.Text      = "Running as Administrator"
@@ -8148,9 +10155,212 @@ $btnCFANow.Add_Click({
         "CFA Enabled") | Out-Null
 })
 
+# Immutable offsite copies (ADV-06)
+$script:pnlOffsite = New-Object System.Windows.Forms.Panel
+$script:pnlOffsite.Location  = New-Object System.Drawing.Point(10, 1178)
+$script:pnlOffsite.Size      = New-Object System.Drawing.Size(790, 280)
+$script:pnlOffsite.BackColor = $clrPanel
+$scrollPanel.Controls.Add($script:pnlOffsite)
+
+$script:pnlOffsite.Controls.Add((New-Label "IMMUTABLE OFFSITE COPIES  (Copy 3 - applied after every lock)" 12 8 720 22 $clrAccent 10 Bold))
+$script:pnlOffsite.Controls.Add((New-Label "Copies the locked encrypted vault offsite with retention. Credentials are stored only in your DPAPI-encrypted profile config." 12 28 760 14 $clrOrange 7.5))
+
+$script:pnlOffsite.Controls.Add((New-Label "Offsite provider:" 12 54 100 20))
+$script:cmbOffsiteProvider = New-Object System.Windows.Forms.ComboBox
+$script:cmbOffsiteProvider.Location      = New-Object System.Drawing.Point(120, 51)
+$script:cmbOffsiteProvider.Size          = New-Object System.Drawing.Size(240, 24)
+$script:cmbOffsiteProvider.DropDownStyle = "DropDownList"
+$script:cmbOffsiteProvider.FlatStyle     = "Flat"
+$script:cmbOffsiteProvider.BackColor     = $clrInput
+$script:cmbOffsiteProvider.ForeColor     = $clrText
+foreach ($opt in @("Disabled (no offsite copy)", "Rotated USB / folder", "S3-compatible Object Lock", "Azure immutable blob")) {
+    $script:cmbOffsiteProvider.Items.Add($opt) | Out-Null
+}
+$script:cmbOffsiteProvider.SelectedIndex = 0
+$script:pnlOffsite.Controls.Add($script:cmbOffsiteProvider)
+
+$script:pnlOffsite.Controls.Add((New-Label "Retention days:" 382 54 96 20))
+$script:numOffsiteRetentionDays = New-Object System.Windows.Forms.NumericUpDown
+$script:numOffsiteRetentionDays.Location    = New-Object System.Drawing.Point(478, 51)
+$script:numOffsiteRetentionDays.Size        = New-Object System.Drawing.Size(64, 24)
+$script:numOffsiteRetentionDays.Minimum     = 0
+$script:numOffsiteRetentionDays.Maximum     = 36500
+$script:numOffsiteRetentionDays.Value       = 30
+$script:numOffsiteRetentionDays.BackColor   = $clrInput
+$script:numOffsiteRetentionDays.ForeColor   = $clrText
+$script:numOffsiteRetentionDays.BorderStyle = "FixedSingle"
+$script:pnlOffsite.Controls.Add($script:numOffsiteRetentionDays)
+
+$script:pnlOffsite.Controls.Add((New-Label "Keep last:" 562 54 68 20))
+$script:numOffsiteKeepCopies = New-Object System.Windows.Forms.NumericUpDown
+$script:numOffsiteKeepCopies.Location    = New-Object System.Drawing.Point(628, 51)
+$script:numOffsiteKeepCopies.Size        = New-Object System.Drawing.Size(58, 24)
+$script:numOffsiteKeepCopies.Minimum     = 1
+$script:numOffsiteKeepCopies.Maximum     = 100
+$script:numOffsiteKeepCopies.Value       = 5
+$script:numOffsiteKeepCopies.BackColor   = $clrInput
+$script:numOffsiteKeepCopies.ForeColor   = $clrText
+$script:numOffsiteKeepCopies.BorderStyle = "FixedSingle"
+$script:pnlOffsite.Controls.Add($script:numOffsiteKeepCopies)
+
+# Folder / rotated USB copies sub-panel
+$script:pnlOffsiteFolder = New-Object System.Windows.Forms.Panel
+$script:pnlOffsiteFolder.Location  = New-Object System.Drawing.Point(4, 76)
+$script:pnlOffsiteFolder.Size      = New-Object System.Drawing.Size(770, 62)
+$script:pnlOffsiteFolder.BackColor = $clrInput
+$script:pnlOffsite.Controls.Add($script:pnlOffsiteFolder)
+$script:pnlOffsiteFolder.Controls.Add((New-Label "Folder path:" 8 8 84 20))
+$script:txtOffsiteLocalPath = New-Input "" 96 5 590 24
+$script:pnlOffsiteFolder.Controls.Add($script:txtOffsiteLocalPath)
+$btnOffsiteBrowse = New-Btn "Browse" 694 5 68 24 $clrBorder $clrText
+$script:pnlOffsiteFolder.Controls.Add($btnOffsiteBrowse)
+$script:pnlOffsiteFolder.Controls.Add((New-Label "Read-only rotated copies named <Vault>_Offsite_0001_<timestamp>.vhd. Newest Keep last copies are always kept; older copies are pruned after Retention days (0 = prune by Keep last only)." 8 36 754 16 $clrMuted 7.5))
+
+# S3 Object Lock sub-panel
+$script:pnlOffsiteS3 = New-Object System.Windows.Forms.Panel
+$script:pnlOffsiteS3.Location  = New-Object System.Drawing.Point(4, 76)
+$script:pnlOffsiteS3.Size      = New-Object System.Drawing.Size(770, 148)
+$script:pnlOffsiteS3.BackColor = $clrInput
+$script:pnlOffsite.Controls.Add($script:pnlOffsiteS3)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Endpoint:" 8 8 58 20))
+$script:txtOffsiteS3Endpoint = New-Input "" 70 5 310 24
+$script:pnlOffsiteS3.Controls.Add($script:txtOffsiteS3Endpoint)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Region:" 390 8 48 20))
+$script:txtOffsiteS3Region = New-Input "us-east-1" 444 5 108 24
+$script:pnlOffsiteS3.Controls.Add($script:txtOffsiteS3Region)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Bucket:" 560 8 48 20))
+$script:txtOffsiteS3Bucket = New-Input "" 614 5 146 24
+$script:pnlOffsiteS3.Controls.Add($script:txtOffsiteS3Bucket)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Prefix:" 8 36 58 20))
+$script:txtOffsiteS3Prefix = New-Input "securevault/" 70 33 174 24
+$script:pnlOffsiteS3.Controls.Add($script:txtOffsiteS3Prefix)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Access key:" 254 36 72 20))
+$script:txtOffsiteS3AccessKey = New-Input "" 334 33 180 24
+$script:pnlOffsiteS3.Controls.Add($script:txtOffsiteS3AccessKey)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Secret key:" 524 36 70 20))
+$script:txtOffsiteS3SecretKey = New-Input "" 598 33 162 24 $true
+$script:pnlOffsiteS3.Controls.Add($script:txtOffsiteS3SecretKey)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Object Lock mode:" 8 64 108 20))
+$script:cmbOffsiteS3Mode = New-Object System.Windows.Forms.ComboBox
+$script:cmbOffsiteS3Mode.Location      = New-Object System.Drawing.Point(122, 61)
+$script:cmbOffsiteS3Mode.Size          = New-Object System.Drawing.Size(140, 24)
+$script:cmbOffsiteS3Mode.DropDownStyle = "DropDownList"
+$script:cmbOffsiteS3Mode.FlatStyle     = "Flat"
+$script:cmbOffsiteS3Mode.BackColor     = $clrInput
+$script:cmbOffsiteS3Mode.ForeColor     = $clrText
+$script:cmbOffsiteS3Mode.Items.Add("COMPLIANCE") | Out-Null
+$script:cmbOffsiteS3Mode.Items.Add("GOVERNANCE") | Out-Null
+$script:cmbOffsiteS3Mode.SelectedIndex = 0
+$script:pnlOffsiteS3.Controls.Add($script:cmbOffsiteS3Mode)
+$script:pnlOffsiteS3.Controls.Add((New-Label "Bucket must have Object Lock enabled. Uploads use AWS Signature V4 plus x-amz-object-lock-mode and retain-until headers." 274 64 488 16 $clrMuted 7.5))
+$script:pnlOffsiteS3.Controls.Add((New-Label "Each copy is written to <Prefix>/<Vault>_Offsite_0001_<timestamp>.vhd. Retention days sets the locked retain-until date on every object." 8 92 754 16 $clrMuted 7.5))
+
+# Azure immutable blob sub-panel
+$script:pnlOffsiteAzure = New-Object System.Windows.Forms.Panel
+$script:pnlOffsiteAzure.Location  = New-Object System.Drawing.Point(4, 76)
+$script:pnlOffsiteAzure.Size      = New-Object System.Drawing.Size(770, 112)
+$script:pnlOffsiteAzure.BackColor = $clrInput
+$script:pnlOffsite.Controls.Add($script:pnlOffsiteAzure)
+$script:pnlOffsiteAzure.Controls.Add((New-Label "Container SAS URL:" 8 8 112 20))
+$script:txtOffsiteAzureUrl = New-Input "" 126 5 634 24 $true
+$script:pnlOffsiteAzure.Controls.Add($script:txtOffsiteAzureUrl)
+$script:pnlOffsiteAzure.Controls.Add((New-Label "Blob prefix:" 8 38 78 20))
+$script:txtOffsiteAzurePrefix = New-Input "securevault/" 90 35 250 24
+$script:pnlOffsiteAzure.Controls.Add($script:txtOffsiteAzurePrefix)
+$script:pnlOffsiteAzure.Controls.Add((New-Label "Requires a storage container with version-level immutability policy enabled." 356 38 400 16 $clrMuted 7.5))
+$script:pnlOffsiteAzure.Controls.Add((New-Label "Copies use Put Blob with x-ms-immutability-policy-mode: locked and x-ms-immutability-policy-until-date; Retention days sets the locked period." 8 66 754 16 $clrMuted 7.5))
+
+$script:lblOffsiteStatus = New-Label "" 12 228 766 16 $clrMuted 8
+$script:pnlOffsite.Controls.Add($script:lblOffsiteStatus)
+$btnOffsiteSave     = New-Btn "Save Settings" 12 248 110 24 $clrBorder $clrText
+$btnOffsiteValidate = New-Btn "Validate Config" 130 248 110 24 $clrBorder $clrAccent
+$btnOffsiteCopyNow  = New-Btn "Copy Locked Vault Now" 248 248 170 24 $clrBorder $clrOrange
+$script:pnlOffsite.Controls.Add($btnOffsiteSave)
+$script:pnlOffsite.Controls.Add($btnOffsiteValidate)
+$script:pnlOffsite.Controls.Add($btnOffsiteCopyNow)
+
+$btnOffsiteBrowse.Add_Click({
+    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $dlg.Description = "Select USB drive or synced folder for rotated offsite copies"
+    if ($dlg.ShowDialog() -eq "OK") { $script:txtOffsiteLocalPath.Text = $dlg.SelectedPath }
+})
+$btnOffsiteSave.Add_Click({
+    try { Save-Config } catch { }
+    try { Update-OffsiteUIState; Update-321Status } catch { }
+    Write-Log "Offsite settings saved in encrypted profile config." "OK"
+    Show-MessageBox ("Offsite settings saved in the DPAPI-encrypted profile configuration.`n`nPolicy: " + (Get-OffsiteRetentionPolicyText (Get-OffsiteOptionsFromCurrentContext)), "Offsite Settings Saved") | Out-Null
+})
+$btnOffsiteValidate.Add_Click({
+    $opts = Get-OffsiteOptionsFromCurrentContext
+    $validation = Test-OffsiteOptions $opts
+    $icon = if ($validation.Valid) { [System.Windows.Forms.MessageBoxIcon]::Information } else { [System.Windows.Forms.MessageBoxIcon]::Warning }
+    $title = if ($validation.Valid) { "Offsite Config Valid" } else { "Offsite Config Invalid" }
+    Show-MessageBox ($validation.Message + "`n`nPolicy: " + (Get-OffsiteRetentionPolicyText $opts), $title,
+        [System.Windows.Forms.MessageBoxButtons]::OK, $icon) | Out-Null
+})
+$btnOffsiteCopyNow.Add_Click({
+    if ($script:LockInProgress) { return }
+    if ($script:VaultMountLetter) {
+        Show-MessageBox ("Lock and dismount the vault before running an offsite copy.`n`nOpen vaults are never copied offsite because the VHD may be in use.", "Vault Is Open") | Out-Null
+        return
+    }
+    $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
+    if ([string]::IsNullOrWhiteSpace($vhdPath) -or -not (Test-Path -LiteralPath $vhdPath -PathType Leaf)) {
+        Show-MessageBox ("No locked vault file found. Create or configure a vault first.", "No Vault File") | Out-Null
+        return
+    }
+    $opts = Get-OffsiteOptionsFromCurrentContext
+    $validation = Test-OffsiteOptions $opts
+    if (-not $validation.Valid) {
+        Show-MessageBox ("Offsite configuration is not valid:`n`n" + $validation.Message, "Offsite Config",
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        return
+    }
+    $btnOffsiteCopyNow.Enabled = $false
+    try {
+        $script:lblStatus.Text = "Copying locked vault offsite..."
+        [System.Windows.Forms.Application]::DoEvents()
+        $res = Invoke-OffsiteCopy -VhdPath $vhdPath -Options $opts
+        try { Update-OffsiteUIState; Update-321Status } catch { }
+        if ($res.Skipped) {
+            Write-Log $res.Message "INFO"
+            Show-MessageBox $res.Message "Offsite Copy" | Out-Null
+        } elseif ($res.Success) {
+            Write-Log ("Offsite copy complete: " + $res.Message) "OK"
+            Show-MessageBox ("Offsite copy complete.`n`n" + $res.Message, "Offsite Copy") | Out-Null
+        } else {
+            Write-Log ("Offsite copy failed: " + $res.Message) "WARN"
+            Show-MessageBox ("Offsite copy failed:`n`n" + $res.Message, "Offsite Copy Failed",
+                [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+    } catch {
+        Write-Log "Offsite copy error: $_" "ERR"
+        Show-MessageBox ("Offsite copy error:`n`n" + $_.Exception.Message, "Offsite Copy Error",
+            [System.Windows.Forms.MessageBoxButtons]::OK, [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } finally {
+        $btnOffsiteCopyNow.Enabled = $true
+        $script:lblStatus.Text = "Ready"
+    }
+})
+
+$script:cmbOffsiteProvider.Add_SelectedIndexChanged({ Update-OffsiteUiFromEvent })
+$script:numOffsiteRetentionDays.Add_ValueChanged({ Update-OffsiteUiFromEvent })
+$script:numOffsiteKeepCopies.Add_ValueChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteLocalPath.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteS3Endpoint.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteS3Region.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteS3Bucket.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteS3Prefix.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteS3AccessKey.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteS3SecretKey.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:cmbOffsiteS3Mode.Add_SelectedIndexChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteAzureUrl.Add_TextChanged({ Update-OffsiteUiFromEvent })
+$script:txtOffsiteAzurePrefix.Add_TextChanged({ Update-OffsiteUiFromEvent })
+Update-OffsiteUIState
+
 # ─── Section 5: Scheduled Auto-Backup (multi-schedule) ───────────────────────
 $pnlSched = New-Object System.Windows.Forms.Panel
-$pnlSched.Location  = New-Object System.Drawing.Point(10, 1178)
+$pnlSched.Location  = New-Object System.Drawing.Point(10, 1468)
 $pnlSched.Size      = New-Object System.Drawing.Size(790, 220)
 $pnlSched.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlSched)
@@ -8328,7 +10538,7 @@ $btnRefreshSched.Add_Click({ Update-ScheduleList })
 
 # ─── Section 6: Pre/Post Scripts ─────────────────────────────────────────────
 $pnlScripts = New-Object System.Windows.Forms.Panel
-$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1408)
+$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1698)
 $pnlScripts.Size      = New-Object System.Drawing.Size(790, 80)
 $pnlScripts.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlScripts)
@@ -8351,17 +10561,19 @@ $btnBrowsePost.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.
 
 # ─── Section 7: 3-2-1 Backup Status ──────────────────────────────────────────
 $pnl321 = New-Object System.Windows.Forms.Panel
-$pnl321.Location  = New-Object System.Drawing.Point(10, 1498)
-$pnl321.Size      = New-Object System.Drawing.Size(790, 90)
+$pnl321.Location  = New-Object System.Drawing.Point(10, 1788)
+$pnl321.Size      = New-Object System.Drawing.Size(790, 110)
 $pnl321.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnl321)
 $pnl321.Controls.Add((New-Label "⑦ 3-2-1 BACKUP STATUS" 12 8 400 22 $clrAccent 10 Bold))
 $script:lbl321_1 = New-Label "" 12 32 760 18 $clrGreen 8.5
 $script:lbl321_2 = New-Label "" 12 52 760 18 $clrMuted 8.5
 $script:lbl321_3 = New-Label "" 12 70 760 18 $clrOrange 8.5
+$script:lbl321_4 = New-Label "" 12 88 760 16 $clrMuted 7.5
 $pnl321.Controls.Add($script:lbl321_1)
 $pnl321.Controls.Add($script:lbl321_2)
 $pnl321.Controls.Add($script:lbl321_3)
+$pnl321.Controls.Add($script:lbl321_4)
 
 function Update-321Status {
     # Guard: controls may not exist yet if called during early GUI construction
@@ -8374,13 +10586,26 @@ function Update-321Status {
         $script:lbl321_2.Text      = "Copy 2 — Secondary copy  |  $(if($sec){"$sec"}else{'NOT CONFIGURED — add a USB/NAS path in Section ④'})"
         $script:lbl321_2.ForeColor = if ($sec) { $clrGreen } else { $clrAccent2 }
         $script:lbl321_3.Text      = "Copy 3 — Offsite/offline  |  Store this vault on a USB kept UNPLUGGED when not backing up (manual)"
+        try {
+            $offSummary = Get-OffsiteStatusSummary -Options (Get-OffsiteOptionsFromCurrentContext)
+            $script:lbl321_3.Text = $offSummary.PanelText
+            if ($offSummary.Level -eq 'ok') { $script:lbl321_3.ForeColor = $clrGreen }
+            elseif ($offSummary.Level -eq 'error') { $script:lbl321_3.ForeColor = $clrAccent2 }
+            else { $script:lbl321_3.ForeColor = $clrOrange }
+            if ($script:lbl321_4) {
+                $script:lbl321_4.Text = $offSummary.DetailText
+                if ($offSummary.Level -eq 'ok') { $script:lbl321_4.ForeColor = $clrMuted }
+                elseif ($offSummary.Level -eq 'error') { $script:lbl321_4.ForeColor = $clrAccent2 }
+                else { $script:lbl321_4.ForeColor = $clrOrange }
+            }
+        } catch { }
     } catch { }
 }
 $script:txtSecondary.Add_TextChanged({ Update-321Status })
 
 # ─── Section 8: Action Buttons ────────────────────────────────────────────────
 $pnlActions = New-Object System.Windows.Forms.Panel
-$pnlActions.Location  = New-Object System.Drawing.Point(10, 1598)
+$pnlActions.Location  = New-Object System.Drawing.Point(10, 1908)
 $pnlActions.Size      = New-Object System.Drawing.Size(790, 50)
 $pnlActions.BackColor = $clrBg
 $scrollPanel.Controls.Add($pnlActions)
@@ -8413,12 +10638,12 @@ $pnlActions.Controls.Add($btnDrill)
 $pnlActions.Controls.Add($btnRepair)
 
 # ─── Section 9: Progress Bar ──────────────────────────────────────────────────
-$script:lblProgress = New-Label "Backing up..." 10 1686 400 18 $clrAccent 8
+$script:lblProgress = New-Label "Backing up..." 10 1996 400 18 $clrAccent 8
 $script:lblProgress.Visible = $false
 $scrollPanel.Controls.Add($script:lblProgress)
 
 $script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
-$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 1708)
+$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 2018)
 $script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 16)
 $script:ProgressBar.Style     = "Continuous"
 $script:ProgressBar.ForeColor = $clrAccent
@@ -8427,10 +10652,10 @@ $script:ProgressBar.Visible   = $false
 $scrollPanel.Controls.Add($script:ProgressBar)
 
 # ─── Section 10: Activity Log ─────────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 1736 200 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 2046 200 18 $clrMuted 8 Bold))
 
 $script:LogBox = New-Object System.Windows.Forms.RichTextBox
-$script:LogBox.Location    = New-Object System.Drawing.Point(10, 1756)
+$script:LogBox.Location    = New-Object System.Drawing.Point(10, 2066)
 $script:LogBox.Size        = New-Object System.Drawing.Size(786, 110)
 $script:LogBox.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
 $script:LogBox.ForeColor   = $clrAccent
@@ -8441,10 +10666,10 @@ $script:LogBox.ScrollBars  = "Vertical"
 $scrollPanel.Controls.Add($script:LogBox)
 
 # ─── Section 11: Backup History ───────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 1878 400 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 2188 400 18 $clrMuted 8 Bold))
 
 $script:lvHistory = New-Object System.Windows.Forms.ListView
-$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 1898)
+$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 2208)
 $script:lvHistory.Size          = New-Object System.Drawing.Size(786, 160)
 $script:lvHistory.BackColor     = $clrInput
 $script:lvHistory.ForeColor     = $clrText
@@ -8513,7 +10738,7 @@ $statusBar.Items.Add($lblStatusDev) | Out-Null
 $form.Controls.Add($statusBar)
 
 # Subtle card outlines for a cleaner, structured layout
-foreach ($cardPanel in @($pnlVault, $pnlEnc, $pnlSrc, $pnlProtect, $pnlSched, $pnlScripts, $pnl321)) {
+foreach ($cardPanel in @($pnlVault, $pnlEnc, $pnlSrc, $pnlProtect, $pnlOffsite, $pnlSched, $pnlScripts, $pnl321)) {
     Add-CardBorder $cardPanel
 }
 
@@ -8634,6 +10859,15 @@ $btnCreate.Add_Click({
             Enable-CFA -VaultFolder $vaultDir
         }
 
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try {
+                $createAuditResult = if ($encryptionFailed) { "WARN" } else { "OK" }
+                $encLabel = if ($script:chkEncrypt.Checked) { if ($encryptionFailed) { "BitLocker FAILED" } else { "BitLocker enabled" } } else { "encryption not requested" }
+                Write-AuditEvent -Event "Create" -Result $createAuditResult `
+                    -Details "Vault created: $vhdPath (${sizeMB} MB, drive ${letter}:, label '$label', $encLabel)" | Out-Null
+            } catch { }
+        }
+
         Save-Config   # remember this vault for next session
         Update-PasswordAgeStatus
         Start-AutoLockTimer
@@ -8657,6 +10891,9 @@ $btnCreate.Add_Click({
     }
     catch {
         Write-Log "ERROR: $_" "ERR"
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Create" -Result "FAIL" -Details "Vault creation failed for ${vhdPath}: $($_.Exception.Message)" | Out-Null } catch { }
+        }
         $script:lblStatus.Text      = "Vault creation failed — see log"
         $script:lblStatus.ForeColor = $clrAccent2
         Show-MessageBox ("Error creating vault:`n$_", "Error") | Out-Null
@@ -8880,13 +11117,17 @@ $btnLock.Add_Click({
     try {
         $driveLetter = if ($script:VaultMountLetter) { $script:VaultMountLetter } else { $script:cmbLetter.SelectedItem.ToString() }
         $secPath     = $script:txtSecondary.Text.Trim()
+        $offsiteOpts = $null
+        try { $offsiteOpts = Get-OffsiteOptionsFromCurrentContext } catch { $offsiteOpts = $null }
 
         $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $driveLetter `
                     -ApplyReadOnly ([bool]$script:chkReadOnly.Checked) `
                     -ApplyVSS ([bool]$script:chkVSS.Checked) `
                     -SecondaryPath $secPath `
-                    -ApplyWorm ([bool]$script:chkWorm.Checked)
+                    -ApplyWorm ([bool]$script:chkWorm.Checked) `
+                    -OffsiteOptions $offsiteOpts
 
+        try { Update-OffsiteUiFromEvent } catch { }
         $warnings = @($lockRes.Warnings)
         if ($warnings.Count -gt 0) {
             $script:lblStatus.Text      = "Vault LOCKED and OFFLINE — warnings reported (see log)"
@@ -9610,11 +11851,14 @@ if ($AutoBackup) {
             Write-Log "Integrity failed — keeping existing secondary copy unchanged for repair." "WARN"
             $secondaryToUpdate = ""
         }
+        $offsiteToUpdate = $null
+        if (-not $verifyFailed) { $offsiteToUpdate = Get-OffsiteOptionsFromSettings $cfg }
         $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter `
                     -ApplyReadOnly ([bool]$cfg.ChkReadOnly) `
                     -ApplyVSS ([bool]$cfg.ChkVSS) `
                     -SecondaryPath $secondaryToUpdate `
-                    -ApplyWorm ([bool]$cfg.ChkWorm)
+                    -ApplyWorm ([bool]$cfg.ChkWorm) `
+                    -OffsiteOptions $offsiteToUpdate
         $lockWarnings = @($lockRes.Warnings)
         foreach ($lw in $lockWarnings) { Write-Log "PROTECTION WARNING: $lw" "WARN" }
 
@@ -9753,12 +11997,15 @@ $form.Add_FormClosing({
     if ($r -eq [System.Windows.Forms.DialogResult]::Yes) {
         $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { $script:txtVhdPath.Text.Trim() }
         $secPath = $script:txtSecondary.Text.Trim()
+        $offsiteOpts = $null
+        try { $offsiteOpts = Get-OffsiteOptionsFromCurrentContext } catch { $offsiteOpts = $null }
         try {
             $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $script:VaultMountLetter `
                         -ApplyReadOnly ([bool]$script:chkReadOnly.Checked) `
                         -ApplyVSS ([bool]$script:chkVSS.Checked) `
                         -SecondaryPath $secPath `
-                        -ApplyWorm ([bool]$script:chkWorm.Checked)
+                        -ApplyWorm ([bool]$script:chkWorm.Checked) `
+                        -OffsiteOptions $offsiteOpts
             foreach ($w in @($lockRes.Warnings)) { Write-Log "Auto-lock on close warning: $w" "WARN" }
             Write-Log "Vault auto-locked on program close." "OK"
         } catch {

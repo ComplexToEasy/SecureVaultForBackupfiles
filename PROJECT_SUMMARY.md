@@ -3,7 +3,7 @@
 **Brand:** Complex To Easy  
 **Developer:** Aarif Rashid
 
-_Last updated: 2026-12-29 (multiple vaults per profile, stronger authentication, password-change hardening)_
+_Last updated: 2026-12-30 (immutable offsite copies, built-in README user guide, in-place BitLocker password change fix, multiple vaults per profile, stronger authentication)_
 
 ## What it is
 
@@ -16,7 +16,7 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~451 KB, ~8,520 lines, parses clean)
+├── SecureVaultBackup.ps1          # Main application (~555 KB, ~11,372 lines, parses clean)
 ├── Launch_SecureVault.bat         # Launcher — elevates to Admin, starts the GUI (branded banner)
 ├── README.md                      # End-user guide
 ├── SecureVault_Documentation.docx # Generated reference document
@@ -52,8 +52,10 @@ D:\Projects\SecureVaultForBackupfiles\
    fresh source baseline (`Save-SourceBaseline`).
 3. **Lock vault** — shared `Lock-VaultVHD` sequence: applies/re-arms WORM deny-delete
    while still mounted, locks BitLocker, verifies VHD detach (throws if still attached),
-   verifies read-only, then VSS/secondary copy. UI, FormClosing and AutoBackup all use
-   this helper and surface any layer warnings honestly.
+   verifies read-only, then VSS/secondary copy and the optional immutable offsite copy.
+   UI, FormClosing, auto-lock and AutoBackup all use this helper and surface any layer
+   warnings honestly (offsite failures become lock warnings and are returned in
+   `OffsiteResult`).
 4. **Restore 2.0** — restore dialog with search, text/image preview, restore-point
    compare tab, conflict policies (Ask/Overwrite/Skip/KeepBoth), original-path metadata
    restore, relative-path folder restore and optional post-restore SHA-256 verification.
@@ -61,10 +63,12 @@ D:\Projects\SecureVaultForBackupfiles\
    history, guided restore drill, and one-click `.vhd` repair from secondary copy or VSS
    snapshot (preserving the damaged file as `*.damaged_<timestamp>`). Optional
    `VerifyAfterBackup` runs the scrub after scheduled auto-backup.
-6. **Change password** — strengthens the confirmation/validation flow, verifies the new
-   BitLocker password protector before removing old protectors, optionally updates the
-   DPAPI-saved password (reporting failures), and records `PasswordChangedAt` for
-   rotation reminders.
+6. **Change password** — validates the new password and confirmation in the dialog,
+   updates the existing BitLocker `Password` protector in place through
+   `Win32_EncryptableVolume.ChangePassphrase` (BitLocker allows only one `Password`
+   protector; adding a second fails with `0x80310031`), confirms the returned protector
+   id, optionally updates the DPAPI-saved password (reporting failures), and records
+   `PasswordChangedAt` for rotation reminders.
 7. **Multiple vaults per profile (ADV-04)** — each profile holds a vault list (`Vaults`)
    with stable ids, names, paths, mount letters and complete per-vault settings; the
    header **Vault** selector supports add/rename/remove, storage (history, hash, saved
@@ -82,6 +86,20 @@ D:\Projects\SecureVaultForBackupfiles\
    and raises history/Event Log/webhook/balloon alerts plus an optional Defender quick
    scan. Active backups pause at checkpoints; AutoBackup applies the same checkpoints
    and exits with code 5 after locking the vault.
+10. **Built-in User Guide (README reader)** — the header **User Guide** button opens a
+    dark, resizable, read-only reader for `README.md` with markdown headings, bullets,
+    tables, quotes and inline formatting rendered, a **Jump to section** list, **Find /
+    Find Next** (Enter or F3, wrap-around), **Top** and **Open in Notepad**. A missing
+    README shows a clear message instead of an empty window.
+11. **Immutable offsite copies (ADV-06)** - the **Immutable Offsite Copies** panel
+    configures a per-vault offsite provider: rotated USB/folder copies with copy
+    numbering, S3-compatible Object Lock uploads (SigV4 + `x-amz-object-lock-*`) or
+    Azure immutable blob Put Blob (`x-ms-immutability-policy-*`), with retention
+    days/keep-last policy and offline status JSON. Locked vaults are copied offsite
+    by `Lock-VaultVHD` (LOCK VAULT, auto-lock, FormClosing, scheduled auto-backup;
+    auto-backup skips the offsite copy when post-backup verification fails), or on
+    demand via **Copy Locked Vault Now**. Offsite status/policy/target appear in the
+    offsite panel, 3-2-1 status panel and HTML report.
 
 ### Feature areas (from functions in the script)
 
@@ -89,7 +107,7 @@ D:\Projects\SecureVaultForBackupfiles\
 |---|---|
 | Vault lifecycle | `Invoke-DiskpartScript`, `Test-VaultDiskAttached`, `Test-DriveLetterInUse`, `Test-VaultVolumeAssigned`, `Wait-VaultDrivePath`, `New-VaultVHD`, `Mount-VaultVHD`, `Dismount-VaultVHD`, `Lock-VaultVHD`, `Test-VaultDiskSpace`, `Test-VaultSpace`, `Get-VaultSizeSuggestion` |
 | Encryption | `Enable-VaultBitLocker`, `Unlock-VaultBitLocker`, `Export-RecoveryKey`, `Change-VaultPassword`, `Test-PasswordStrength` |
-| Stronger auth (ADV-05) | `Test-VaultRecoveryKey`, `Wait-WinRtOperation`, `Test-WindowsHelloSupport`, `Request-WindowsHelloVerification`, `Test-VaultWindowsHelloConfigured`, `Invoke-ManageBde`, `Get-VaultCertificateKind`, `Get-VaultSmartcardCertificates`, `Get-VaultSmartcardProtectors`, `Add-VaultSmartcardProtector`, `Remove-VaultSmartcardProtector`, `Update-SmartcardProtectorList`, `Update-SmartcardCertificateList`, `Show-SmartcardDialog`, `Get-PasswordAgeInfo`, `Set-VaultPasswordChangedAt`, `Update-PasswordAgeStatus`, `Show-PasswordRotationReminder`, `Get-VaultAutoLockMinutes`, `Start-AutoLockTimer`, `Stop-AutoLockTimer`, `Invoke-VaultAutoLock` |
+| Stronger auth (ADV-05) | `Invoke-BitLockerPasswordChange`, `Test-VaultRecoveryKey`, `Wait-WinRtOperation`, `Test-WindowsHelloSupport`, `Request-WindowsHelloVerification`, `Test-VaultWindowsHelloConfigured`, `Invoke-ManageBde`, `Get-VaultCertificateKind`, `Get-VaultSmartcardCertificates`, `Get-VaultSmartcardProtectors`, `Add-VaultSmartcardProtector`, `Remove-VaultSmartcardProtector`, `Update-SmartcardProtectorList`, `Update-SmartcardCertificateList`, `Show-SmartcardDialog`, `Get-PasswordAgeInfo`, `Set-VaultPasswordChangedAt`, `Update-PasswordAgeStatus`, `Show-PasswordRotationReminder`, `Get-VaultAutoLockMinutes`, `Start-AutoLockTimer`, `Stop-AutoLockTimer`, `Invoke-VaultAutoLock` |
 | Multiple vaults (ADV-04) | `Get-DefaultVaultSettings`, `Get-VaultSettingsFromUI`, `ConvertTo-VaultEntryHashtable`, `Get-NormalizedVaultList`, `Find-VaultEntry`, `Get-VaultEntryField`, `Get-SelectedVaultEntry`, `Sync-CurrentVaultEntry`, `Apply-VaultSettingsToUI`, `Update-VaultSelector`, `Add-ProfileVaultEntry`, `Rename-ProfileVault`, `Remove-ProfileVault`, `Update-VaultStoragePaths`, `ConvertTo-ScopedVaultStorage` |
 | Backup engine | `Start-VaultBackup`, `Add-BackupHistory`, `Get-BackupHistory`, `New-BackupReport`; writes `_backup_sources.json` and appends to the manifest chain |
 | Restore 2.0 | `Show-RestoreDialog`, `Get-BackupSourceName`, `Get-BackupSourceMap`, `Resolve-OriginalRestorePath`, `Get-NonConflictingPath`, `Test-RestoredFile`, `Get-BackupFiles`, `Test-IsVaultMetadataName`, `Get-BackupPointManifest`, `Compare-BackupPoints` |
@@ -98,14 +116,16 @@ D:\Projects\SecureVaultForBackupfiles\
 | Defense layers | `Set-VaultReadOnly`, `Grant-CFAHostAccess`, `Enable-ShadowCopy`, `Enable-CFA` (Controlled Folder Access), `Test-WormDenyAce`, `Set-WormMode`, `Set-VaultWormProtection`, `Copy-VaultToSecondary` |
 | Integrity / canary | `Save-VhdHash`, `Test-VhdHash`, `Test-BackupAnomaly`, `Test-VaultHealth`, `Protect-CanaryFiles`, `Test-CanaryFiles`, `Get-SourceBaselinePath`, `Get-SourceStateMap`, `Save-SourceBaseline`, `Test-SourceChangeAnomaly` |
 | Ransomware monitor (ADV-03) | `Initialize-MonitorEventType` (C# `FileSystemWatcher` event buffer), `Start-RansomwareMonitor`, `Restart-RansomwareMonitor`, `Stop-RansomwareMonitor`, `Invoke-RansomwareMonitorTick`, `Test-MonitorBurstAnomaly`, `Find-UnauthorizedVaultProcesses`, `Start-DefenderQuickScan`, `Invoke-RansomwareAlert`, `Test-MonitorBackupPausePoint`, `Update-RansomwareMonitorOptions`, `Update-MonitorStatusLabel`; watches canaries continuously, detects mass file change/rename/delete bursts (default 20 distinct files / 10 s, excludes honored), optional allowed-process policy while vault is open and optional Defender quick scan, records `ALERT` history entries, pauses active backups (AutoBackup exit code 5) |
+| Offsite immutable copies (ADV-06) | `Get-OffsiteOptionsFromSettings`, `Test-OffsiteOptions`, `Get-OffsiteRetentionPolicyText`, `Get-OffsiteStatusPath`, `Get-OffsiteStatus`, `Update-OffsiteStatus`, `Get-OffsiteStatusSummary`, `Get-OffsiteLocalCopies`, `Copy-VaultToOffsiteFolder`, `Get-OffsiteS3SignatureHeaders` (AWS SigV4), `Invoke-OffsiteHttpPut`, `Invoke-OffsiteS3Upload` (Object Lock), `Invoke-OffsiteAzureUpload` (immutable blob), `Invoke-OffsiteCopy`, `Get-OffsiteConfigFieldsFromUI`, `Update-OffsiteUIState`, `Update-OffsiteUIFromEvent`; S3/Azure uploads stream from the locked `.vhd` with secret/SAS data kept out of logs, status and displayed targets |
 | Automation | `Register-BackupTask`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
 | Alerts / notifications | `Write-EventNotification`, `Show-BalloonTip`, `Send-WebhookAlert`, `Send-EmailAlert`, tray icon |
-| UI | WinForms GUI with dashboard, 3-2-1 status panel, schedule list, history list, settings, log |
-| Config / secrets | Config + history + hash + profiles stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false) and `AutoLockMinutes` (default 0=off) |
+| UI | WinForms GUI with dashboard, offsite copies panel, 3-2-1 status panel (including offsite provider/status/policy), schedule list, history list, settings, log |
+| Built-in user guide | `Show-ReadmeDialog`, `ConvertFrom-ReadmeMarkdown`, `Add-ReadmeBlocks`; header **User Guide** button reads `README.md` next to the script and renders headings/bullets/tables/quotes/inline formatting with section jump, find, top and Notepad |
+| Config / secrets | Config + history + hash + profiles + offsite status stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false), `AutoLockMinutes` (default 0=off) and offsite settings (`OffsiteProvider` default Off, `OffsiteRetentionDays` default 30, `OffsiteKeepCopies` default 5, Folder/S3/Azure endpoint/target fields, S3 access/secret keys and Object Lock mode, Azure SAS URL); S3 secret key and Azure SAS query are never written to status/log/report output |
 
 ### Stored data locations (`%APPDATA%\SecureVaultTool\`)
 
-- `config.json` — Default profile settings (DPAPI-encrypted): `Vaults` array (per-vault name, id, path, mount letter, sources, excludes, protection layers, monitor and authentication settings), `SelectedVault`/`SelectedVaultId`, top-level selected-vault fields, and monitor/authentication fields (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`, `PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`)
+- `config.json` — Default profile settings (DPAPI-encrypted): `Vaults` array (per-vault name, id, path, mount letter, sources, excludes, protection layers, monitor and authentication settings), `SelectedVault`/`SelectedVaultId`, top-level selected-vault fields, and monitor/authentication fields (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`, `PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`)
 - `config_<profile>.json` — settings for each named profile, same vault-list format (DPAPI-encrypted); legacy single-vault and older configs load with safe defaults
 - `vaultpwd.dat` / `vaultpwd_<profile>.dat` — optional DPAPI-protected saved vault password for the primary vault per profile
 - `vaultpwd_<profile>_<vaultId>.dat` — saved password for non-primary vaults (or `vaultpwd_<vaultId>.dat` for Default)
@@ -113,6 +133,7 @@ D:\Projects\SecureVaultForBackupfiles\
 - `vault_hash.dat` / `vault_hash_<profile>.dat` and `vault_hash_<profile>_<vaultId>.dat` — per-vault `.vhd` integrity baselines
 - `source_baseline.json` / `source_baseline_<profile>.json` and `source_baseline_<profile>_<vaultId>.json` — per-vault pre-open source change-detection baselines (size + LastWriteTimeUtc per non-excluded file)
 - `profiles.json` — named profile list and last active profile
+- `offsite_status.json` / `offsite_status_<profile>.json` / `offsite_status_<profile>_<vaultId>.json` — per-vault offsite status (next/last copy number, last success/error, target/object name, retain-until, copy history; newline-delimited JSON written atomically; Azure SAS query strings stripped)
 - Scheduled tasks: `SecureVaultAutoBackup_<n>` — each task stores its profile in the description and passes `-AutoBackup -ProfileName "<profile>"` so it loads that profile's config and saved password
 
 Vault-internal metadata (excluded from manifests, scans and restore trees):
@@ -139,8 +160,11 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   vault-status line, profile and vault selectors and admin-status indicator; scrollable
   card-based content area with 1 px outlines around each numbered section (①–⑦);
   the Protection Layers panel includes the Stronger Authentication block (rotation days,
-  password age, Windows Hello, auto-lock, Verify Recovery Key, Smartcard / YubiKey) and
-  lower sections are shifted to keep progress/log/history non-overlapping; two-row
+  password age, Windows Hello, auto-lock, Verify Recovery Key, Smartcard / YubiKey); the
+  Immutable Offsite Copies panel below it adds provider selection, retention days/keep
+  last, provider-specific fields, status line and Save/Validate/Copy Now buttons; the
+  3-2-1 panel adds an offsite policy detail line; lower sections are shifted to keep
+  progress/log/history non-overlapping; two-row
   action bar (including Verify Vault, Restore Drill and Repair Vault); activity
   log; 25-run backup history; status bar with brand and developer credit. The restore
   dialog (1086×680) has restore-point selector, search box with match counts, tree,
@@ -162,8 +186,8 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   UTF-8 BOM so Windows PowerShell 5.1 reads its Unicode text correctly.
 - `README.md` has been rewritten to cover both the basic workflow and the advanced
   features (scheduling, WORM mode, canary files, continuous ransomware monitoring,
-  webhook alerts, 3-2-1 tracking, pre/post scripts, profiles, integrity checks,
-  exclude rules).
+  webhook alerts, immutable offsite copies, 3-2-1 tracking, pre/post scripts, profiles,
+  integrity checks, exclude rules).
 - Exclude rules are source-relative: bare names/wildcards match any file or folder at
   any depth; rules containing `\` target a path under each source root. Adding or
   changing a rule cleans stale matching items from `Backup_Current` on the next backup.
@@ -248,11 +272,20 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   skip the offline VHD hash check when the disk is already attached, and AutoBackup
   waits after unlocking and verifies the drive is accessible before copying; the
   auto-backup error path still detaches an attached/locked vault.
-- Password-change hardening (2026-12-29): `Change-VaultPassword` validates inside the
-  dialog, uses case-sensitive confirmation, verifies the new BitLocker password
-  protector before removing old protectors, reports DPAPI saved-password update
-  failures, uses dialogs/logging, and `Save-VaultPassword` now returns `$true/$false`.
-  README password requirement corrected to 12+ chars with complexity.
+- Password-change hardening & in-place fix (2026-12-30): `Change-VaultPassword`
+  validates inside the dialog, uses case-sensitive confirmation, and delegates to
+  `Invoke-BitLockerPasswordChange`. Because BitLocker allows only one `Password`
+  protector per volume (adding a second fails with `0x80310031`), the helper calls
+  `Win32_EncryptableVolume.ChangePassphrase` on the existing protector using its
+  `VolumeKeyProtectorID`, confirms the returned `NewProtectorID` through
+  `Get-BitLockerVolume`, and only falls back to adding a protector when none exists.
+  It refuses inconsistent multi-password state, reports raw HRESULT hex plus Windows
+  message on failure, and never removes the only password protector. `Change-VaultPassword`
+  reports DPAPI saved-password update failures, uses dialogs/logging, and
+  `Save-VaultPassword` returns `$true/$false`; README password requirement was corrected
+  to 12+ chars with complexity. Verified 30/30 mocked checks in PowerShell 5.1 plus a
+  live temporary-VHD BitLocker test (ChangePassphrase changed the protector id, new
+  password unlocked, old password was rejected).
 - Multiple Vaults per Profile (ADV-04): each profile stores a `Vaults` list with stable
   ids (`v_<8hex>`, primary `primary`), names, paths, mount letters and full settings
   snapshots. Header **Vault** selector supports select/add/rename/remove (blocked while a
@@ -279,9 +312,44 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe);
   real BitLocker/smartcard/Windows Hello hardware paths still require live validation
   on an elevated machine with compatible hardware.
+- Built-in User Guide / README reader (2026-12-30): the header **User Guide** button
+  opens `Show-ReadmeDialog`, which loads `README.md` from the application folder with
+  `ConvertFrom-ReadmeMarkdown` and renders it through `Add-ReadmeBlocks` into a themed
+  read-only RichTextBox. The dialog supports Jump to section, Find / Find Next
+  (Enter/F3 with wrap-around), Top, and Open in Notepad, and reports a missing or
+  unreadable README clearly. Verified 54/54 checks in PowerShell 5.1 and pwsh,
+  including parser/renderer tests, a live dialog smoke test with timer-driven
+  section-jump/find assertions, and source wiring.
+- Immutable Offsite Copies (ADV-06): the **Immutable Offsite Copies** panel (Section 4,
+  per-vault settings in the DPAPI profile config) selects Disabled / Rotated USB or
+  folder / S3-compatible Object Lock / Azure immutable blob with retention days
+  (0-36500, default 30) and keep-last count (1-100, default 5). Rotated folder copies
+  are named `<Vault>_Offsite_0001_<yyyyMMdd_HHmmss>.vhd`, set read-only, keep the newest
+  N copies even under retention, and prune older copies only once they are both beyond
+  N and older than Retention days; numbering is tracked in per-vault offsite status
+  JSON and recovers from existing copy numbers if the status file is missing. S3
+  uploads compute AWS Signature V4 (`Get-OffsiteS3SignatureHeaders`, tested against
+  the AWS `get-vanilla` vector plus independent recomputation) and send
+  `x-amz-object-lock-mode` / `x-amz-object-lock-retain-until-date`; Azure uploads use
+  Put Blob with `x-ms-immutability-policy-mode: locked` /
+  `x-ms-immutability-policy-until-date` (RFC 1123) and keep SAS query strings out of
+  status, reports and displayed targets. Both cloud backends use single-request uploads
+  (about 5 GiB limit per copy; use rotated folder copies for larger vaults).
+  `Lock-VaultVHD` takes optional
+  `-OffsiteOptions`/`-OffsiteStatusPath`, runs `Invoke-OffsiteCopy` after the lock,
+  turns failures into lock warnings, and returns `OffsiteResult`; LOCK VAULT,
+  `Invoke-VaultAutoLock`, FormClosing and auto-backup pass config/UI options
+  (auto-backup skips offsite when post-backup verification failed). Status, policy and
+  target appear in the offsite panel, `Update-321Status` (Copy 3 + policy line) and
+  `New-BackupReport` (Offsite Immutable Copy/Provider/Policy/Target rows). ADV-06
+  harness: 239/239 checks in PowerShell 5.1 and pwsh, including real local HTTP uploads
+  for S3/Azure success and error paths, folder numbering/read-only/retention, lock-flow
+  integration and UI/report/3-2-1 assertions; live S3-compatible/Azure credentials still
+  need validation by the user.
 - README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
   `SecureVault_Documentation.docx` describe the current lock/create, restore,
-  integrity, continuous-monitoring, multiple-vault and stronger-authentication behavior.
+  integrity, continuous-monitoring, multiple-vault, stronger-authentication,
+  immutable-offsite-copy and built-in user-guide behavior.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and

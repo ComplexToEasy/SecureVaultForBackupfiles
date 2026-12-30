@@ -6,10 +6,10 @@
 
 ## Current Position
 
-- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile and `ADV-05` Stronger Authentication complete (updated 2026-12-29).
-- **Roadmap progress:** 5 of 12 enhancements complete (`ADV-01` through `ADV-05`).
-- **Latest test baseline:** parse 0 errors; ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change hardening success/add-failure/removal-failure flows passed; ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real BitLocker/smartcard/Windows Hello hardware paths still need live validation on an elevated machine with compatible hardware.
-- **Recommended next:** `ADV-06` Immutable Offsite Copies, then `ADV-07` Tamper-Evident Audit Log.
+- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile, `ADV-05` Stronger Authentication and `ADV-06` Immutable Offsite Copies complete (updated 2026-12-30).
+- **Roadmap progress:** 6 of 12 enhancements complete (`ADV-01` through `ADV-06`).
+- **Latest test baseline:** parse 0 errors; ADV-06 immutable offsite copies 239/239 in PowerShell 5.1 and pwsh (validation, AWS SigV4 known vector and independent signature recomputation, local HTTP S3 Object Lock and Azure immutable blob uploads with header/error checks, rotated folder copies with numbering/read-only/retention, status JSON persistence, lock-flow integration, UI/config extraction, 3-2-1 panel, HTML report and source wiring); built-in README reader 54/54 in PowerShell 5.1 and pwsh (parser/renderer tests plus live dialog smoke test); ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change in-place fix 30/30 mocked in PowerShell 5.1 plus live temporary-VHD BitLocker test (ChangePassphrase changed protector id, new password unlocked, old password rejected); ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real cloud endpoint credentials (S3-compatible Object Lock / Azure immutable container) and BitLocker/smartcard/Windows Hello hardware paths still need live validation against the user's own accounts and on an elevated machine with compatible hardware.
+- **Recommended next:** `ADV-07` Tamper-Evident Audit Log.
 
 ### Status Legend
 
@@ -95,23 +95,47 @@
 **Verification (2026-12-29):** ADV-05 harness 42/42 under PowerShell 5.1 and pwsh;
 mocked BitLocker recovery-key and smartcard protector add/remove/refusal paths; password
 age/rotation reminder; Windows Hello config/availability probe; auto-lock timer/lock
-invocation; parse 0 errors. Hardware-dependent Windows Hello, smartcard/YubiKey and
-BitLocker operations still require live validation on an elevated PC with compatible
-hardware. ADV-04 is implemented in `SecureVaultBackup.ps1` and documented in README,
-`PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated `.docx`.
+invocation; parse 0 errors. **Password-change fix (2026-12-30):**
+`Invoke-BitLockerPasswordChange` updates the existing BitLocker `Password` protector in
+place with `Win32_EncryptableVolume.ChangePassphrase` instead of adding a second
+protector (which BitLocker rejects with `0x80310031`); 30/30 mocked checks passed and a
+live temporary-VHD BitLocker test confirmed the protector id changed, unlock with the
+new password worked and the old password was rejected. Hardware-dependent Windows Hello,
+smartcard/YubiKey and other BitLocker operations still require live validation on an
+elevated PC with compatible hardware. ADV-04 is implemented in `SecureVaultBackup.ps1`
+and documented in README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
+`.docx`.
 
 ---
 
 ## Advanced Security
 
-### [ ] ADV-06 — Immutable Offsite Copies
+### [x] ADV-06 — Immutable Offsite Copies
 **Priority:** P1 · **Effort:** L · **Depends on:** secondary-copy flow
 
-- [ ] Add S3-compatible Object Lock support
-- [ ] Add Azure immutable blob support
-- [ ] Add rotated USB-copy workflow with copy numbering
-- [ ] Add retention policy for offsite copies
-- [ ] Report offsite status in 3-2-1 panel and reports
+- [x] Add S3-compatible Object Lock support
+- [x] Add Azure immutable blob support
+- [x] Add rotated USB-copy workflow with copy numbering
+- [x] Add retention policy for offsite copies
+- [x] Report offsite status in 3-2-1 panel and reports
+
+**Verification (2026-12-30):** ADV-06 harness 239/239 under PowerShell 5.1 and pwsh:
+configuration validation for Folder/S3/Azure, AWS SigV4 `get-vanilla` test vector plus
+independent signature recomputation from a captured local HTTP request, S3 Object Lock
+headers (`x-amz-object-lock-mode`, `x-amz-object-lock-retain-until-date`) and
+`GOVERNANCE`/`COMPLIANCE` selection, Azure Put Blob immutable headers
+(`x-ms-immutability-policy-mode: locked`, `x-ms-immutability-policy-until-date`,
+RFC 1123) with SAS kept out of displayed targets/status, HTTP error-message extraction
+(S3 XML / Azure JSON), rotated folder copies named
+`<Vault>_Offsite_0001_<yyyyMMdd_HHmmss>.vhd` (read-only, numbering recovered from
+files if status is lost), retention policy (newest `Keep last` always kept, older copies
+pruned only after `Retention days`), offline per-vault status JSON used by the UI,
+3-2-1 panel and HTML report, and lock wiring from LOCK VAULT, auto-lock, FormClosing and
+auto-backup (skipped when post-backup verification fails). Real S3-compatible/Azure
+endpoints require live credentials and a bucket/container with Object Lock or
+version-level immutability enabled. ADV-06 is implemented in `SecureVaultBackup.ps1`
+and documented in README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
+`.docx`.
 
 ### [ ] ADV-07 — Tamper-Evident Audit Log
 **Priority:** P1 · **Effort:** M · **Depends on:** none
