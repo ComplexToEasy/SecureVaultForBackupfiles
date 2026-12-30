@@ -1,23 +1,15 @@
 @echo off
-:: SecureVault Backup Tool - Launcher  (Complex To Easy)
-:: This batch file launches the PowerShell GUI as Administrator
+:: SecureVault Backup Tool - Least-Privilege Launcher (Complex To Easy)
+:: Default: runs the GUI as the signed-in user and routes privileged disk,
+:: BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations through
+:: SecureVault.Helper.ps1 (elevated on demand via UAC).
+:: Pass --elevated to start the whole app elevated instead.
 
-echo.
-echo  =============================================
-echo   SecureVault Backup Tool - Complex To Easy
-echo   Developed by Aarif Rashid
-echo   Launching...
-echo  =============================================
-echo.
+if /i "%~1"=="--elevated" goto elevated
 
-:: Check if already admin
-net session >nul 2>&1
-if %errorLevel% neq 0 (
-    echo  [!] Requesting Administrator privileges...
-    powershell -Command "Start-Process cmd -ArgumentList '/c cd /d ""%~dp0"" && powershell -ExecutionPolicy Bypass -File SecureVaultBackup.ps1' -Verb RunAs"
-    exit /b
-)
+start "" powershell.exe -NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "%~dp0SecureVaultBackup.ps1" -PrivilegeSeparation
+exit /b 0
 
-:: Already admin — run directly
-powershell -ExecutionPolicy Bypass -File "%~dp0SecureVaultBackup.ps1"
-pause
+:elevated
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "Start-Process powershell.exe -Verb RunAs -ArgumentList '-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"\"%~dp0SecureVaultBackup.ps1\"\"'"
+exit /b 0

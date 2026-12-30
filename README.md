@@ -124,6 +124,9 @@ vault), the lock stops with an error and the vault remains mounted.
 | **Verify Vault** | Full integrity scrub of `Backup_Current`: compares every file against the SHA-256 manifest and validates the chained manifest history |
 | **Restore Drill** | Restores up to 5 sample files to a temporary folder, verifies their SHA-256 hashes against the manifest, cleans up and records the result |
 | **Repair Vault** | Replaces a damaged offline `.vhd` from the secondary copy or a VSS snapshot, preserving the damaged file as `*.damaged_<timestamp>` |
+| **Verify Audit Log** | Recomputes the SHA-256 hash chain and head anchor of the selected vault's audit log and reports valid/empty/TAMPERED with details |
+| **Export Audit Log** | Saves the audit log as CSV, JSON (with embedded verification result) or JSON Lines through a Save dialog |
+| **Refresh (Protection Health)** | Recomputes the top Protection Health panel: live vault/encryption state, timeline, flags and every layer's status and exact failure reason |
 | **Change Password** | Changes the vault password in place via BitLocker `ChangePassphrase` (Windows allows only one `Password` protector per volume), with strength meter, confirmation of the new protector id, optional update of the saved password, and resets the password age |
 | **Verify Recovery Key** | Checks that the open vault has a readable `RecoveryPassword` protector with a valid 48-digit recovery key; offers to add one if missing (Protection Layers) |
 | **Smartcard / YubiKey...** | Opens the certificate protector dialog to add or remove a BitLocker `PublicKey` (PIV smartcard / YubiKey) protector while the vault is open |
@@ -205,6 +208,8 @@ Additional options:
 - **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of file hashes changed.
 - **Network isolation warning** — alerts you if a network connection is active when opening the vault.
 - **3-2-1 status panel** — tracks whether you have 3 copies, on 2 media, with 1 off-site/secondary.
+- **Tamper-evident audit log (ADV-07)** - append-only JSONL log with a SHA-256 hash chain and head anchor recording create, open, backup, lock, restore, alert and verify events (see **Tamper-Evident Audit Log (ADV-07)** below).
+- **Protection health dashboard (ADV-08)** - live vault/encryption state, last backup/verification/restore drill, per-layer status with exact failure reasons, stale-backup/missing-recovery-key/failed-schedule flags, and tray tooltip/menu quick actions (see **Protection Health Dashboard (ADV-08)** below).
 
 ---
 
@@ -248,6 +253,119 @@ uploads. S3 PutObject and Azure Put Blob use a single upload request, so cloud c
 are limited to about 5 GiB per copy (use the rotated folder backend for larger vaults).
 Test with **Validate Config** and **Copy Locked Vault Now** before relying on it in an
 emergency.
+
+---
+
+## Tamper-Evident Audit Log (ADV-07)
+
+The **⑧ Tamper-Evident Audit Log** panel (Section 8, below the 3-2-1 panel) keeps an
+append-only JSON Lines log of security-relevant actions per profile and vault. The
+status line shows the verification result and entry count, the last event with its
+details, and event counts; hover it for the full verification message and file paths.
+Use **Verify Audit Log** to re-check the chain and **Export Audit Log** to save a copy.
+
+**Recorded events:** `Create`, `Open`, `Backup`, `Lock`, `Restore`, `Alert`, `Verify`
+and `Repair` (restore/vault repair), plus failure and abort variants (`OK`, `WARN`,
+`FAIL`, `ABORT`, `ALERT`). Both GUI actions and scheduled auto-backup runs record
+events: pre-open canary/source-change/hash-mismatch abort alerts, monitor pauses,
+unlock failures, insufficient vault space, no-source warnings, lock failures and
+unexpected errors. Auto-backup events use the profile/vault the task was pinned to.
+
+**Entry format and tamper detection:** each line is a compressed JSON object with
+`Seq`, `Timestamp` (UTC ISO-8601), `Event`, `Result`, `Profile`, `VaultId`,
+`VaultName`, `Actor`, `Machine`, `Details`, `PrevHash` and `Hash`. The first entry
+links to `GENESIS`; each later entry's `PrevHash` equals the previous entry's `Hash`,
+and `Hash` is the SHA-256 of the canonical fields (sequence, timestamp, event, result,
+profile, vault id/name, actor, machine, details, previous hash). A sidecar head anchor
+(`audit_log*.head.json`) stores the latest count, sequence, hash and timestamp. This
+detects edited entries (with or without a recomputed entry hash), reordered entries,
+deleted/inserted middle entries, deleted/truncated tail entries, a missing log file, a
+missing/corrupt head anchor, malformed JSON and empty logs. **New audit writes are
+refused while an existing log or head anchor fails verification**, so a deleted tail
+cannot be masked by a later append; the failure is logged as a warning and surfaced
+in the panel, Verify dialog and HTML report.
+
+**Privacy/redaction:** `Details` is single-line and capped at 2,000 characters.
+URL query strings are stripped and key/value secrets (`password`, `pwd`, `secret`,
+`token`, `sas`, `sig`, `accesskey`, `secretkey`) are replaced with `<redacted>` before
+writing.
+
+**Export:** **Export Audit Log** offers CSV, JSON and JSONL. CSV writes a typed
+header row plus all entries; JSON embeds `ExportedAt`, `LogPath`, the full
+`Verification` result and `Entries`; JSONL writes the raw entry objects. Exporting a
+tampered log still writes the file but reports `WARNING: audit verification failed`
+and embeds the invalid verification result. A folder destination creates a
+timestamped `SecureVault_Audit_<yyyyMMdd_HHmmss>.<ext>` file; missing parent folders
+are created.
+
+**Reports:** the HTML report adds a **Tamper-evident audit log** row to Protection
+Layers and an **Audit Log (ADV-07)** table showing verification status/detail, event
+counts, failed/warning event count, last event, log path and head anchor. All values
+are HTML-encoded.
+
+**Storage:** the audit log uses `audit_log.jsonl` for the Default primary vault,
+`audit_log_<profile>.jsonl` for named profiles, and appends `_<vaultId>` for
+non-primary vaults (for example `audit_log_Work_vault_2.jsonl`); the head anchor is
+the same name with `.head.json` instead of `.jsonl`. Legacy one-vault configs keep
+using `audit_log.jsonl` / `audit_log.head.json` and migrate both files into the
+profile-scoped primary names on the first save. Audit logging never blocks a vault
+operation: write failures are logged as warnings.
+
+---
+
+## Protection Health Dashboard (ADV-08)
+
+The **PROTECTION HEALTH** panel is the first card at the top of the scrollable area,
+above the Vault section. It refreshes automatically after backup, open/lock, verify,
+restore, restore drill, recovery-key export and on tray menu opening or startup; use
+**Refresh** to recompute it immediately. Hover the panel for the full plain-text report
+including every layer and its exact reason.
+
+- **Overall status:** `PROTECTED` (all checked layers OK), `ATTENTION` (one or more
+  warnings) or `AT RISK` (one or more errors), with counts of OK, warning and error
+  layers.
+- **Live vault state:** `Not configured`, `VHD missing`, `LOCKED (offline)`,
+  `ATTACHED (locked)` (still mounted as a disk), `OPEN - UNLOCKED on X:`,
+  `OPEN - LOCKED on X:` (BitLocker locked while attached), drive-not-accessible or
+  BitLocker-status-unknown states. Encryption shows the live BitLocker method,
+  protection status and volume status while open, configured status while locked, or
+  an explicit failure when encryption is disabled, locked or not encrypted. VHD size is
+  shown when the file exists.
+- **Timeline:** last successful backup and age, last verification and last restore
+  drill, each with `OK`, `PASS`, `FAIL`, `STALE` or `NEVER` state. A backup older than
+  7 days (or with no successful backup) is flagged stale. The latest failed backup
+  attempt is shown with its error detail even if an older successful backup exists.
+- **Layer table:** `Layer`, `Status` and `Detail / exact failure reason` columns cover:
+  Vault, Encryption (BitLocker), Recovery key, Read-only attribute, Shadow copy (VSS),
+  WORM deny-delete, Controlled Folder Access, Secondary copy, Offsite immutable copy,
+  Last backup, Last verification, Last restore drill and Schedule. Each row explains
+  the exact failure or warning (for example a read-only lock warning, VSS/WORM failure
+  from the last lock audit event, missing or stale secondary copy, offsite last error,
+  failed verification/drill details, or a disabled failed/missed-run schedule).
+- **Flags:** the flags line highlights backup problems (`Stale backup`, `Last backup
+  failed`), recovery-key problems (`Missing recovery key`), encryption/read-only/VSS/
+  WORM/CFA failures, secondary/offsite failures, failed verification or restore drill
+  and failed or missed schedules. Flags are also shown in the tray menu and HTML report.
+- **Recovery-key tracking:** a successful recovery-key export records
+  `RecoveryKeyExportedAt` on the selected vault, and `Test-VaultRecoveryKey` records
+  `RecoveryKeyVerifiedAt`. While the vault is open, the panel also checks live
+  BitLocker for a readable `RecoveryPassword` protector. A missing protector or no
+  recorded export is flagged; export the key with **Key** and keep it offline.
+- **Tray summary and quick actions:** the tray tooltip shows short overall/live/backup
+  status (truncated to the Windows 63-character limit). The tray menu shows
+  `Protection: <status>`, a live-state/last-backup summary, visible flags (hidden when
+  none), a **Layer details** submenu with all layers, **Show Protection Health** and
+  **Refresh Health**. Quick actions are **Open + Backup**, **Open Vault**, **Lock Vault
+  Now**, **Verify Vault**, **Restore Files**, **Restore Drill** and **Export Recovery
+  Key**; actions that require an open vault are disabled while it is locked. The menu
+  refreshes whenever it opens.
+- **HTML report:** adds a **Protection Health (ADV-08)** table (overall health, live
+  state/encryption, last backup/verification/drill, flags) and a **Protection Health
+  Layers** table with layer, status and detail; all values are HTML-encoded.
+- **Storage:** health is derived from the selected vault's settings, history, offsite
+  status, scheduled-task metadata and the latest `Lock` audit event; the only new
+  persisted fields are `RecoveryKeyExportedAt` and `RecoveryKeyVerifiedAt` in the
+  vault's config entry.
 
 ---
 
@@ -440,7 +558,7 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings, monitor settings and per-vault authentication settings (`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`) and offsite copy settings (`OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`) |
+| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings, monitor settings, per-vault authentication/recovery-key tracking (`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt`) and offsite copy settings (`OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`) |
 | `config_<profile>.json` | Per-profile settings for named profiles, same format (DPAPI-encrypted) |
 | `vaultpwd.dat` / `vaultpwd_<profile>.dat` | Optional saved password for the primary vault of the Default/named profile (Windows DPAPI) |
 | `vaultpwd_<profile>_<vaultId>.dat` | Optional saved password for a non-primary vault (Windows DPAPI) |
@@ -453,6 +571,9 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 | `profiles.json` | Saved profile names and the last active profile |
 | `offsite_status.json` / `offsite_status_<profile>.json` | Offsite copy status for the primary vault (assigns next copy number, last result/error, target and retain-until; Azure SAS query strings and S3 secret keys are never stored) |
 | `offsite_status_<profile>_<vaultId>.json` | Offsite copy status for non-primary vaults (or `offsite_status_<vaultId>.json` for Default) |
+| `audit_log.jsonl` / `audit_log_<profile>.jsonl` | Append-only hash-chained audit log for the primary vault (legacy one-vault configs use `audit_log.jsonl`) |
+| `audit_log_<profile>_<vaultId>.jsonl` | Audit log for non-primary vaults (or `audit_log_<vaultId>.jsonl` for Default) |
+| `audit_log*.head.json` | Audit head anchor (latest count/sequence/hash/timestamp) that detects tail truncation or deletion |
 
 Inside the vault, SecureVault stores `_backup_sources.json` (original source path metadata), `_backup_manifest_sha256.json` (SHA-256 of every backed-up file), per-snapshot `_manifest_before.json` / `_manifest_after.json`, and `Backup_Integrity\manifest_chain.json` (hash-chained manifest history). These metadata files are excluded from manifests, integrity scans and restore trees.
 
@@ -472,6 +593,8 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 5. Run backups on a **schedule before you shut down** for the night.
 6. Periodically copy the locked `.vhd` to an external drive kept offline.
 7. Configure **Immutable Offsite Copies (ADV-06)** so every lock also writes a retained, locked offsite copy.
+8. Periodically click **Verify Audit Log** and **Export Audit Log**, and keep an exported copy off the machine so audit tampering/deletion can be compared independently.
+9. Check the **PROTECTION HEALTH** panel (or tray **Layer details**) regularly and resolve any `AT RISK`/`ATTENTION` flag, especially stale backups and missing recovery keys.
 
 ---
 
@@ -514,6 +637,15 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | Azure upload returns HTTP 403 / AuthorizationFailure | Check that the SAS URL is current, grants write permission on the container, and the storage account/container has version-level immutability enabled |
 | Offsite copy did not run on auto-backup | Auto-backup skips the offsite copy when post-backup verification fails (exit code 6). Check the Verify Vault result/log; open vaults and the Disabled provider are also skipped |
 | User Guide says README.md was not found | Keep `README.md` in the same folder as `SecureVaultBackup.ps1`. The built-in reader loads it from the application folder; **Open in Notepad** in the reader or viewing the file directly still works |
+| Protection Health shows AT RISK or ATTENTION | Read the **Detail / exact failure reason** column (or tray **Layer details**). Common causes: missing/stale backup, missing recovery-key export or protector, read-only/VSS/WORM/CFA failure, missing/stale secondary copy, offsite error, failed verification/drill or a disabled/failed schedule. Fix the named layer and click **Refresh** |
+| Protection Health says "Missing recovery key" while a protector exists | No recovery-key export is recorded for this vault yet. Unlock the vault, click **Key** to export the key to offline media, and run **Verify Recovery Key**; then click **Refresh** |
+| Protection Health says schedule failed/missed | Check Task Scheduler for the named SecureVaultAutoBackup task, the `AutoBackup_*.log` files and the last-run result shown in the detail column. Recreate the schedule from the desired vault if it was removed or disabled |
+| Tray quick action is greyed out | Actions that need an open vault (Lock Vault Now, Verify Vault, Restore Files, Restore Drill, Export Recovery Key) are disabled while the vault is locked; Open Vault is disabled while it is open, and Open + Backup is disabled while a backup is running |
+| Audit status shows TAMPERED / "Audit log write failed" | The audit log or its `.head.json` head anchor was edited, truncated, reordered, deleted, corrupted or cannot be verified. Do not trust that log; investigate the machine, export what remains for evidence, and note that new audit writes are refused until the log is reviewed/restored from a known-good copy |
+| Audit log says "No audit events yet" | No audited action has been recorded yet for the selected profile/vault, or the log is in a different profile/vault scope. Switch to the right vault/profile or run an action; the panel tooltip shows the exact expected log and head paths |
+| Verify Audit Log reports a broken entry number | Entry numbers are 1-based lines in the log. `hash mismatch` means an entry was edited; `sequence break` or `hash chain break` means entries were inserted, deleted or reordered; `head anchor` mismatch means tail entries were deleted/truncated; missing/corrupt head means the anchor file was removed or damaged |
+| Export Audit Log says verification failed | The export still completes and embeds the verification result so it can be kept as evidence. Check **Verify Audit Log** and the activity log for the failure reason |
+| Audit log grows large | The log is append-only by design. Export and archive periodically if needed; do not hand-edit the `.jsonl` or `.head.json` files |
 
 ---
 

@@ -3,7 +3,8 @@ param(
     [switch]$AutoBackup,        # run silently (no GUI) — used by Task Scheduler
     [string]$ProfileName = "",  # profile to use with -AutoBackup (defaults to Default)
     [string]$VaultId = "",      # ADV-04: optional vault id for -AutoBackup
-    [string]$VaultName = ""     # ADV-04: optional vault name for -AutoBackup
+    [string]$VaultName = "",    # ADV-04: optional vault name for -AutoBackup
+    [switch]$PrivilegeSeparation # ADV-09: run the GUI with least privilege and route privileged operations through SecureVault.Helper.ps1
 )
 <#
 .SYNOPSIS
@@ -55,6 +56,78 @@ $script:SilentMode        = $false  # Set to $true in AutoBackup mode
 $script:LockInProgress    = $false  # Guard against overlapping LOCK VAULT clicks
 $script:OffsiteStatusPath = Join-Path $env:APPDATA "SecureVaultTool\offsite_status.json"
 $script:AuditLogPath      = Join-Path $env:APPDATA "SecureVaultTool\audit_log.jsonl"
+$script:lblAuditStatus    = $null
+$script:auditTip          = $null
+
+# ��� ADV-09: VERSION, RELEASE NOTES, SIGNED UPDATES & PRIVILEGE SEPARATION ����
+$script:AppName               = "SecureVault Backup Tool"
+$script:AppVersion            = "2.0.0"
+$script:AppBuildDate          = "2026-12-30"
+$script:AppPublisher          = "Complex To Easy"
+$script:AppDeveloper          = "Aarif Rashid"
+$script:UpdateFeedUrl         = "https://securevault.example.invalid/updates/latest.json"
+$script:UpdatePublicKeyXml    = "<RSAKeyValue><Modulus>pG42jEelyEE2mpJrroCeFWeWVfnUNGW29aQqKnHGH+sqqDb9I/I246ZYUrB2A9J18i43Rabn+1eOK22xZJKFl/RHWmBnNdP96dK44+fNs8lNeNl9dd2yp8BUcw25O89vx4XGJ3c/jEZGSTdfQKsacxMBn1FfiLUo3F/qC16729l1CiNF7SpRzaSpAakln0Rgqm2vj2PSgWbsne0hj5wIL3DuUL/ygzgrfKhvSdAzvccCyEjiIFpj6645DabrUMnuZ44/k+Q+GQDrXh8QvCldRvgwNRQ54JUummq8bd0GzG1U4ekYijQKIbG7OGqkWD6qhRzYfyROsmHj/51WE6y3LQ==</Modulus><Exponent>AQAB</Exponent></RSAKeyValue>"
+$script:UpdateSignerThumbprint = ""
+$script:UpdateChannel         = "stable"
+$script:UpdateMaxManifestBytes = 262144
+$script:UpdateMaxPackageBytes = 2147483648
+$script:UpdateDownloadDir     = Join-Path $env:LOCALAPPDATA "SecureVaultTool\updates"
+$script:UpdateLastResult      = $null
+$script:LastUpdateCheck       = $null
+$script:PrivilegeSeparation   = ([bool]$PrivilegeSeparation -or ($env:SECUREVAULT_PRIVILEGE_SEPARATION -eq "1"))
+$script:PrivilegeHelperPath   = $null
+$script:PrivilegeHelperTimeoutSeconds = 180
+$script:lblVersion            = $null
+$script:ReleaseNotes = @(
+    [PSCustomObject]@{
+        Version = "2.0.0"
+        Date    = "2026-12-30"
+        Highlights = @(
+            "ADV-09: Signed installer and signed update check/download flow with RSA-signed manifests, SHA-256 and Authenticode verification.",
+            "ADV-09: Least-privilege GUI with narrow allowlisted privileged helper for diskpart, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations.",
+            "ADV-09: Version display in the header/window, About dialog, release notes and Check for Updates / Download Update actions.",
+            "ADV-08: Protection Health Dashboard with 13-layer health table, flags, tray summary and HTML report.",
+            "ADV-07: Tamper-evident hash-chained audit log with append-only verification and exports.",
+            "ADV-06: Immutable offsite copies (folder, S3 Object Lock, Azure immutable blob).",
+            "ADV-05: Stronger authentication (Windows Hello / smartcard protectors, recovery-key verification, auto-lock).",
+            "ADV-04: Multiple vaults per profile.",
+            "ADV-03: Continuous ransomware monitor with Defender scan and process policy.",
+            "ADV-02: Integrity verification, self-healing and guided restore drills.",
+            "ADV-01: Restore 2.0 with search, preview, point comparison and post-restore verification."
+        )
+    },
+    [PSCustomObject]@{
+        Version = "1.0.0"
+        Date    = "2026-12-27"
+        Highlights = @(
+            "Encrypted offline VHD + BitLocker vault workflow with read-only, VSS, CFA and secondary copy protections.",
+            "Scheduled auto-backup, profiles and restore from version snapshots."
+        )
+    }
+)
+
+# ─── PROTECTION HEALTH DASHBOARD (ADV-08) ────────────────────────────────────
+$script:lblHealthOverall  = $null
+$script:lblHealthLive     = $null
+$script:lblHealthTimeline = $null
+$script:lblHealthFlags    = $null
+$script:lvHealthLayers    = $null
+$script:healthTip         = $null
+$script:LastHealthReport  = $null
+$script:HealthStaleDays   = 7
+$script:trayHealthHeader  = $null
+$script:trayHealthSummary = $null
+$script:trayHealthFlags   = $null
+$script:trayHealthDetails = $null
+$script:trayOpenBack      = $null
+$script:trayOpenOnly      = $null
+$script:trayLock          = $null
+$script:trayVerify        = $null
+$script:trayRestore       = $null
+$script:trayDrill         = $null
+$script:trayExportKey     = $null
+$script:trayRefreshHealth = $null
+$script:trayHealthDash    = $null
 $script:SuppressOffsiteEvents = $false
 $script:lblDashboard     = $null
 $script:CurrentProfile   = "Default"
@@ -201,6 +274,757 @@ function Show-MessageBox {
 }
 
 # ─── CORE: Create VHD vault ──────────────────────────────────────────────────
+# ============================================================================
+#  ADV-09: APP VERSION / RELEASE NOTES / SIGNED UPDATES
+# ============================================================================
+function Test-IsAdministrator {
+    try {
+        $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
+        $principal = New-Object System.Security.Principal.WindowsPrincipal($id)
+        return $principal.IsInRole([System.Security.Principal.WindowsBuiltInRole]::Administrator)
+    } catch {
+        return $false
+    }
+}
+
+function Get-AppProperty {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name) -and $null -ne $Object[$Name]) { return $Object[$Name] }
+        return $Default
+    }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -ne $prop -and $null -ne $prop.Value) { return $prop.Value }
+    return $Default
+}
+
+function Get-AppVersionInfo {
+    return [PSCustomObject]@{
+        Name                = $script:AppName
+        Version             = $script:AppVersion
+        BuildDate           = $script:AppBuildDate
+        Publisher           = $script:AppPublisher
+        Developer           = $script:AppDeveloper
+        IsAdministrator     = (Test-IsAdministrator)
+        PrivilegeSeparation = [bool]$script:PrivilegeSeparation
+        PrivilegeHelperPath = (Get-PrivilegeHelperPath)
+    }
+}
+
+function Get-ReleaseNotes {
+    param([string]$Version = "", [switch]$All)
+    $lines = New-Object System.Collections.Generic.List[string]
+    $wanted = if ([string]::IsNullOrWhiteSpace($Version)) { $script:AppVersion } else { $Version }
+    foreach ($rel in @($script:ReleaseNotes)) {
+        if ($null -eq $rel) { continue }
+        $relVersion = [string](Get-AppProperty $rel "Version" "")
+        if (-not $All -and $relVersion -ne $wanted) { continue }
+        $date = [string](Get-AppProperty $rel "Date" "")
+        $title = $script:AppName + " v" + $relVersion
+        if ($date) { $title += " (" + $date + ")" }
+        $lines.Add($title) | Out-Null
+        foreach ($h in @(Get-AppProperty $rel "Highlights" @())) {
+            $lines.Add("  - " + [string]$h) | Out-Null
+        }
+        $lines.Add("") | Out-Null
+    }
+    if ($lines.Count -eq 0) {
+        return ("No release notes are available for version " + $wanted + ".")
+    }
+    return ($lines.ToArray() -join "`r`n").TrimEnd()
+}
+
+function Get-ReleaseNotesText {
+    param([string]$Version = "", [switch]$All)
+    return (Get-ReleaseNotes -Version $Version -All:$All)
+}
+
+function ConvertTo-AppVersionParts {
+    param([string]$Version)
+    if ([string]::IsNullOrWhiteSpace($Version)) { return $null }
+    $v = $Version.Trim().TrimStart("v", "V")
+    if ($v -notmatch '^\d+(\.\d+){0,3}$') { return $null }
+    return @($v.Split('.') | ForEach-Object { [int]$_ })
+}
+
+function Compare-AppVersion {
+    param([string]$Left, [string]$Right)
+    $l = ConvertTo-AppVersionParts -Version $Left
+    $r = ConvertTo-AppVersionParts -Version $Right
+    if ($null -eq $l) { throw "Invalid version string: '$Left'." }
+    if ($null -eq $r) { throw "Invalid version string: '$Right'." }
+    for ($i = 0; $i -lt 4; $i++) {
+        $lv = if ($i -lt $l.Count) { [int]$l[$i] } else { 0 }
+        $rv = if ($i -lt $r.Count) { [int]$r[$i] } else { 0 }
+        if ($lv -lt $rv) { return -1 }
+        if ($lv -gt $rv) { return 1 }
+    }
+    return 0
+}
+
+function Get-UpdateManifestCanonicalText {
+    param($Manifest)
+    $fields = @("Version", "Channel", "Url", "Sha256", "Size", "Published", "Notes")
+    $sb = New-Object System.Text.StringBuilder
+    for ($i = 0; $i -lt $fields.Count; $i++) {
+        $name = $fields[$i]
+        $raw = Get-AppProperty $Manifest $name $null
+        $val = ""
+        if ($null -ne $raw) {
+            if ($name -eq "Size") {
+                $num = [int64]0
+                if ([int64]::TryParse([string]$raw, [ref]$num)) {
+                    $val = $num.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+                } else {
+                    $val = [string]$raw
+                }
+            } else {
+                $val = [string]$raw
+            }
+        }
+        if ($i -gt 0) { [void]$sb.Append("`n") }
+        [void]$sb.Append($name + "=" + $val)
+    }
+    return $sb.ToString()
+}
+
+function Test-UpdateUrlSafe {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    [System.Uri]$parsed = $null
+    if (-not [System.Uri]::TryCreate($Url.Trim(), [System.UriKind]::Absolute, [ref]$parsed)) { return $false }
+    if ($null -eq $parsed -or -not [string]::IsNullOrWhiteSpace($parsed.UserInfo)) { return $false }
+    if ($parsed.Scheme -eq "https") { return $true }
+    if ($parsed.Scheme -eq "http") {
+        $hostName = $parsed.Host.Trim('[', ']').ToLowerInvariant()
+        if ($hostName -eq "localhost" -or $hostName -eq "127.0.0.1" -or $hostName -eq "::1") { return $true }
+    }
+    return $false
+}
+
+function Test-UpdateManifestSignature {
+    param($Manifest, [string]$PublicKeyXml = "")
+    $keyXml = if (-not [string]::IsNullOrWhiteSpace($PublicKeyXml)) { $PublicKeyXml } else { $script:UpdatePublicKeyXml }
+    if ([string]::IsNullOrWhiteSpace($keyXml)) { return $false }
+    $sigB64 = [string](Get-AppProperty $Manifest "Signature" "")
+    if ([string]::IsNullOrWhiteSpace($sigB64)) { return $false }
+    $rsa = $null
+    try {
+        $sigBytes = [System.Convert]::FromBase64String($sigB64)
+        if ($sigBytes.Length -lt 128 -or $sigBytes.Length -gt 1024) { return $false }
+        $payload = Get-UpdateManifestCanonicalText -Manifest $Manifest
+        $sha = [System.Security.Cryptography.SHA256]::Create()
+        try {
+            $hash = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($payload))
+        } finally {
+            $sha.Dispose()
+        }
+        $rsa = New-Object System.Security.Cryptography.RSACryptoServiceProvider
+        try { $rsa.PersistKeyInCsp = $false } catch { }
+        $rsa.FromXmlString($keyXml)
+        $oid = [System.Security.Cryptography.CryptoConfig]::MapNameToOID("SHA256")
+        return [bool]$rsa.VerifyHash($hash, $oid, $sigBytes)
+    } catch {
+        return $false
+    } finally {
+        if ($rsa) { try { $rsa.Dispose() } catch { } }
+    }
+}
+
+function Test-UpdateManifest {
+    param(
+        $Manifest,
+        [string]$PublicKeyXml = "",
+        [string]$CurrentVersion = $script:AppVersion
+    )
+    $result = [ordered]@{
+        Valid      = $false
+        IsNewer    = $false
+        Error      = ""
+        Version    = ""
+        Channel    = "stable"
+        Url        = ""
+        Sha256     = ""
+        Size       = [int64]0
+        Published  = ""
+        Notes      = ""
+        Manifest   = $Manifest
+    }
+    try {
+        if ($null -eq $Manifest) { throw "Update manifest is empty." }
+        if ($Manifest -is [System.Array]) { throw "Update manifest must be a single JSON object." }
+
+        $version = ([string](Get-AppProperty $Manifest "Version" "")).Trim()
+        if ($version -notmatch '^\d+(\.\d+){0,3}$') { throw "Update manifest has an invalid version." }
+
+        $channel = ([string](Get-AppProperty $Manifest "Channel" "stable")).Trim()
+        if ([string]::IsNullOrWhiteSpace($channel)) { $channel = "stable" }
+        if ($channel -notmatch '^[A-Za-z0-9_-]{1,32}$') { throw "Update manifest has an invalid channel." }
+
+        $url = ([string](Get-AppProperty $Manifest "Url" "")).Trim()
+        if (-not (Test-UpdateUrlSafe -Url $url)) { throw "Update manifest download URL must be HTTPS (HTTP is only allowed for localhost testing)." }
+
+        $sha = ([string](Get-AppProperty $Manifest "Sha256" "")).Trim()
+        if ($sha -notmatch '^[0-9A-Fa-f]{64}$') { throw "Update manifest has an invalid SHA-256 value." }
+
+        $sizeRaw = Get-AppProperty $Manifest "Size" $null
+        $size = [int64]0
+        if ($null -eq $sizeRaw -or -not [int64]::TryParse([string]$sizeRaw, [ref]$size)) { throw "Update manifest has an invalid package size." }
+        if ($size -lt 1 -or $size -gt [int64]$script:UpdateMaxPackageBytes) { throw "Update manifest package size is out of range." }
+
+        $published = ([string](Get-AppProperty $Manifest "Published" "")).Trim()
+        if ($published.Length -gt 64) { throw "Update manifest Published value is too long." }
+
+        $notes = [string](Get-AppProperty $Manifest "Notes" "")
+        if ($notes.Length -gt 16384) { throw "Update manifest release notes are too long." }
+
+        if (-not (Test-UpdateManifestSignature -Manifest $Manifest -PublicKeyXml $PublicKeyXml)) {
+            throw "Update manifest signature verification failed."
+        }
+
+        $isNewer = $false
+        try { $isNewer = ((Compare-AppVersion -Left $version -Right $CurrentVersion) -gt 0) } catch { $isNewer = $false }
+
+        $result.Valid = $true
+        $result.IsNewer = $isNewer
+        $result.Version = $version
+        $result.Channel = $channel
+        $result.Url = $url
+        $result.Sha256 = $sha.ToLowerInvariant()
+        $result.Size = $size
+        $result.Published = $published
+        $result.Notes = $notes
+    } catch {
+        $result.Error = [string]$_.Exception.Message
+    }
+    return [PSCustomObject]$result
+}
+
+function Invoke-UpdateHttpGet {
+    param([string]$Uri, [int]$TimeoutSec = 20)
+    $resp = Invoke-WebRequest -Uri $Uri -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+    return [string]$resp.Content
+}
+
+function Invoke-UpdateFileDownload {
+    param([string]$Uri, [string]$OutFile, [int]$TimeoutSec = 300)
+    $prev = $ProgressPreference
+    try {
+        $ProgressPreference = "SilentlyContinue"
+        Invoke-WebRequest -Uri $Uri -OutFile $OutFile -UseBasicParsing -TimeoutSec $TimeoutSec -ErrorAction Stop
+    } finally {
+        $ProgressPreference = $prev
+    }
+}
+
+function Check-ForUpdates {
+    param(
+        [string]$ManifestUrl = "",
+        [string]$PublicKeyXml = "",
+        [string]$CurrentVersion = $script:AppVersion
+    )
+    $url = if (-not [string]::IsNullOrWhiteSpace($ManifestUrl)) { $ManifestUrl.Trim() } else { ([string]$script:UpdateFeedUrl).Trim() }
+    $result = [ordered]@{
+        Success         = $false
+        UpdateAvailable = $false
+        CurrentVersion  = $CurrentVersion
+        LatestVersion   = ""
+        DownloadUrl     = ""
+        Sha256          = ""
+        Size            = [int64]0
+        Channel         = "stable"
+        Published       = ""
+        Notes           = ""
+        Message         = ""
+        Error           = ""
+        Manifest        = $null
+        CheckedAt       = (Get-Date).ToString("o")
+    }
+    try {
+        if ([string]::IsNullOrWhiteSpace($url)) { throw "No update feed URL is configured." }
+        if (-not (Test-UpdateUrlSafe -Url $url)) { throw "Update feed URL must be HTTPS (HTTP is only allowed for localhost testing)." }
+        $raw = Invoke-UpdateHttpGet -Uri $url -TimeoutSec 20
+        if ([string]::IsNullOrWhiteSpace($raw)) { throw "Update feed returned an empty manifest." }
+        if ([System.Text.Encoding]::UTF8.GetByteCount($raw) -gt [int]$script:UpdateMaxManifestBytes) { throw "Update manifest is too large." }
+        $manifest = $raw | ConvertFrom-Json
+        $check = Test-UpdateManifest -Manifest $manifest -PublicKeyXml $PublicKeyXml -CurrentVersion $CurrentVersion
+        if (-not $check.Valid) { throw $check.Error }
+        $result.LatestVersion = $check.Version
+        $result.DownloadUrl = $check.Url
+        $result.Sha256 = $check.Sha256
+        $result.Size = $check.Size
+        $result.Channel = $check.Channel
+        $result.Published = $check.Published
+        $result.Notes = $check.Notes
+        $result.Manifest = $manifest
+        $result.Success = $true
+        if ($check.IsNewer) {
+            $result.UpdateAvailable = $true
+            $result.Message = "Update v$($check.Version) is available (current v$CurrentVersion)."
+        } else {
+            $result.UpdateAvailable = $false
+            $result.Message = "You are running the latest version (v$CurrentVersion)."
+        }
+    } catch {
+        $result.Success = $false
+        $result.UpdateAvailable = $false
+        $result.Message = "Update check failed: $($_.Exception.Message)"
+        $result.Error = [string]$_.Exception.Message
+    }
+    $obj = [PSCustomObject]$result
+    $script:UpdateLastResult = $obj
+    return $obj
+}
+
+function Invoke-SignedUpdateDownload {
+    param(
+        $Manifest = $null,
+        [string]$ManifestUrl = "",
+        [string]$PublicKeyXml = "",
+        [string]$DestinationDir = "",
+        [string]$SignerThumbprint = "",
+        [string]$CurrentVersion = $script:AppVersion
+    )
+    $result = [ordered]@{
+        Success   = $false
+        FilePath  = ""
+        Version   = ""
+        Sha256    = ""
+        Size      = [int64]0
+        Message   = ""
+        Error     = ""
+        Manifest  = $Manifest
+    }
+    $partPath = ""
+    try {
+        if ($null -eq $Manifest) {
+            $chk = Check-ForUpdates -ManifestUrl $ManifestUrl -PublicKeyXml $PublicKeyXml -CurrentVersion $CurrentVersion
+            if (-not $chk.Success) { throw $chk.Message }
+            if (-not $chk.UpdateAvailable) { throw "No newer update is available." }
+            $Manifest = $chk.Manifest
+        }
+        $check = Test-UpdateManifest -Manifest $Manifest -PublicKeyXml $PublicKeyXml -CurrentVersion $CurrentVersion
+        if (-not $check.Valid) { throw $check.Error }
+        if (-not $check.IsNewer) { throw "The update manifest is not newer than the installed version (v$CurrentVersion)." }
+
+        $dest = if (-not [string]::IsNullOrWhiteSpace($DestinationDir)) { $DestinationDir } else { $script:UpdateDownloadDir }
+        if (-not (Test-Path -LiteralPath $dest)) { New-Item -ItemType Directory -Path $dest -Force | Out-Null }
+        $fileName = "SecureVaultBackup-Setup-" + $check.Version + ".exe"
+        $finalPath = Join-Path $dest $fileName
+        $partPath = Join-Path $dest ($fileName + "." + [guid]::NewGuid().ToString("N").Substring(0,8) + ".part")
+
+        Invoke-UpdateFileDownload -Uri $check.Url -OutFile $partPath -TimeoutSec 300
+        if (-not (Test-Path -LiteralPath $partPath -PathType Leaf)) { throw "Download did not produce a file." }
+        $actualSize = (Get-Item -LiteralPath $partPath -Force).Length
+        if ($actualSize -ne $check.Size) { throw "Downloaded package size mismatch: expected $($check.Size) bytes, got $actualSize bytes." }
+
+        $actualHash = (Get-FileHash -LiteralPath $partPath -Algorithm SHA256 -ErrorAction Stop).Hash
+        if (-not [string]::Equals($actualHash, $check.Sha256, [System.StringComparison]::OrdinalIgnoreCase)) {
+            throw "Downloaded package SHA-256 mismatch."
+        }
+
+        $auth = Get-AuthenticodeSignature -LiteralPath $partPath -ErrorAction Stop
+        if ($null -eq $auth -or [string]$auth.Status -ne "Valid") {
+            $status = if ($null -eq $auth) { "missing" } else { [string]$auth.Status }
+            throw "Downloaded package Authenticode signature is not valid ($status)."
+        }
+        $pin = if (-not [string]::IsNullOrWhiteSpace($SignerThumbprint)) { $SignerThumbprint } else { [string]$script:UpdateSignerThumbprint }
+        if (-not [string]::IsNullOrWhiteSpace($pin)) {
+            $signer = $auth.SignerCertificate
+            if ($null -eq $signer) { throw "Downloaded package has no signer certificate." }
+            $actualThumb = ([string]$signer.Thumbprint).Trim().ToUpperInvariant()
+            if ($actualThumb -ne $pin.Trim().ToUpperInvariant()) { throw "Downloaded package signer thumbprint does not match the pinned publisher certificate." }
+        }
+
+        if (Test-Path -LiteralPath $finalPath) { Remove-Item -LiteralPath $finalPath -Force -ErrorAction SilentlyContinue }
+        Move-Item -LiteralPath $partPath -Destination $finalPath -Force -ErrorAction Stop
+        $partPath = ""
+        $result.Success = $true
+        $result.FilePath = $finalPath
+        $result.Version = $check.Version
+        $result.Sha256 = $check.Sha256
+        $result.Size = $check.Size
+        $result.Manifest = $Manifest
+        $result.Message = "Signed update v$($check.Version) downloaded and verified."
+    } catch {
+        $result.Success = $false
+        $result.Message = "Update download failed: $($_.Exception.Message)"
+        $result.Error = [string]$_.Exception.Message
+    } finally {
+        if ($partPath -and (Test-Path -LiteralPath $partPath)) {
+            Remove-Item -LiteralPath $partPath -Force -ErrorAction SilentlyContinue
+        }
+    }
+    return [PSCustomObject]$result
+}
+
+function Start-UpdateInstaller {
+    param([string]$FilePath)
+    if ([string]::IsNullOrWhiteSpace($FilePath) -or -not (Test-Path -LiteralPath $FilePath -PathType Leaf)) {
+        throw "Update installer file was not found."
+    }
+    return (Start-Process -FilePath $FilePath -PassThru)
+}
+
+function Get-AboutText {
+    param([string]$Version = $script:AppVersion)
+    $isAdmin = Test-IsAdministrator
+    if ($isAdmin) {
+        $mode = "Administrator"
+    } elseif (Test-UsePrivilegeHelper) {
+        $mode = "Least privilege (narrow privileged helper on demand)"
+    } else {
+        $mode = "Standard user (helper not active - restart via Launch_SecureVault.bat)"
+    }
+    $helperText = if (Test-PrivilegeHelperAvailable) { Get-PrivilegeHelperPath } else { "not found" }
+    $lines = @(
+        "$($script:AppName) v$Version",
+        "Build date: $($script:AppBuildDate)",
+        "Publisher: $($script:AppPublisher)",
+        "Developer: $($script:AppDeveloper)",
+        "",
+        "Privilege mode: $mode",
+        "Privilege helper: $helperText",
+        "",
+        "Encrypted Offline Vault - 5-Layer Anti-Ransomware - Windows VHD + BitLocker",
+        "",
+        "Release notes:",
+        (Get-ReleaseNotes -Version $Version)
+    )
+    return ($lines -join "`r`n")
+}
+
+function Show-AboutDialog {
+    if ($script:SilentMode) {
+        return (Get-AboutText)
+    }
+    if (-not (Get-Variable -Name form -Scope Script -ErrorAction SilentlyContinue) -or $null -eq $script:form) {
+        Show-MessageBox (Get-AboutText) "About SecureVault Backup" | Out-Null
+        return
+    }
+
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text = "About SecureVault Backup"
+    $dlg.ClientSize = New-Object System.Drawing.Size(660, 590)
+    $dlg.StartPosition = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox = $false
+    $dlg.MinimizeBox = $false
+    $dlg.BackColor = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $dlg.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.Font = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $lblHead = New-Object System.Windows.Forms.Label
+    $lblHead.Text = "$($script:AppName) v$($script:AppVersion)"
+    $lblHead.Location = New-Object System.Drawing.Point(18, 14)
+    $lblHead.Size = New-Object System.Drawing.Size(620, 26)
+    $lblHead.ForeColor = [System.Drawing.Color]::FromArgb(0, 200, 160)
+    $lblHead.Font = New-Object System.Drawing.Font("Segoe UI", 13, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($lblHead)
+
+    $lblMeta = New-Object System.Windows.Forms.Label
+    $modeLabel = if (Test-IsAdministrator) { "Administrator" } elseif (Test-UsePrivilegeHelper) { "Least privilege (helper on demand)" } else { "Standard user" }
+    $lblMeta.Text = "Build $($script:AppBuildDate)  |  $($script:AppPublisher)  |  Developer: $($script:AppDeveloper)`r`nPrivilege mode: $modeLabel"
+    $lblMeta.Location = New-Object System.Drawing.Point(18, 44)
+    $lblMeta.Size = New-Object System.Drawing.Size(620, 38)
+    $lblMeta.ForeColor = [System.Drawing.Color]::FromArgb(139, 149, 184)
+    $dlg.Controls.Add($lblMeta)
+
+    $lblNotes = New-Object System.Windows.Forms.Label
+    $lblNotes.Text = "Release notes"
+    $lblNotes.Location = New-Object System.Drawing.Point(18, 88)
+    $lblNotes.Size = New-Object System.Drawing.Size(200, 18)
+    $lblNotes.ForeColor = [System.Drawing.Color]::FromArgb(0, 200, 160)
+    $lblNotes.Font = New-Object System.Drawing.Font("Segoe UI", 9, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($lblNotes)
+
+    $txtNotes = New-Object System.Windows.Forms.TextBox
+    $txtNotes.Multiline = $true
+    $txtNotes.ReadOnly = $true
+    $txtNotes.ScrollBars = "Vertical"
+    $txtNotes.Location = New-Object System.Drawing.Point(18, 110)
+    $txtNotes.Size = New-Object System.Drawing.Size(620, 330)
+    $txtNotes.BackColor = [System.Drawing.Color]::FromArgb(30, 35, 55)
+    $txtNotes.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $txtNotes.Font = New-Object System.Drawing.Font("Consolas", 8.5)
+    $txtNotes.Text = Get-ReleaseNotes -Version $script:AppVersion
+    $dlg.Controls.Add($txtNotes)
+
+    $lblUpdate = New-Object System.Windows.Forms.Label
+    $lblUpdate.Text = "Updates are verified with a pinned RSA signature, SHA-256 and Authenticode."
+    $lblUpdate.Location = New-Object System.Drawing.Point(18, 450)
+    $lblUpdate.Size = New-Object System.Drawing.Size(620, 34)
+    $lblUpdate.ForeColor = [System.Drawing.Color]::FromArgb(139, 149, 184)
+    $dlg.Controls.Add($lblUpdate)
+
+    $btnCheck = New-Object System.Windows.Forms.Button
+    $btnCheck.Text = "Check for Updates"
+    $btnCheck.Location = New-Object System.Drawing.Point(18, 496)
+    $btnCheck.Size = New-Object System.Drawing.Size(150, 32)
+    $btnCheck.BackColor = [System.Drawing.Color]::FromArgb(0, 200, 160)
+    $btnCheck.ForeColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $btnCheck.FlatStyle = "Flat"
+    $btnCheck.FlatAppearance.BorderSize = 0
+    $btnCheck.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9, [System.Drawing.FontStyle]::Bold)
+    $dlg.Controls.Add($btnCheck)
+
+    $btnDownload = New-Object System.Windows.Forms.Button
+    $btnDownload.Text = "Download Update"
+    $btnDownload.Location = New-Object System.Drawing.Point(178, 496)
+    $btnDownload.Size = New-Object System.Drawing.Size(150, 32)
+    $btnDownload.BackColor = [System.Drawing.Color]::FromArgb(52, 60, 92)
+    $btnDownload.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $btnDownload.FlatStyle = "Flat"
+    $btnDownload.FlatAppearance.BorderSize = 0
+    $btnDownload.Enabled = $false
+    $dlg.Controls.Add($btnDownload)
+
+    $btnClose = New-Object System.Windows.Forms.Button
+    $btnClose.Text = "Close"
+    $btnClose.Location = New-Object System.Drawing.Point(562, 496)
+    $btnClose.Size = New-Object System.Drawing.Size(76, 32)
+    $btnClose.BackColor = [System.Drawing.Color]::FromArgb(52, 60, 92)
+    $btnClose.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $btnClose.FlatStyle = "Flat"
+    $btnClose.FlatAppearance.BorderSize = 0
+    $btnClose.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnClose
+    $dlg.Controls.Add($btnClose)
+
+    $btnCheck.Add_Click({
+        $btnCheck.Enabled = $false
+        $btnDownload.Enabled = $false
+        $lblUpdate.Text = "Checking signed update manifest..."
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            $chk = Check-ForUpdates
+            $script:LastUpdateCheck = $chk
+            if ($chk.Success -and $chk.UpdateAvailable) {
+                $lblUpdate.Text = "Update v$($chk.LatestVersion) is available (current v$($script:AppVersion)). " + [string]$chk.Notes
+                $btnDownload.Enabled = $true
+            } elseif ($chk.Success) {
+                $lblUpdate.Text = [string]$chk.Message
+            } else {
+                $lblUpdate.Text = [string]$chk.Message
+            }
+        } catch {
+            $lblUpdate.Text = "Update check failed: $_"
+        } finally {
+            $btnCheck.Enabled = $true
+        }
+    })
+
+    $btnDownload.Add_Click({
+        $chk = $script:LastUpdateCheck
+        if ($null -eq $chk -or -not [bool]$chk.UpdateAvailable) {
+            $lblUpdate.Text = "Check for updates first."
+            return
+        }
+        $btnCheck.Enabled = $false
+        $btnDownload.Enabled = $false
+        $lblUpdate.Text = "Downloading and verifying signed update..."
+        [System.Windows.Forms.Application]::DoEvents()
+        try {
+            $res = Invoke-SignedUpdateDownload -Manifest $chk.Manifest -DestinationDir $script:UpdateDownloadDir
+            if ($res.Success) {
+                $lblUpdate.Text = "Verified update saved: $($res.FilePath)"
+                $ans = Show-MessageBox ("Signed update verified and saved to:`r`n$($res.FilePath)`r`n`r`nRun the installer now?") `
+                    "Update Ready" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Question)
+                if ($ans -eq [System.Windows.Forms.DialogResult]::Yes) {
+                    try { Start-UpdateInstaller -FilePath $res.FilePath | Out-Null } catch { $lblUpdate.Text = "Could not start installer: $_" }
+                }
+            } else {
+                $lblUpdate.Text = [string]$res.Message
+            }
+        } catch {
+            $lblUpdate.Text = "Update download failed: $_"
+        } finally {
+            $btnCheck.Enabled = $true
+        }
+    })
+
+    $dlg.Add_Shown({ $dlg.ActiveControl = $null })
+    $dlg.ShowDialog() | Out-Null
+    $dlg.Dispose()
+}
+
+# ============================================================================
+#  ADV-09: NARROW PRIVILEGED HELPER BRIDGE (least privilege GUI)
+# ============================================================================
+function Get-PrivilegeHelperPath {
+    if (-not [string]::IsNullOrWhiteSpace([string]$script:PrivilegeHelperPath)) {
+        return [string]$script:PrivilegeHelperPath
+    }
+    $base = $PSScriptRoot
+    if ([string]::IsNullOrWhiteSpace($base)) {
+        $cmd = Get-Variable -Name MyInvocation -ErrorAction SilentlyContinue
+        if ($cmd -and $cmd.Value -and $cmd.Value.MyCommand -and $cmd.Value.MyCommand.Path) {
+            $base = Split-Path -Parent $cmd.Value.MyCommand.Path
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($base)) { return "SecureVault.Helper.ps1" }
+    return (Join-Path $base "SecureVault.Helper.ps1")
+}
+
+function Test-PrivilegeHelperAvailable {
+    try {
+        $p = Get-PrivilegeHelperPath
+        return (-not [string]::IsNullOrWhiteSpace($p) -and (Test-Path -LiteralPath $p -PathType Leaf))
+    } catch {
+        return $false
+    }
+}
+
+function Test-UsePrivilegeHelper {
+    return ([bool]$script:PrivilegeSeparation -and (Test-PrivilegeHelperAvailable))
+}
+
+function Get-HelperAllowedOperations {
+    return @(
+        "Ping", "Diskpart", "ReadOnly", "BitLockerStatus", "BitLockerEnable",
+        "BitLockerUnlock", "BitLockerLock", "BitLockerRecoveryKey",
+        "BitLockerChangePassword", "BitLockerSmartcardAdd", "BitLockerSmartcardRemove",
+        "ShadowCopy", "CfaEnable", "CfaAllowAttrib",
+        "WormSet", "ScheduleRegister", "ScheduleUnregister", "ScheduleStart"
+    )
+}
+
+function Invoke-HelperProcess {
+    param(
+        [string]$RequestPath,
+        [string]$ResponsePath,
+        [string]$HelperPath
+    )
+    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = "powershell.exe" }
+    $argLine = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -RequestPath "{1}" -ResponsePath "{2}"' -f $HelperPath, $RequestPath, $ResponsePath
+    if (Test-IsAdministrator) {
+        $proc = Start-Process -FilePath $psExe -ArgumentList $argLine -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
+        return [int]$proc.ExitCode
+    }
+    $proc = Start-Process -FilePath $psExe -ArgumentList $argLine -Verb RunAs -PassThru -Wait -WindowStyle Hidden -ErrorAction Stop
+    return [int]$proc.ExitCode
+}
+
+function Invoke-PrivilegedHelper {
+    param(
+        [Parameter(Mandatory = $true)][string]$Operation,
+        $Arguments = @{},
+        [string]$HelperPath = ""
+    )
+    $res = [ordered]@{ Success = $false; Data = $null; Error = "" }
+    if ([string]::IsNullOrWhiteSpace($Operation) -or ((Get-HelperAllowedOperations) -notcontains $Operation)) {
+        $res.Error = "Operation is not allowed: $Operation"
+        return [PSCustomObject]$res
+    }
+    if (-not [bool]$script:PrivilegeSeparation) {
+        $res.Error = "Privilege separation is not enabled."
+        return [PSCustomObject]$res
+    }
+    $helper = if (-not [string]::IsNullOrWhiteSpace($HelperPath)) { $HelperPath } else { Get-PrivilegeHelperPath }
+    if (-not (Test-Path -LiteralPath $helper -PathType Leaf)) {
+        $res.Error = "Privilege helper script was not found: $helper"
+        return [PSCustomObject]$res
+    }
+    if ($null -eq $Arguments) { $Arguments = @{} }
+
+    $baseDir = Join-Path $env:LOCALAPPDATA "SecureVaultTool\helper"
+    $reqPath = ""
+    $respPath = ""
+    try {
+        if (-not (Test-Path -LiteralPath $baseDir)) { New-Item -ItemType Directory -Path $baseDir -Force | Out-Null }
+        $id = [guid]::NewGuid().ToString("N")
+        $reqPath = Join-Path $baseDir ("req_" + $id + ".json")
+        $respPath = Join-Path $baseDir ("resp_" + $id + ".json")
+        $request = [ordered]@{
+            Format    = "SecureVaultHelper/1"
+            Operation = $Operation
+            Arguments = $Arguments
+        }
+        $json = $request | ConvertTo-Json -Depth 8 -Compress
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($reqPath, $json, $utf8)
+
+        $exitCode = Invoke-HelperProcess -RequestPath $reqPath -ResponsePath $respPath -HelperPath $helper
+        if (-not (Test-Path -LiteralPath $respPath -PathType Leaf)) {
+            $res.Error = "Privileged helper did not return a response (exit code $exitCode)."
+            return [PSCustomObject]$res
+        }
+        $raw = [System.IO.File]::ReadAllText($respPath, [System.Text.Encoding]::UTF8)
+        if ([string]::IsNullOrWhiteSpace($raw)) {
+            $res.Error = "Privileged helper returned an empty response."
+            return [PSCustomObject]$res
+        }
+        $parsed = $raw | ConvertFrom-Json
+        $res.Success = [bool](Get-AppProperty $parsed "Success" $false)
+        $res.Data = Get-AppProperty $parsed "Data" $null
+        $res.Error = [string](Get-AppProperty $parsed "Error" "")
+    } catch {
+        $res.Success = $false
+        $res.Data = $null
+        $res.Error = "Privileged helper failed: $($_.Exception.Message)"
+    } finally {
+        if ($reqPath -and (Test-Path -LiteralPath $reqPath)) { Remove-Item -LiteralPath $reqPath -Force -ErrorAction SilentlyContinue }
+        if ($respPath -and (Test-Path -LiteralPath $respPath)) { Remove-Item -LiteralPath $respPath -Force -ErrorAction SilentlyContinue }
+    }
+    return [PSCustomObject]$res
+}
+
+function Get-VaultBitLockerVolumeState {
+    param([string]$MountPoint, [switch]$IncludeRecoveryKey)
+    if (Test-UsePrivilegeHelper) {
+        $r = Invoke-PrivilegedHelper -Operation "BitLockerStatus" -Arguments @{
+            MountPoint = $MountPoint
+            IncludeRecoveryKey = [bool]$IncludeRecoveryKey
+        }
+        if (-not $r.Success) { throw [string]$r.Error }
+        $d = $r.Data
+        $protectors = @()
+        foreach ($p in @(Get-AppProperty $d "KeyProtector" @())) {
+            if ($null -eq $p) { continue }
+            $protObj = [ordered]@{
+                KeyProtectorId   = [string](Get-AppProperty $p "KeyProtectorId" "")
+                KeyProtectorType = [string](Get-AppProperty $p "KeyProtectorType" "")
+                Thumbprint       = [string](Get-AppProperty $p "Thumbprint" "")
+            }
+            if ($IncludeRecoveryKey) {
+                $protObj["RecoveryPassword"] = [string](Get-AppProperty $p "RecoveryPassword" "")
+            }
+            $protectors += [PSCustomObject]$protObj
+        }
+        return [PSCustomObject]@{
+            MountPoint           = [string](Get-AppProperty $d "MountPoint" $MountPoint)
+            ProtectionStatus     = [string](Get-AppProperty $d "ProtectionStatus" "")
+            LockStatus           = [string](Get-AppProperty $d "LockStatus" "")
+            EncryptionMethod     = [string](Get-AppProperty $d "EncryptionMethod" "")
+            VolumeStatus         = [string](Get-AppProperty $d "VolumeStatus" "")
+            EncryptionPercentage = (Get-AppProperty $d "EncryptionPercentage" 0)
+            KeyProtector         = @($protectors)
+        }
+    }
+    return (Get-BitLockerVolume -MountPoint $MountPoint -ErrorAction Stop)
+}
+
+function Invoke-VaultBitLockerUnlock {
+    param([string]$DriveLetter, [string]$Password)
+    $letter = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+    if (Test-UsePrivilegeHelper) {
+        $r = Invoke-PrivilegedHelper -Operation "BitLockerUnlock" -Arguments @{
+            DriveLetter = $letter
+            Password    = $Password
+        }
+        return [PSCustomObject]@{ Success = [bool]$r.Success; Error = [string]$r.Error }
+    }
+    try {
+        $sec = ConvertTo-SecureString $Password -AsPlainText -Force
+        Unlock-BitLocker -MountPoint "${letter}:" -Password $sec -ErrorAction Stop | Out-Null
+        return [PSCustomObject]@{ Success = $true; Error = "" }
+    } catch {
+        return [PSCustomObject]@{ Success = $false; Error = [string]$_.Exception.Message }
+    }
+}
+
 function Test-VaultDiskSpace {
     param([string]$VhdPath, [int]$SizeMB)
     $drive = Split-Path -Qualifier $VhdPath
@@ -221,6 +1045,15 @@ function Test-VaultDiskSpace {
 # ─── HELPER: Run a diskpart script and capture its output/exit code ──────────
 function Invoke-DiskpartScript {
     param([string]$ScriptText)
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "Diskpart" -Arguments @{ ScriptText = $ScriptText }
+        if (-not $hr.Success) {
+            return [PSCustomObject]@{ ExitCode = -1; Output = [string]$hr.Error }
+        }
+        $code = [int](Get-AppProperty $hr.Data "ExitCode" -1)
+        $out  = [string](Get-AppProperty $hr.Data "Output" "")
+        return [PSCustomObject]@{ ExitCode = $code; Output = $out }
+    }
     $tmpScript = Join-Path ([System.IO.Path]::GetTempPath()) ("sv_diskpart_" + [guid]::NewGuid().ToString('N') + ".txt")
     try {
         $ScriptText | Set-Content -Path $tmpScript -Encoding ASCII
@@ -548,8 +1381,23 @@ function Dismount-VaultVHD {
 
     Write-Log "Locking and dismounting vault..."
 
-    # Step 0 — Lock BitLocker BEFORE detaching so the drive re-locks on next attach
+    # Step 0 - Lock BitLocker BEFORE detaching so the drive re-locks on next attach
     if ($DriveLetter) {
+      if (Test-UsePrivilegeHelper) {
+        try {
+            $lr = Invoke-PrivilegedHelper -Operation "BitLockerLock" -Arguments @{ DriveLetter = $DriveLetter }
+            if ($lr.Success) {
+                $action = [string](Get-AppProperty $lr.Data "Action" "Locked")
+                $lmsg = [string](Get-AppProperty $lr.Data "Message" "BitLocker lock completed.")
+                $lvl = if ($action -eq "Locked") { "OK" } else { "INFO" }
+                Write-Log $lmsg $lvl
+            } else {
+                Write-Log "Could not lock BitLocker before dismount (will still detach): $($lr.Error)" "WARN"
+            }
+        } catch {
+            Write-Log "Could not lock BitLocker before dismount (will still detach): $_" "WARN"
+        }
+      } else {
         try {
             $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
             if ($vol.ProtectionStatus -eq "Off" -or $vol.EncryptionMethod -eq "None") {
@@ -572,9 +1420,10 @@ function Dismount-VaultVHD {
         } catch {
             Write-Log "Could not lock BitLocker before dismount (will still detach): $_" "WARN"
         }
+      }
     }
 
-    # Step 1 — Detach the VHD, retrying briefly if Windows is still releasing it
+    # Step 1 - Detach the VHD, retrying briefly if Windows is still releasing it
     $detachOutput = ""
     $detached = $false
     for ($attempt = 1; $attempt -le 3 -and -not $detached; $attempt++) {
@@ -616,6 +1465,23 @@ function Enable-VaultBitLocker {
         [string]$DriveLetter,
         [string]$Password
     )
+
+    if (Test-UsePrivilegeHelper) {
+        Write-Log "Enabling BitLocker encryption on ${DriveLetter}: via privileged helper ..."
+        $hr = Invoke-PrivilegedHelper -Operation "BitLockerEnable" -Arguments @{
+            DriveLetter = $DriveLetter
+            Password    = $Password
+        }
+        if ($hr.Success) {
+            foreach ($m in @(Get-AppProperty $hr.Data "Messages" @())) { Write-Log ([string]$m) "OK" }
+            foreach ($w in @(Get-AppProperty $hr.Data "Warnings" @())) { Write-Log ([string]$w) "WARN" }
+            return $true
+        }
+        foreach ($m in @(Get-AppProperty $hr.Data "Messages" @())) { Write-Log ([string]$m) "OK" }
+        foreach ($w in @(Get-AppProperty $hr.Data "Warnings" @())) { Write-Log ([string]$w) "WARN" }
+        Write-Log "BitLocker failed: $($hr.Error) - vault created WITHOUT encryption. Enable BitLocker manually or recreate the vault." "WARN"
+        return $false
+    }
 
     Write-Log "Enabling BitLocker encryption on ${DriveLetter}: ..."
 
@@ -956,6 +1822,34 @@ function Export-RecoveryKey {
     param([string]$DriveLetter, [string]$SaveTo)
     try {
         if (-not (Test-Path $SaveTo)) { New-Item -ItemType Directory -Path $SaveTo -Force | Out-Null }
+        if (Test-UsePrivilegeHelper) {
+            $hr = Invoke-PrivilegedHelper -Operation "BitLockerRecoveryKey" -Arguments @{
+                DriveLetter = $DriveLetter
+                CreateIfMissing = $true
+                IncludeKey = $true
+            }
+            if (-not $hr.Success) {
+                Write-Log "Recovery key export failed: $($hr.Error)" "ERR"
+                return $false
+            }
+            $recoveryText = [string](Get-AppProperty $hr.Data "RecoveryPassword" "")
+            if ([string]::IsNullOrWhiteSpace($recoveryText)) {
+                $why = [string](Get-AppProperty $hr.Data "Message" "no RecoveryPassword protector found")
+                Write-Log "Recovery key export failed: $why" "ERR"
+                return $false
+            }
+            $keyFile = Join-Path $SaveTo "VaultRecoveryKey_$(Get-Date -Format 'yyyyMMdd').txt"
+            "BitLocker Recovery Key for Vault`r`nDate: $(Get-Date)`r`nKey: $recoveryText" | Set-Content $keyFile -Encoding UTF8
+            if (-not (Test-Path $keyFile)) {
+                Write-Log "Recovery key export failed: file was not written to $SaveTo" "ERR"
+                return $false
+            }
+            Write-Log "Recovery key saved to: $keyFile" "OK"
+            if (Get-Command Set-VaultRecoveryKeyState -ErrorAction SilentlyContinue) {
+                try { $null = Set-VaultRecoveryKeyState -DriveLetter $DriveLetter -ExportedAt ((Get-Date).ToString("o")) } catch { }
+            }
+            return $true
+        }
         $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
         $key = $vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "RecoveryPassword" -and $_.RecoveryPassword } | Select-Object -First 1
 
@@ -984,6 +1878,9 @@ function Export-RecoveryKey {
             return $false
         }
         Write-Log "Recovery key saved to: $keyFile" "OK"
+        if (Get-Command Set-VaultRecoveryKeyState -ErrorAction SilentlyContinue) {
+            try { $null = Set-VaultRecoveryKeyState -DriveLetter $DriveLetter -ExportedAt ((Get-Date).ToString("o")) } catch { }
+        }
         return $true
     } catch {
         Write-Log "Could not export recovery key: $_" "WARN"
@@ -1005,6 +1902,31 @@ function Test-VaultRecoveryKey {
         }
     }
     $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "BitLockerRecoveryKey" -Arguments @{
+            DriveLetter = $DriveLetter
+            CreateIfMissing = [bool]$CreateIfMissing
+            IncludeKey = $false
+        }
+        if (-not $hr.Success) {
+            return [PSCustomObject]@{
+                Ok = $false; HasProtector = $false; KeyId = ""
+                Message = "Recovery key verification error: $($hr.Error)"; CheckedAt = $checkedAt
+            }
+        }
+        $ok = [bool](Get-AppProperty $hr.Data "Ok" $false)
+        $hasProt = [bool](Get-AppProperty $hr.Data "HasProtector" $false)
+        $keyId = [string](Get-AppProperty $hr.Data "KeyId" "")
+        $msg = [string](Get-AppProperty $hr.Data "Message" "Recovery key check completed.")
+        $checked = [string](Get-AppProperty $hr.Data "CheckedAt" $checkedAt)
+        if ($ok -and (Get-Command Set-VaultRecoveryKeyState -ErrorAction SilentlyContinue)) {
+            try { $null = Set-VaultRecoveryKeyState -DriveLetter $DriveLetter -VerifiedAt $checked } catch { }
+        }
+        return [PSCustomObject]@{
+            Ok = $ok; HasProtector = $hasProt; KeyId = $keyId
+            Message = $msg; CheckedAt = $checked
+        }
+    }
     try {
         $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
         $getKey = {
@@ -1041,6 +1963,9 @@ function Test-VaultRecoveryKey {
                 Ok = $false; HasProtector = $true; KeyId = [string]$key.KeyProtectorId
                 Message = "Recovery key format is invalid (expected 48 digits)."; CheckedAt = $checkedAt
             }
+        }
+        if (Get-Command Set-VaultRecoveryKeyState -ErrorAction SilentlyContinue) {
+            try { $null = Set-VaultRecoveryKeyState -DriveLetter $DriveLetter -VerifiedAt $checkedAt } catch { }
         }
         return [PSCustomObject]@{
             Ok = $true; HasProtector = $true; KeyId = [string]$key.KeyProtectorId
@@ -1191,7 +2116,7 @@ function Get-VaultSmartcardProtectors {
     if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return @() }
     $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
     try {
-        $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
+        $vol = Get-VaultBitLockerVolumeState -MountPoint $mount
         return @($vol.KeyProtector | Where-Object { $_.KeyProtectorType -eq "PublicKey" })
     } catch { return @() }
 }
@@ -1206,6 +2131,20 @@ function Add-VaultSmartcardProtector {
     $thumb = (([string]$Thumbprint).Trim().ToUpperInvariant()) -replace '\s', ''
     if ($thumb -notmatch '^[0-9A-F]{40}$') {
         $res.Message = "Invalid certificate thumbprint (expected 40 hex characters)."
+        return [PSCustomObject]$res
+    }
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "BitLockerSmartcardAdd" -Arguments @{
+            DriveLetter = $DriveLetter
+            Thumbprint  = $thumb
+        }
+        if (-not $hr.Success) {
+            $res.Message = [string]$hr.Error
+            return [PSCustomObject]$res
+        }
+        $res.Success = [bool](Get-AppProperty $hr.Data "Success" $true)
+        $res.KeyProtectorId = [string](Get-AppProperty $hr.Data "KeyProtectorId" "")
+        $res.Message = [string](Get-AppProperty $hr.Data "Message" "")
         return [PSCustomObject]$res
     }
     $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
@@ -1641,7 +2580,7 @@ function Unlock-VaultBitLocker {
 
     # Check if BitLocker is active on this drive
     try {
-        $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+        $vol = Get-VaultBitLockerVolumeState -MountPoint "${DriveLetter}:"
     } catch {
         # BitLocker cmdlet not available or drive not encrypted — nothing to do
         Write-Log "BitLocker check skipped (not available or not encrypted)." "INFO"
@@ -1674,8 +2613,8 @@ function Unlock-VaultBitLocker {
             if ($hello.Verified) {
                 Write-Log "Windows Hello verification passed for ${DriveLetter}:." "OK"
                 try {
-                    $secHello = ConvertTo-SecureString $savedPwd -AsPlainText -Force
-                    Unlock-BitLocker -MountPoint "${DriveLetter}:" -Password $secHello -ErrorAction Stop
+                    $helloUnlock = Invoke-VaultBitLockerUnlock -DriveLetter $DriveLetter -Password $savedPwd
+                    if (-not $helloUnlock.Success) { throw $helloUnlock.Error }
                     if (Wait-VaultDrivePath -DriveLetter $DriveLetter -TimeoutSeconds 20) {
                         Write-Log "BitLocker drive ${DriveLetter}: unlocked via Windows Hello + saved DPAPI password." "OK"
                         return $true
@@ -1799,8 +2738,8 @@ function Unlock-VaultBitLocker {
         if ([string]::IsNullOrWhiteSpace($enteredPwd)) { continue }
 
         try {
-            $secPwd = ConvertTo-SecureString $enteredPwd -AsPlainText -Force
-            Unlock-BitLocker -MountPoint "${DriveLetter}:" -Password $secPwd -ErrorAction Stop
+            $unlockRes = Invoke-VaultBitLockerUnlock -DriveLetter $DriveLetter -Password $enteredPwd
+            if (-not $unlockRes.Success) { throw $unlockRes.Error }
             if (-not (Wait-VaultDrivePath -DriveLetter $DriveLetter -TimeoutSeconds 20)) {
                 Write-Log "BitLocker unlocked but drive ${DriveLetter}:\ did not become accessible." "ERR"
                 Show-MessageBox (
@@ -1960,6 +2899,9 @@ function Get-DefaultVaultSettings {
         PasswordRotationDays = 90
         UseWindowsHelloUnlock = $false
         AutoLockMinutes = 0
+        # ADV-08: recovery-key tracking for protection health
+        RecoveryKeyExportedAt = ""
+        RecoveryKeyVerifiedAt = ""
         # ADV-06: immutable offsite copies
         OffsiteProvider = "Off"
         OffsiteLocalPath = ""
@@ -2833,6 +3775,16 @@ function Load-Config {
 # set/clear the vault file's read-only attribute on lock/open.
 function Grant-CFAHostAccess {
     param([string]$ExePath = "")
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "CfaAllowAttrib" -Arguments @{ ExePath = $ExePath }
+        if ($hr.Success -and [bool](Get-AppProperty $hr.Data "Changed" $false)) {
+            $msg = [string](Get-AppProperty $hr.Data "Message" "CFA: allowed attrib.exe so SecureVault can manage the vault file read-only attribute.")
+            Write-Log $msg "INFO"
+            return $true
+        }
+        if (-not $hr.Success) { Write-Log "CFA: could not allow attrib.exe through CFA: $($hr.Error)" "WARN" }
+        return $false
+    }
     try {
         $mp = Get-MpPreference -ErrorAction Stop
         if ([int]$mp.EnableControlledFolderAccess -eq 0) { return $false }
@@ -2854,8 +3806,26 @@ function Grant-CFAHostAccess {
 # ─── PROTECTION LAYER 2: Read-Only attribute ─────────────────────────────────
 function Set-VaultReadOnly {
     param([string]$VhdPath, [bool]$ReadOnly)
-    $state    = if ($ReadOnly) { "READ-ONLY — ransomware resistant" } else { "writable — ready for backup" }
+    $state    = if ($ReadOnly) { "READ-ONLY - ransomware resistant" } else { "writable - ready for backup" }
     $attribOp = if ($ReadOnly) { "+R" } else { "-R" }
+
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "ReadOnly" -Arguments @{
+            VhdPath = $VhdPath
+            ReadOnly = [bool]$ReadOnly
+        }
+        $msg = if ($hr.Success) {
+            [string](Get-AppProperty $hr.Data "Message" "Vault file attribute set.")
+        } else {
+            [string]$hr.Error
+        }
+        if ($hr.Success) {
+            Write-Log ("Vault file attribute: $state ($msg)") "OK"
+            return $true
+        }
+        Write-Log ("Could not set vault file attribute to '$state': $msg") "WARN"
+        return $false
+    }
 
     # Already in the desired state — nothing to change
     try {
@@ -2922,6 +3892,17 @@ function Set-VaultReadOnly {
 function Enable-ShadowCopy {
     param([string]$VhdPath)
     $drive = Split-Path -Qualifier $VhdPath    # e.g.  D:
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "ShadowCopy" -Arguments @{ VhdPath = $VhdPath }
+        if ($hr.Success) {
+            $msg = [string](Get-AppProperty $hr.Data "Message" "VSS snapshot created.")
+            Write-Log $msg "OK"
+            return $true
+        }
+        $emsg = if ($hr.Error) { $hr.Error } else { [string](Get-AppProperty $hr.Data "Message" "VSS snapshot failed.") }
+        Write-Log $emsg "WARN"
+        return $false
+    }
     try {
         Write-Log "Configuring Shadow Copies (VSS) on ${drive} ..."
         # Set up shadow storage (10 % of the drive, silently ignore if already exists)
@@ -2945,6 +3926,18 @@ function Enable-ShadowCopy {
 # ─── PROTECTION LAYER 4: Controlled Folder Access ────────────────────────────
 function Enable-CFA {
     param([string]$VaultFolder)
+    if (Test-UsePrivilegeHelper) {
+        Write-Log "Enabling Controlled Folder Access for: $VaultFolder ..."
+        $hr = Invoke-PrivilegedHelper -Operation "CfaEnable" -Arguments @{ VaultFolder = $VaultFolder }
+        if ($hr.Success) {
+            Write-Log ([string](Get-AppProperty $hr.Data "Message" "CFA ON.")) "OK"
+            $attribMsg = [string](Get-AppProperty $hr.Data "AllowAttribMessage" "")
+            if ($attribMsg) { Write-Log $attribMsg "INFO" }
+            return
+        }
+        Write-Log "CFA: $($hr.Error)" "WARN"
+        return
+    }
     try {
         Write-Log "Enabling Controlled Folder Access for: $VaultFolder ..."
         Set-MpPreference -EnableControlledFolderAccess Enabled -ErrorAction Stop
@@ -4220,6 +5213,57 @@ function Set-VaultPasswordChangedAt {
     return [bool]$changed
 }
 
+# ADV-08: persist when the vault recovery key was exported/verified so the
+# protection health dashboard can flag a missing recovery-key export.
+function Set-VaultRecoveryKeyState {
+    param(
+        [string]$VaultId = $script:SelectedVaultId,
+        [string]$DriveLetter = "",
+        [string]$ExportedAt = "",
+        [string]$VerifiedAt = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($ExportedAt) -and [string]::IsNullOrWhiteSpace($VerifiedAt)) { return $false }
+    $vid = if ([string]::IsNullOrWhiteSpace($VaultId)) { "primary" } else { [string]$VaultId }
+    if (-not [string]::IsNullOrWhiteSpace($DriveLetter)) {
+        $ltr = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+        foreach ($raw in @($script:ProfileVaults)) {
+            $h = ConvertTo-VaultEntryHashtable -Entry $raw -DefaultId $vid -FallbackName $script:SelectedVaultName
+            if (([string]$h['MountLetter']).ToUpperInvariant() -eq $ltr) {
+                $vid = [string]$h['Id']
+                break
+            }
+        }
+    }
+    $tv = Get-Variable -Name txtVhdPath -Scope Script -ErrorAction SilentlyContinue
+    $cl = Get-Variable -Name cmbLetter -Scope Script -ErrorAction SilentlyContinue
+    $applyState = {
+        $updated = $false
+        $newList = New-Object System.Collections.Generic.List[object]
+        foreach ($raw in @($script:ProfileVaults)) {
+            $h = ConvertTo-VaultEntryHashtable -Entry $raw -DefaultId $vid -FallbackName $script:SelectedVaultName
+            if ([string]$h['Id'] -eq $vid) {
+                if (-not [string]::IsNullOrWhiteSpace($ExportedAt)) { $h['RecoveryKeyExportedAt'] = $ExportedAt }
+                if (-not [string]::IsNullOrWhiteSpace($VerifiedAt)) { $h['RecoveryKeyVerifiedAt'] = $VerifiedAt }
+                $updated = $true
+            }
+            $newList.Add($h)
+        }
+        if ($updated) { $script:ProfileVaults = @($newList.ToArray()) }
+        return $updated
+    }
+    $changed = & $applyState
+    if (-not $changed -and $tv -and $tv.Value -and $cl -and $cl.Value) {
+        try {
+            $null = Sync-CurrentVaultEntry
+            $changed = & $applyState
+        } catch { }
+    }
+    if ($changed -and $tv -and $tv.Value) {
+        if (Get-Command Save-Config -ErrorAction SilentlyContinue) { try { Save-Config } catch { } }
+    }
+    return [bool]$changed
+}
+
 function Update-PasswordAgeStatus {
     if (-not $script:lblPasswordAge) { return }
     $entry = Get-SelectedVaultEntry
@@ -4937,6 +5981,18 @@ function ConvertTo-AuditLogDetails {
     return $s
 }
 
+function ConvertFrom-AuditJson {
+    param([string]$Text)
+    # PowerShell 7.5+ parses ISO date strings into DateTime by default, which
+    # would change Timestamp text and break hash verification on read-back.
+    # Keep every field as its original JSON string for stable hashing.
+    $cmd = Get-Command ConvertFrom-Json -ErrorAction SilentlyContinue
+    if ($cmd -and (@($cmd.Parameters.Keys) -contains 'DateKind')) {
+        return ($Text | ConvertFrom-Json -DateKind String -ErrorAction Stop)
+    }
+    return ($Text | ConvertFrom-Json -ErrorAction Stop)
+}
+
 function Get-AuditEntryField {
     param($Entry, [string]$Name, [string]$Default = "")
     if ($null -eq $Entry) { return $Default }
@@ -5001,27 +6057,21 @@ function Add-AuditLogEntry {
         New-Item -ItemType Directory -Path $dir -Force | Out-Null
     }
 
+    # Refuse to extend a log that already fails verification. Otherwise a
+    # deleted tail (or edited entry) could be hidden by the next append and the
+    # new head anchor would legitimise the truncated chain.
+    $logExists  = Test-Path -LiteralPath $lp -PathType Leaf
+    $headExists = Test-Path -LiteralPath $hp -PathType Leaf
     $lastSeq  = 0
     $prevHash = "GENESIS"
-    if (Test-Path -LiteralPath $lp -PathType Leaf) {
-        $raw = [System.IO.File]::ReadAllText($lp, [System.Text.Encoding]::UTF8)
-        if (-not [string]::IsNullOrEmpty($raw)) {
-            $lines = @($raw -split "`r?`n" | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
-            if ($lines.Count -gt 0) {
-                $lastLine = [string]$lines[$lines.Count - 1]
-                try {
-                    $lastEntry = $lastLine | ConvertFrom-Json -ErrorAction Stop
-                } catch {
-                    throw "Audit log tail is not valid JSON; refusing to append."
-                }
-                $seqRaw  = Get-AuditEntryField $lastEntry 'Seq'
-                $hashRaw = Get-AuditEntryField $lastEntry 'Hash'
-                if ([string]::IsNullOrWhiteSpace($seqRaw) -or [string]::IsNullOrWhiteSpace($hashRaw)) {
-                    throw "Audit log tail is missing Seq/Hash; refusing to append."
-                }
-                $lastSeq  = [int]$seqRaw
-                $prevHash = $hashRaw
-            }
+    if ($logExists -or $headExists) {
+        $pre = Test-AuditLog -LogPath $lp -HeadPath $hp
+        if (-not $pre.Valid) {
+            throw "Existing audit log failed verification; refusing to append: $($pre.Error)"
+        }
+        if ($pre.Exists) {
+            $lastSeq  = [int]$pre.LastSeq
+            $prevHash = [string]$pre.LastHash
         }
     }
 
@@ -5144,7 +6194,7 @@ function Get-AuditLogEntries {
     foreach ($line in @($raw -split "`r?`n")) {
         if ([string]::IsNullOrWhiteSpace($line)) { continue }
         try {
-            $e = $line | ConvertFrom-Json -ErrorAction Stop
+            $e = ConvertFrom-AuditJson -Text $line
             if ($null -ne $e) { $entries.Add($e) | Out-Null }
         } catch { }
     }
@@ -5177,7 +6227,7 @@ function Test-AuditLog {
             $result.AnchorChecked = $true
             try {
                 $headRaw = [System.IO.File]::ReadAllText($hp, [System.Text.Encoding]::UTF8)
-                $headObj = $headRaw | ConvertFrom-Json -ErrorAction Stop
+                $headObj = ConvertFrom-AuditJson -Text $headRaw
                 $aSeqRaw = Get-AuditEntryField $headObj 'LastSeq'
                 if ([string]::IsNullOrWhiteSpace($aSeqRaw)) { $aSeqRaw = Get-AuditEntryField $headObj 'Count' }
                 [void][int]::TryParse($aSeqRaw, [ref]$anchorSeq)
@@ -5227,7 +6277,7 @@ function Test-AuditLog {
         for ($i = 0; $i -lt $lines.Count; $i++) {
             $lineNo = $i + 1
             try {
-                $e = $lines[$i] | ConvertFrom-Json -ErrorAction Stop
+                $e = ConvertFrom-AuditJson -Text $lines[$i]
             } catch {
                 $result.Valid = $false
                 $result.BrokenAt = $lineNo
@@ -6970,6 +8020,25 @@ function Invoke-BitLockerPasswordChange {
         return [PSCustomObject]$res
     }
 
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "BitLockerChangePassword" -Arguments @{
+            DriveLetter = $letter
+            NewPassword = $NewPassword
+        }
+        if (-not $hr.Success) {
+            $res.Message = "Could not change the password protector: $($hr.Error)"
+            return [PSCustomObject]$res
+        }
+        $d = $hr.Data
+        $res.Success = [bool](Get-AppProperty $d "Success" $false)
+        $res.Action = [string](Get-AppProperty $d "Action" "")
+        $res.ProtectorId = [string](Get-AppProperty $d "ProtectorId" "")
+        $res.OldProtectorId = [string](Get-AppProperty $d "OldProtectorId" "")
+        $res.ErrorCode = [int](Get-AppProperty $d "ErrorCode" 0)
+        $res.Message = [string](Get-AppProperty $d "Message" "")
+        return [PSCustomObject]$res
+    }
+
     try {
         $vol = Get-BitLockerVolume -MountPoint "${letter}:" -ErrorAction Stop
         if ($vol.LockStatus -ne "Unlocked") {
@@ -7074,10 +8143,10 @@ function Change-VaultPassword {
     }
 
     try {
-        $vol = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+        $vol = Get-VaultBitLockerVolumeState -MountPoint "${DriveLetter}:"
     } catch {
         Write-Log "Change password error: $_" "ERR"
-        Show-MessageBox ("Could not read BitLocker status for ${DriveLetter}:`n`n$_`n`nMake sure the vault is open and SecureVault is running as Administrator.") `
+        Show-MessageBox ("Could not read BitLocker status for ${DriveLetter}:`n`n$_`n`nMake sure the vault is open and SecureVault can reach the privileged helper.") `
             "Change Password Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
         return $false
     }
@@ -8545,6 +9614,19 @@ function Test-WormDenyAce {
 
 function Set-WormMode {
     param([string]$FolderPath, [bool]$Enable)
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "WormSet" -Arguments @{
+            FolderPath = $FolderPath
+            Enable = [bool]$Enable
+        }
+        if ($hr.Success) {
+            $msg = [string](Get-AppProperty $hr.Data "Message" "WORM mode updated.")
+            Write-Log $msg "OK"
+            return $true
+        }
+        Write-Log "WORM mode error: $($hr.Error)" "WARN"
+        return $false
+    }
     try {
         $acl = Get-Acl $FolderPath
         $sid = [System.Security.Principal.SecurityIdentifier]"S-1-1-0"  # Everyone
@@ -8782,6 +9864,55 @@ function New-BackupReport {
         if ($offSummary.Level -eq 'ok') { $offClass = 'ok' }
         elseif ($offSummary.Level -eq 'error') { $offClass = 'err' }
     }
+
+    $auditSummary = $null
+    try { $auditSummary = Get-AuditLogSummary } catch { $auditSummary = $null }
+    $auditStatus = 'Unavailable'
+    $auditClass = ''
+    $auditEvents = 'N/A'
+    $auditFailed = 0
+    $auditLast = 'None'
+    $auditLog = 'N/A'
+    $auditHead = 'N/A'
+    $auditMessage = 'Audit summary unavailable'
+    if ($null -ne $auditSummary) {
+        $auditStatus = & $enc $auditSummary.StatusText
+        if ($auditSummary.Level -eq 'ok') { $auditClass = 'ok' }
+        elseif ($auditSummary.Level -eq 'error') { $auditClass = 'err' }
+        $auditEvents = & $enc $auditSummary.EventsText
+        $auditFailed = [int]$auditSummary.FailedCount
+        $auditLast = & $enc $auditSummary.LastText
+        $auditLog = & $enc $auditSummary.LogPath
+        $auditHead = & $enc $auditSummary.HeadPath
+        $auditMessage = & $enc $auditSummary.Message
+    }
+    $healthReport = $null
+    try {
+        $healthReport = Get-ProtectionHealthReport -VaultPath $(if ($vhdPath -eq 'N/A') { '' } else { $vhdPath })
+    } catch { $healthReport = $null }
+    $healthOverall = 'Unavailable'
+    $healthClass = ''
+    $healthLive = 'N/A'
+    $healthTimeline = 'N/A'
+    $healthFlags = 'N/A'
+    $healthRowsHtml = "<tr><td colspan='3'>Health report unavailable</td></tr>"
+    if ($null -ne $healthReport) {
+        $healthOverall = & $enc $healthReport.OverallText
+        if ($healthReport.OverallLevel -eq 'ok') { $healthClass = 'ok' }
+        elseif ($healthReport.OverallLevel -eq 'error') { $healthClass = 'err' }
+        else { $healthClass = 'warn' }
+        $healthLive = & $enc $healthReport.LiveLine
+        $healthTimeline = & $enc $healthReport.TimelineLine
+        $healthFlags = & $enc $healthReport.FlagsLine
+        $layerRows = foreach ($ly in @($healthReport.Layers)) {
+            $lyClass = if ($ly.Level -eq 'ok') { 'ok' } elseif ($ly.Level -eq 'error') { 'err' } elseif ($ly.Level -eq 'warn') { 'warn' } else { '' }
+            $lyName = & $enc $ly.Name
+            $lyStatus = & $enc $ly.Status
+            $lyDetail = & $enc $ly.Detail
+            "<tr><td>$lyName</td><td class='$lyClass'>$lyStatus</td><td style='font-size:11px'>$lyDetail</td></tr>"
+        }
+        if (@($layerRows).Count -gt 0) { $healthRowsHtml = (@($layerRows) -join "`n") }
+    }
     $html = @"
 <!DOCTYPE html><html><head><meta charset="UTF-8">
 <title>SecureVault Backup Report</title>
@@ -8791,7 +9922,7 @@ h1{color:#00c8a0;font-size:22px}h2{color:#6e789b;font-size:14px;margin-top:24px}
 table{border-collapse:collapse;width:100%;margin-top:8px}
 th{background:#191d2d;color:#00c8a0;padding:8px 10px;text-align:left;font-size:12px}
 td{padding:7px 10px;border-bottom:1px solid #2d3450;font-size:12px}
-.ok{color:#00d278}.err{color:#ff5064}.badge{background:#191d2d;padding:4px 10px;border-radius:4px;display:inline-block;margin:4px}
+.ok{color:#00d278}.err{color:#ff5064}.warn{color:#ffb020}.badge{background:#191d2d;padding:4px 10px;border-radius:4px;display:inline-block;margin:4px}
 </style></head><body>
 <h1>SecureVault Backup Report</h1>
 <span class='badge'>Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm')</span>
@@ -8822,6 +9953,28 @@ $rows
 <tr><td>Manifest hash chain</td><td>Chained history (use Verify Vault)</td></tr>
 <tr><td>Last verification</td><td>$vSummary</td></tr>
 <tr><td>Last restore drill</td><td>$dSummary</td></tr>
+<tr><td>Tamper-evident audit log</td><td class='$auditClass'>$auditStatus</td></tr>
+</table>
+<h2>Audit Log (ADV-07)</h2>
+<table><tr><th>Property</th><th>Value</th></tr>
+<tr><td>Verification</td><td class='$auditClass'>$auditStatus</td></tr>
+<tr><td>Verification detail</td><td>$auditMessage</td></tr>
+<tr><td>Event counts</td><td>$auditEvents</td></tr>
+<tr><td>Failed / warning events</td><td>$auditFailed</td></tr>
+<tr><td>Last event</td><td>$auditLast</td></tr>
+<tr><td>Log file</td><td style='font-size:11px'>$auditLog</td></tr>
+<tr><td>Head anchor</td><td style='font-size:11px'>$auditHead</td></tr>
+</table>
+<h2>Protection Health (ADV-08)</h2>
+<table><tr><th>Property</th><th>Value</th></tr>
+<tr><td>Overall health</td><td class='$healthClass'>$healthOverall</td></tr>
+<tr><td>Live vault state and encryption</td><td>$healthLive</td></tr>
+<tr><td>Last backup / verification / drill</td><td>$healthTimeline</td></tr>
+<tr><td>Flags</td><td>$healthFlags</td></tr>
+</table>
+<h2>Protection Health Layers</h2>
+<table><tr><th>Layer</th><th>Status</th><th>Detail / exact failure reason</th></tr>
+$healthRowsHtml
 </table>
 <h2>Profile Vaults ($encProfile)</h2>
 <table><tr><th>Name</th><th>VHD Path</th><th>Mount Letter</th><th>Status</th><th>Last Backup</th><th>Size</th></tr>
@@ -9077,6 +10230,1045 @@ function Get-BackupTaskMeta {
     }
 }
 
+# ─── ADV-08: PROTECTION HEALTH DASHBOARD HELPERS ─────────────────────────────
+function Get-HealthProperty {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name) -and $null -ne $Object[$Name]) { return $Object[$Name] }
+        return $Default
+    }
+    $m = @($Object.PSObject.Properties.Match($Name))
+    if ($m.Count -gt 0) {
+        $v = $Object.$Name
+        if ($null -ne $v) { return $v }
+    }
+    return $Default
+}
+
+function ConvertTo-HealthDate {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    try {
+        return [datetime]::Parse($Value,
+            [System.Globalization.CultureInfo]::InvariantCulture,
+            ([System.Globalization.DateTimeStyles]::RoundtripKind -bor [System.Globalization.DateTimeStyles]::AllowWhiteSpaces))
+    } catch {
+        try { return [datetime]::Parse($Value) } catch { return $null }
+    }
+}
+
+function Format-HealthDateValue {
+    param($Value)
+    if ($null -eq $Value) { return "" }
+    if ($Value -is [datetime]) {
+        if ($Value -le [datetime]::MinValue.AddYears(1)) { return "" }
+        return $Value.ToString('yyyy-MM-dd HH:mm')
+    }
+    $s = [string]$Value
+    if ([string]::IsNullOrWhiteSpace($s)) { return "" }
+    $d = ConvertTo-HealthDate $s
+    if ($null -ne $d) { return $d.ToString('yyyy-MM-dd HH:mm') }
+    return $s
+}
+
+function New-HealthLayer {
+    param(
+        [string]$Key,
+        [string]$Name,
+        [string]$Status,
+        [string]$Level,
+        [string]$Detail,
+        [string]$Reason = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($Reason) -and ($Level -eq 'error' -or $Level -eq 'warn')) {
+        $Reason = $Detail
+    }
+    return [PSCustomObject]@{
+        Key    = $Key
+        Name   = $Name
+        Status = $Status
+        Level  = $Level
+        Detail = $Detail
+        Reason = $Reason
+    }
+}
+
+function Get-HealthTaskRecords {
+    $records = New-Object System.Collections.Generic.List[object]
+    try {
+        foreach ($t in @(Get-AllBackupTasks)) {
+            if ($null -eq $t) { continue }
+            $meta = Get-BackupTaskMeta -Task $t
+            $info = $null
+            try { $info = Get-ScheduledTaskInfo -TaskName $t.TaskName -ErrorAction SilentlyContinue } catch { $info = $null }
+            $lastResult = $null
+            $lastRun = $null
+            $nextRun = $null
+            $missed = 0
+            if ($null -ne $info) {
+                $lastResult = Get-HealthProperty $info 'LastTaskResult' $null
+                $lastRun = Get-HealthProperty $info 'LastRunTime' $null
+                $nextRun = Get-HealthProperty $info 'NextRunTime' $null
+                $rawMissed = Get-HealthProperty $info 'NumberOfMissedRuns' 0
+                if ("$rawMissed" -match '^\d+$') { $missed = [int]$rawMissed }
+            }
+            $records.Add([PSCustomObject]@{
+                TaskName    = [string]$t.TaskName
+                Profile     = [string]$meta.Profile
+                VaultId     = [string]$meta.VaultId
+                VaultName   = [string]$meta.VaultName
+                State       = [string]$t.State
+                LastResult  = $lastResult
+                LastRunTime = $lastRun
+                NextRunTime = $nextRun
+                MissedRuns  = $missed
+            }) | Out-Null
+        }
+    } catch { }
+    return @($records.ToArray())
+}
+
+function Get-HealthLastLockInfo {
+    param([string]$LogPath = "")
+    $result = [PSCustomObject]@{
+        Timestamp = ""
+        Result    = ""
+        Warnings  = @()
+        Details   = ""
+    }
+    try {
+        $lp = if ([string]::IsNullOrWhiteSpace($LogPath)) { $script:AuditLogPath } else { $LogPath }
+        if ([string]::IsNullOrWhiteSpace($lp)) { return $result }
+        $entries = @(Get-AuditLogEntries -LogPath $lp)
+        for ($i = $entries.Count - 1; $i -ge 0; $i--) {
+            $e = $entries[$i]
+            if ($null -eq $e) { continue }
+            if (([string](Get-HealthProperty $e 'Event' '')) -ine 'Lock') { continue }
+            $details = [string](Get-HealthProperty $e 'Details' '')
+            $warnings = New-Object System.Collections.Generic.List[string]
+            $marker = '; warnings: '
+            $idx = $details.IndexOf($marker)
+            if ($idx -lt 0 -and $details.StartsWith('warnings: ')) {
+                $idx = 0
+                $marker = 'warnings: '
+            }
+            if ($idx -ge 0) {
+                $rawWarn = $details.Substring($idx + $marker.Length)
+                if (-not [string]::IsNullOrWhiteSpace($rawWarn)) {
+                    foreach ($w in @($rawWarn -split ' \| ')) {
+                        if (-not [string]::IsNullOrWhiteSpace($w)) { $warnings.Add([string]$w) | Out-Null }
+                    }
+                }
+            }
+            return [PSCustomObject]@{
+                Timestamp = [string](Get-HealthProperty $e 'Timestamp' '')
+                Result    = [string](Get-HealthProperty $e 'Result' '')
+                Warnings  = @($warnings.ToArray())
+                Details   = $details
+            }
+        }
+    } catch { }
+    return $result
+}
+
+function Get-ProtectionHealthReport {
+    param(
+        $Entry = $null,
+        [string]$VaultPath = "",
+        [string]$DriveLetter = "",
+        [bool]$IsOpen = $false,
+        $History = $null,
+        $Tasks = $null,
+        $BitLockerVolume = $null,
+        $CfaPreference = $null,
+        [string[]]$LockWarnings = $null,
+        [string]$LastLockAt = "",
+        [datetime]$Now = (Get-Date),
+        [int]$StaleDays = 7,
+        [string]$OffsiteStatusPath = ""
+    )
+
+    $entrySupplied = $null -ne $Entry
+    if ($null -eq $Entry) {
+        try { $Entry = Get-SelectedVaultEntry } catch { $Entry = $null }
+    }
+    if ($null -eq $Entry) {
+        $fallback = @{}
+        $defs = Get-DefaultVaultSettings
+        foreach ($k in @($defs.Keys)) { $fallback[$k] = $defs[$k] }
+        $tv = Get-Variable -Name txtVhdPath -Scope Script -ErrorAction SilentlyContinue
+        if ($tv -and $tv.Value) { $fallback['VhdPath'] = [string]$tv.Value.Text.Trim() }
+        $cl = Get-Variable -Name cmbLetter -Scope Script -ErrorAction SilentlyContinue
+        if ($cl -and $cl.Value -and $cl.Value.SelectedIndex -ge 0) { $fallback['DriveLetterIdx'] = [int]$cl.Value.SelectedIndex }
+        $Entry = $fallback
+    }
+    if ($StaleDays -lt 0) { $StaleDays = 0 }
+
+    $selectedId = if ([string]::IsNullOrWhiteSpace($script:SelectedVaultId)) { 'primary' } else { [string]$script:SelectedVaultId }
+    $selectedName = if ([string]::IsNullOrWhiteSpace($script:SelectedVaultName)) { 'Main Vault' } else { [string]$script:SelectedVaultName }
+    $vaultId = [string](Get-VaultEntryField $Entry 'Id' $selectedId)
+    if ([string]::IsNullOrWhiteSpace($vaultId)) { $vaultId = $selectedId }
+    $vaultName = [string](Get-VaultEntryField $Entry 'Name' $selectedName)
+    if ([string]::IsNullOrWhiteSpace($vaultName)) { $vaultName = $selectedName }
+
+    $vhdPath = [string]$VaultPath
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) { $vhdPath = [string](Get-VaultEntryField $Entry 'VhdPath' '') }
+    if ([string]::IsNullOrWhiteSpace($vhdPath) -and $vaultId -eq $selectedId) {
+        $tv = Get-Variable -Name txtVhdPath -Scope Script -ErrorAction SilentlyContinue
+        if ($tv -and $tv.Value) { $vhdPath = [string]$tv.Value.Text.Trim() }
+    }
+
+    $forceOpen = $false
+    if ($PSBoundParameters.ContainsKey('IsOpen')) { $forceOpen = [bool]$PSBoundParameters['IsOpen'] }
+    $isOpen = $forceOpen
+    if (-not $isOpen -and $script:VaultMountLetter -and $vaultId -eq $selectedId) { $isOpen = $true }
+
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) {
+        if ($isOpen -and $script:VaultMountLetter) { $DriveLetter = [string]$script:VaultMountLetter }
+        else { $DriveLetter = [string](Get-VaultEntryField $Entry 'MountLetter' '') }
+    }
+    $DriveLetter = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+
+    $chkEncrypt  = [bool](Get-VaultEntryField $Entry 'ChkEncrypt' $true)
+    $chkReadOnly = [bool](Get-VaultEntryField $Entry 'ChkReadOnly' $true)
+    $chkVSS      = [bool](Get-VaultEntryField $Entry 'ChkVSS' $true)
+    $chkCFA      = [bool](Get-VaultEntryField $Entry 'ChkCFA' $true)
+    $chkWorm     = [bool](Get-VaultEntryField $Entry 'ChkWorm' $false)
+    $secondaryPath = [string](Get-VaultEntryField $Entry 'SecondaryPath' '')
+    if ([string]::IsNullOrWhiteSpace($OffsiteStatusPath)) { $OffsiteStatusPath = Get-OffsiteStatusPath }
+
+    if ($null -eq $History) {
+        try { $History = @(Get-BackupHistory) } catch { $History = @() }
+    }
+    $histList = @($History)
+
+    if ($null -eq $Tasks) {
+        $taskRecords = @(Get-HealthTaskRecords)
+    } else {
+        $taskRecords = @($Tasks)
+    }
+
+    $lockInfo = $null
+    if ($PSBoundParameters.ContainsKey('LockWarnings')) {
+        $lw = @()
+        if ($null -ne $LockWarnings) { $lw = @($LockWarnings) }
+        $lockInfo = [PSCustomObject]@{
+            Timestamp = $LastLockAt
+            Result    = if ($lw.Count -gt 0) { 'WARN' } else { 'OK' }
+            Warnings  = @($lw)
+            Details   = ''
+        }
+    } else {
+        $lockInfo = Get-HealthLastLockInfo
+        if (-not [string]::IsNullOrWhiteSpace($LastLockAt)) { $lockInfo.Timestamp = $LastLockAt }
+    }
+    $lockWarningList = @()
+    if ($null -ne $lockInfo) { $lockWarningList = @($lockInfo.Warnings) }
+    $findLockWarning = {
+        param([string]$Pattern)
+        foreach ($w in $lockWarningList) {
+            $text = [string]$w
+            if ($text -match $Pattern) { return $text }
+        }
+        return ''
+    }
+
+    $flagCodes = New-Object System.Collections.Generic.List[string]
+    $flagMessages = New-Object System.Collections.Generic.List[string]
+    $addFlag = {
+        param([string]$Code, [string]$Message)
+        if (-not $flagCodes.Contains($Code)) {
+            $flagCodes.Add($Code) | Out-Null
+            $flagMessages.Add($Message) | Out-Null
+        }
+    }
+
+    $layers = New-Object System.Collections.Generic.List[object]
+
+    $vhdExists = $false
+    if (-not [string]::IsNullOrWhiteSpace($vhdPath)) {
+        try { $vhdExists = Test-Path -LiteralPath $vhdPath -PathType Leaf } catch { $vhdExists = $false }
+    }
+    $sizeGB = 0
+    $vhdIsReadOnly = $false
+    if ($vhdExists) {
+        try {
+            $vhdItem = Get-Item -LiteralPath $vhdPath -Force -ErrorAction Stop
+            $sizeGB = [Math]::Round($vhdItem.Length / 1GB, 2)
+            $vhdIsReadOnly = [bool]$vhdItem.IsReadOnly
+        } catch { }
+    }
+    $vhdIsWritable = $vhdExists -and (-not $vhdIsReadOnly)
+
+    # ── Live vault state and BitLocker encryption ──────────────────────────
+    $liveState = 'Not configured'
+    $liveLevel = 'error'
+    $liveShort = 'NO VAULT'
+    $liveDetail = ''
+    $encryptionStatus = 'Unavailable'
+    $blQueryError = ''
+    $volume = $BitLockerVolume
+    $volumeSupplied = $null -ne $BitLockerVolume
+
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        $liveState = 'Not configured'
+        $liveLevel = 'error'
+        $liveShort = 'NO VAULT'
+        $liveDetail = 'No vault file path is configured.'
+        $encryptionStatus = 'Unavailable — no vault configured'
+        $layers.Add((New-HealthLayer 'vault' 'Vault' 'FAIL' 'error' 'No vault file path is configured. Choose or create a vault in Section ①.')) | Out-Null
+        $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'FAIL' 'error' 'BitLocker status unavailable — no vault is configured.')) | Out-Null
+        & $addFlag 'VaultUnavailable' 'Vault not configured'
+    } elseif (-not $vhdExists) {
+        $liveState = 'VHD missing'
+        $liveLevel = 'error'
+        $liveShort = 'VHD MISSING'
+        $liveDetail = "Vault file not found: $vhdPath"
+        $encryptionStatus = 'Unavailable — vault file missing'
+        $layers.Add((New-HealthLayer 'vault' 'Vault' 'FAIL' 'error' "Vault file not found: $vhdPath")) | Out-Null
+        $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'FAIL' 'error' "Cannot verify BitLocker encryption: vault file not found at $vhdPath.")) | Out-Null
+        & $addFlag 'VaultUnavailable' "Vault file not found: $vhdPath"
+    } elseif ($isOpen) {
+        $driveAccessible = $false
+        if (-not [string]::IsNullOrWhiteSpace($DriveLetter)) {
+            try { $driveAccessible = Test-Path -LiteralPath "${DriveLetter}:\" } catch { $driveAccessible = $false }
+        }
+        if ($null -eq $volume -and -not [string]::IsNullOrWhiteSpace($DriveLetter)) {
+            try {
+                $volume = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+            } catch {
+                $blQueryError = $_.Exception.Message
+            }
+        }
+        $lockStatus = ''
+        if ($null -ne $volume) {
+            $lockStatus = [string](Get-HealthProperty $volume 'LockStatus' '')
+        }
+        if ([string]::IsNullOrWhiteSpace($DriveLetter)) {
+            $liveState = 'OPEN (drive letter unknown)'
+            $liveLevel = 'warn'
+            $liveShort = 'OPEN'
+            $vaultDetail = 'Vault is open, but no drive letter is assigned.'
+            $layers.Add((New-HealthLayer 'vault' 'Vault' 'WARN' 'warn' $vaultDetail)) | Out-Null
+        } elseif ($null -ne $volume -and $lockStatus -ieq 'Locked') {
+            $liveState = "OPEN — LOCKED on ${DriveLetter}:\"
+            $liveLevel = 'error'
+            $liveShort = "OPEN $DriveLetter`:"
+            $vaultDetail = "Drive ${DriveLetter}:\ is attached but BitLocker reports Locked — unlock the vault before using it."
+            $layers.Add((New-HealthLayer 'vault' 'Vault' 'FAIL' 'error' $vaultDetail)) | Out-Null
+        } elseif ($null -ne $volume -and $lockStatus -ieq 'Unlocked') {
+            if ($driveAccessible) {
+                $liveState = "OPEN — UNLOCKED on ${DriveLetter}:\"
+                $liveLevel = 'ok'
+                $liveShort = "OPEN $DriveLetter`:"
+                $vaultDetail = "Vault is OPEN and UNLOCKED on ${DriveLetter}:\ (VHD: $vhdPath)."
+                $layers.Add((New-HealthLayer 'vault' 'Vault' 'OPEN' 'ok' $vaultDetail)) | Out-Null
+            } else {
+                $liveState = "OPEN — UNLOCKED on ${DriveLetter}:\ (drive path not accessible)"
+                $liveLevel = 'warn'
+                $liveShort = "OPEN $DriveLetter`:"
+                $vaultDetail = "BitLocker reports Unlocked on ${DriveLetter}:\, but the filesystem path ${DriveLetter}:\ is not accessible."
+                $layers.Add((New-HealthLayer 'vault' 'Vault' 'WARN' 'warn' $vaultDetail)) | Out-Null
+            }
+        } elseif ($null -ne $volume) {
+            $liveState = "OPEN — $lockStatus on ${DriveLetter}:\"
+            $liveLevel = 'warn'
+            $liveShort = "OPEN $DriveLetter`:"
+            $vaultDetail = "Drive ${DriveLetter}:\ reports BitLocker LockStatus '$lockStatus'."
+            $layers.Add((New-HealthLayer 'vault' 'Vault' 'WARN' 'warn' $vaultDetail)) | Out-Null
+        } elseif ($driveAccessible) {
+            $liveState = "OPEN on ${DriveLetter}:\ (BitLocker status unknown)"
+            $liveLevel = 'warn'
+            $liveShort = "OPEN $DriveLetter`:"
+            $vaultDetail = "Vault is open on ${DriveLetter}:\, but BitLocker status could not be queried: $blQueryError"
+            $layers.Add((New-HealthLayer 'vault' 'Vault' 'WARN' 'warn' $vaultDetail)) | Out-Null
+        } else {
+            $liveState = "OPEN — drive ${DriveLetter}:\ not accessible"
+            $liveLevel = 'error'
+            $liveShort = "OPEN $DriveLetter`:"
+            $vaultDetail = "Drive ${DriveLetter}:\ is not accessible; the vault may still be locked or detached."
+            $layers.Add((New-HealthLayer 'vault' 'Vault' 'FAIL' 'error' $vaultDetail)) | Out-Null
+        }
+
+        # BitLocker status while open
+        if ($null -ne $volume) {
+            $volStatus = [string](Get-HealthProperty $volume 'VolumeStatus' '')
+            $protStatus = [string](Get-HealthProperty $volume 'ProtectionStatus' '')
+            $encMethod = [string](Get-HealthProperty $volume 'EncryptionMethod' '')
+            $encPct = Get-HealthProperty $volume 'EncryptionPercentage' $null
+            $methodLabel = if ([string]::IsNullOrWhiteSpace($encMethod)) { 'unknown method' } else { $encMethod }
+            if ($lockStatus -ieq 'Locked') {
+                $encryptionStatus = "BitLocker $methodLabel — Locked"
+                $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'FAIL' 'error' "BitLocker reports volume ${DriveLetter}:\ is Locked ($methodLabel, ProtectionStatus: $protStatus).")) | Out-Null
+            } elseif ($volStatus -ieq 'FullyDecrypted' -or $volStatus -ieq 'Decrypted') {
+                $encryptionStatus = "NOT ENCRYPTED — $volStatus (ProtectionStatus: $protStatus)"
+                $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'FAIL' 'error' "BitLocker reports volume ${DriveLetter}:\ is $volStatus (ProtectionStatus: $protStatus) — vault is not encrypted.")) | Out-Null
+                & $addFlag 'EncryptionNotEnabled' 'Encryption not active: vault volume is not encrypted.'
+            } elseif ($volStatus -match 'EncryptionInProgress|EncryptionSuspended') {
+                $pctText = if ($null -ne $encPct) { " ($encPct%)" } else { '' }
+                $encryptionStatus = "BitLocker $methodLabel — $volStatus$pctText"
+                $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'WARN' 'warn' "BitLocker encryption is $volStatus$pctText on ${DriveLetter}:\.")) | Out-Null
+            } elseif ($protStatus -ieq 'Off') {
+                $encryptionStatus = "BitLocker $methodLabel — Protection OFF ($volStatus)"
+                $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'WARN' 'warn' "BitLocker protection is OFF on ${DriveLetter}:\ (VolumeStatus: $volStatus).")) | Out-Null
+            } else {
+                $encryptionStatus = "BitLocker $methodLabel — Protection $protStatus — $volStatus"
+                $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'OK' 'ok' "BitLocker $methodLabel is active on ${DriveLetter}:\ (ProtectionStatus: $protStatus, VolumeStatus: $volStatus).")) | Out-Null
+            }
+        } elseif (-not $chkEncrypt) {
+            $encryptionStatus = 'Disabled in vault settings'
+            $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'FAIL' 'error' 'BitLocker encryption is disabled in vault settings.')) | Out-Null
+            & $addFlag 'EncryptionNotEnabled' 'Encryption disabled in vault settings.'
+        } elseif (-not [string]::IsNullOrWhiteSpace($DriveLetter)) {
+            $encryptionStatus = 'Unknown — BitLocker query failed'
+            $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'UNKNOWN' 'warn' "Could not query BitLocker for ${DriveLetter}:\: $blQueryError")) | Out-Null
+            & $addFlag 'EncryptionUnknown' "BitLocker status unknown: $blQueryError"
+        } else {
+            $encryptionStatus = 'Unknown — no drive letter'
+            $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'UNKNOWN' 'warn' 'BitLocker status could not be determined because no drive letter is assigned.')) | Out-Null
+        }
+    } else {
+        $attached = $null
+        try {
+            if (Get-Command Test-VaultDiskAttached -ErrorAction SilentlyContinue) {
+                $attached = Test-VaultDiskAttached -VhdPath $vhdPath
+            }
+        } catch { $attached = $null }
+        if ($attached -eq $true) {
+            $liveState = 'ATTACHED (locked)'
+            $liveLevel = 'warn'
+            $liveShort = 'ATTACHED'
+            $liveDetail = 'Vault disk is still attached but not open/unlocked.'
+            $layers.Add((New-HealthLayer 'vault' 'Vault' 'WARN' 'warn' 'Vault .vhd is still attached as a disk — run LOCK VAULT to fully detach it.')) | Out-Null
+        } else {
+            $liveState = 'LOCKED (offline)'
+            $liveLevel = 'ok'
+            $liveShort = 'LOCKED'
+            $liveDetail = "Vault is locked and detached (offline): $vhdPath"
+            $layers.Add((New-HealthLayer 'vault' 'Vault' 'LOCKED' 'ok' $liveDetail)) | Out-Null
+        }
+        if ($chkEncrypt) {
+            $encryptionStatus = 'BitLocker configured (verify while open)'
+            $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'CONFIGURED' 'ok' 'BitLocker encryption is configured; live status is verified when the vault is opened.')) | Out-Null
+        } else {
+            $encryptionStatus = 'Disabled in vault settings'
+            $layers.Add((New-HealthLayer 'encryption' 'Encryption (BitLocker)' 'FAIL' 'error' 'BitLocker encryption is disabled in vault settings.')) | Out-Null
+            & $addFlag 'EncryptionNotEnabled' 'Encryption disabled in vault settings.'
+        }
+    }
+
+    # ── Recovery key layer ─────────────────────────────────────────────────
+    $exportedRaw = [string](Get-VaultEntryField $Entry 'RecoveryKeyExportedAt' '')
+    $verifiedRaw = [string](Get-VaultEntryField $Entry 'RecoveryKeyVerifiedAt' '')
+    $exportedDisplay = Format-HealthDateValue $exportedRaw
+    $verifiedDisplay = Format-HealthDateValue $verifiedRaw
+    $protectorPresent = $null
+    if ($isOpen -and $null -ne $volume) {
+        try {
+            $prots = @(Get-HealthProperty $volume 'KeyProtector' @())
+            $rp = @($prots | Where-Object {
+                ([string](Get-HealthProperty $_ 'KeyProtectorType' '')) -ieq 'RecoveryPassword' -and
+                -not [string]::IsNullOrWhiteSpace([string](Get-HealthProperty $_ 'RecoveryPassword' ''))
+            })
+            $protectorPresent = ($rp.Count -gt 0)
+        } catch { $protectorPresent = $null }
+    }
+    if ([string]::IsNullOrWhiteSpace($vhdPath) -or -not $vhdExists) {
+        $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'N/A' 'info' 'Not available — vault is not configured or the VHD file is missing.')) | Out-Null
+    } elseif (-not $chkEncrypt -and -not ($isOpen -and $null -ne $volume -and $protectorPresent -eq $true)) {
+        $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'N/A' 'info' 'Not applicable — BitLocker encryption is disabled.')) | Out-Null
+    } elseif ($protectorPresent -eq $false) {
+        $rkDetail = "No RecoveryPassword protector with a readable recovery key was found on ${DriveLetter}:\."
+        if ($exportedDisplay) { $rkDetail += " Last recovery-key export recorded: $exportedDisplay." }
+        $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'FAIL' 'error' $rkDetail)) | Out-Null
+        & $addFlag 'RecoveryKeyMissing' "Missing recovery key: no RecoveryPassword protector was found on ${DriveLetter}:."
+    } elseif ($protectorPresent -eq $true) {
+        if ($exportedDisplay) {
+            $verifiedText = if ($verifiedDisplay) { "; protector verified $verifiedDisplay" } else { "" }
+            $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'OK' 'ok' "RecoveryPassword protector is present; recovery-key export recorded $exportedDisplay$verifiedText.")) | Out-Null
+        } else {
+            $rkDetail = 'RecoveryPassword protector is present, but no recovery-key export is recorded for this vault. Open the vault and click Key to export the key to offline media.'
+            $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'MISSING' 'warn' $rkDetail)) | Out-Null
+            & $addFlag 'RecoveryKeyMissing' 'Missing recovery key: no exported recovery key is recorded for this vault.'
+        }
+    } elseif ($isOpen -and [string]::IsNullOrWhiteSpace($blQueryError) -eq $false) {
+        if ($exportedDisplay) {
+            $verifiedText = if ($verifiedDisplay) { "; last verification $verifiedDisplay" } else { "" }
+            $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'UNKNOWN' 'warn' "Recovery-key export recorded $exportedDisplay$verifiedText, but live protector verification failed: $blQueryError")) | Out-Null
+        } else {
+            $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'MISSING' 'warn' "No recovery-key export is recorded and live protector verification failed: $blQueryError")) | Out-Null
+            & $addFlag 'RecoveryKeyMissing' 'Missing recovery key: no exported recovery key is recorded for this vault.'
+        }
+    } elseif ($exportedDisplay) {
+        $verifiedText = if ($verifiedDisplay) { "; protector verified $verifiedDisplay" } else { "" }
+        $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'OK' 'ok' "Recovery-key export recorded $exportedDisplay$verifiedText; live protector is verified when the vault is open.")) | Out-Null
+    } else {
+        $rkDetail = 'No recovery-key export is recorded for this vault — open the vault and click Key to export the recovery key to offline media.'
+        $layers.Add((New-HealthLayer 'recoverykey' 'Recovery key' 'MISSING' 'warn' $rkDetail)) | Out-Null
+        & $addFlag 'RecoveryKeyMissing' 'Missing recovery key: no exported recovery key is recorded for this vault.'
+    }
+
+    # ── Read-only protection layer ─────────────────────────────────────────
+    $roWarn = & $findLockWarning 'read-only'
+    if (-not $vhdExists) {
+        if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+            $layers.Add((New-HealthLayer 'readonly' 'Read-only attribute' 'N/A' 'info' 'Not available — no vault configured.')) | Out-Null
+        } else {
+            $layers.Add((New-HealthLayer 'readonly' 'Read-only attribute' 'FAIL' 'error' "Cannot check read-only attribute — vault file not found: $vhdPath")) | Out-Null
+        }
+    } elseif (-not $chkReadOnly) {
+        $layers.Add((New-HealthLayer 'readonly' 'Read-only attribute' 'OFF' 'warn' 'Read-only attribute protection is disabled in vault settings.')) | Out-Null
+        & $addFlag 'ReadOnlyDisabled' 'Read-only attribute protection is disabled in vault settings.'
+    } elseif ($isOpen) {
+        if ($roWarn) {
+            $layers.Add((New-HealthLayer 'readonly' 'Read-only attribute' 'WARN' 'warn' "Vault is open (read-only lifted while open). Last lock warning: $roWarn")) | Out-Null
+        } else {
+            $layers.Add((New-HealthLayer 'readonly' 'Read-only attribute' 'ARMED' 'info' 'Vault is open — the read-only attribute is applied automatically when locked.')) | Out-Null
+        }
+    } elseif ($vhdIsWritable -or $roWarn) {
+        $roDetail = if ($roWarn) { $roWarn } else { 'Vault file is writable — the read-only attribute is not set (Controlled Folder Access or antivirus may have blocked it).' }
+        $layers.Add((New-HealthLayer 'readonly' 'Read-only attribute' 'FAIL' 'error' $roDetail)) | Out-Null
+        & $addFlag 'ReadOnlyInactive' "Read-only protection inactive: $roDetail"
+    } else {
+        $layers.Add((New-HealthLayer 'readonly' 'Read-only attribute' 'OK' 'ok' 'Vault file has the read-only attribute set.')) | Out-Null
+    }
+
+    # ── VSS layer ──────────────────────────────────────────────────────────
+    $vssWarn = & $findLockWarning 'Shadow Copy|VSS'
+    if (-not $chkVSS) {
+        $layers.Add((New-HealthLayer 'vss' 'Shadow copy (VSS)' 'OFF' 'info' 'Shadow Copy (VSS) protection is disabled in vault settings.')) | Out-Null
+    } elseif ($vssWarn) {
+        $vssDetail = if ($isOpen) { "Last lock warning: $vssWarn" } else { $vssWarn }
+        $layers.Add((New-HealthLayer 'vss' 'Shadow copy (VSS)' $(if ($isOpen) { 'WARN' } else { 'FAIL' }) $(if ($isOpen) { 'warn' } else { 'error' }) $vssDetail)) | Out-Null
+        if (-not $isOpen) { & $addFlag 'VssFailed' "Shadow Copy (VSS) failed: $vssWarn" }
+    } elseif ($isOpen) {
+        $layers.Add((New-HealthLayer 'vss' 'Shadow copy (VSS)' 'ARMED' 'info' 'Vault is open — a VSS snapshot is created automatically when locked.')) | Out-Null
+    } else {
+        $lockStamp = if ($lockInfo -and -not [string]::IsNullOrWhiteSpace([string]$lockInfo.Timestamp)) { " Last lock: $(Format-HealthDateValue $lockInfo.Timestamp)." } else { "" }
+        $layers.Add((New-HealthLayer 'vss' 'Shadow copy (VSS)' 'OK' 'ok' "VSS snapshot configured; no failure recorded on last lock.$lockStamp")) | Out-Null
+    }
+
+    # ── WORM layer ─────────────────────────────────────────────────────────
+    $wormWarn = & $findLockWarning 'WORM'
+    if (-not $chkWorm) {
+        $layers.Add((New-HealthLayer 'worm' 'WORM deny-delete' 'OFF' 'info' 'WORM deny-delete protection is disabled in vault settings.')) | Out-Null
+    } elseif ($wormWarn) {
+        $wormDetail = if ($isOpen) { "Last lock warning: $wormWarn" } else { $wormWarn }
+        $layers.Add((New-HealthLayer 'worm' 'WORM deny-delete' $(if ($isOpen) { 'WARN' } else { 'FAIL' }) $(if ($isOpen) { 'warn' } else { 'error' }) $wormDetail)) | Out-Null
+        if (-not $isOpen) { & $addFlag 'WormFailed' "WORM protect failed: $wormWarn" }
+    } elseif ($isOpen) {
+        $layers.Add((New-HealthLayer 'worm' 'WORM deny-delete' 'ARMED' 'info' 'Vault is open — WORM deny-delete is applied automatically when locked.')) | Out-Null
+    } else {
+        $layers.Add((New-HealthLayer 'worm' 'WORM deny-delete' 'OK' 'ok' 'WORM deny-delete configured; no failure recorded on last lock.')) | Out-Null
+    }
+
+    # ── Controlled Folder Access layer ─────────────────────────────────────
+    if (-not $chkCFA) {
+        $layers.Add((New-HealthLayer 'cfa' 'Controlled Folder Access' 'OFF' 'info' 'Controlled Folder Access protection is disabled in vault settings.')) | Out-Null
+    } else {
+        $cfaObj = $CfaPreference
+        $cfaError = ''
+        if ($null -eq $cfaObj) {
+            try {
+                if (Get-Command Get-MpPreference -ErrorAction SilentlyContinue) {
+                    $cfaObj = Get-MpPreference -ErrorAction Stop
+                }
+            } catch { $cfaError = $_.Exception.Message }
+        }
+        if ($null -eq $cfaObj) {
+            $cfaDetail = if ($cfaError) { "Could not verify Controlled Folder Access: $cfaError" } else { 'Could not verify Controlled Folder Access: Get-MpPreference is not available.' }
+            $layers.Add((New-HealthLayer 'cfa' 'Controlled Folder Access' 'UNKNOWN' 'warn' $cfaDetail)) | Out-Null
+        } else {
+            $cfaState = Get-HealthProperty $cfaObj 'EnableControlledFolderAccess' $null
+            if ($null -eq $cfaState) {
+                $layers.Add((New-HealthLayer 'cfa' 'Controlled Folder Access' 'UNKNOWN' 'warn' 'Controlled Folder Access preference is unavailable.')) | Out-Null
+            } elseif ([int]$cfaState -eq 0) {
+                $cfaDetail = 'Windows Defender Controlled Folder Access is OFF — the vault folder is not protected.'
+                $layers.Add((New-HealthLayer 'cfa' 'Controlled Folder Access' 'FAIL' 'error' $cfaDetail)) | Out-Null
+                & $addFlag 'CfaDisabled' $cfaDetail
+            } elseif ([int]$cfaState -eq 1) {
+                $layers.Add((New-HealthLayer 'cfa' 'Controlled Folder Access' 'OK' 'ok' 'Controlled Folder Access is enabled (block mode).')) | Out-Null
+            } elseif ([int]$cfaState -eq 2) {
+                $layers.Add((New-HealthLayer 'cfa' 'Controlled Folder Access' 'WARN' 'warn' 'Controlled Folder Access is in audit-only mode (events logged, writes not blocked).')) | Out-Null
+            } else {
+                $layers.Add((New-HealthLayer 'cfa' 'Controlled Folder Access' 'OK' 'ok' "Controlled Folder Access state: $cfaState.")) | Out-Null
+            }
+        }
+    }
+
+    # ── Secondary copy layer ───────────────────────────────────────────────
+    $secWarn = & $findLockWarning 'Secondary vault copy|Secondary copy'
+    if ([string]::IsNullOrWhiteSpace($secondaryPath)) {
+        $layers.Add((New-HealthLayer 'secondary' 'Secondary copy' 'OFF' 'info' 'No secondary copy destination is configured.')) | Out-Null
+    } elseif (-not $vhdExists) {
+        $layers.Add((New-HealthLayer 'secondary' 'Secondary copy' 'UNKNOWN' 'warn' 'Cannot verify secondary copy because the vault file is missing.')) | Out-Null
+    } elseif ($secWarn) {
+        $layers.Add((New-HealthLayer 'secondary' 'Secondary copy' 'FAIL' 'error' $secWarn)) | Out-Null
+        & $addFlag 'SecondaryCopyFailed' "Secondary copy failed: $secWarn"
+    } else {
+        try {
+            $secLeaf = Split-Path -Path $vhdPath -Leaf
+            $secFile = Join-Path $secondaryPath $secLeaf
+            if (-not (Test-Path -LiteralPath $secFile -PathType Leaf)) {
+                $secDetail = "Secondary copy not found: $secFile"
+                $layers.Add((New-HealthLayer 'secondary' 'Secondary copy' 'FAIL' 'error' $secDetail)) | Out-Null
+                & $addFlag 'SecondaryCopyFailed' "Secondary copy not found: $secFile"
+            } else {
+                $srcInfo = Get-Item -LiteralPath $vhdPath -Force -ErrorAction Stop
+                $secInfo = Get-Item -LiteralPath $secFile -Force -ErrorAction Stop
+                if ($srcInfo.LastWriteTimeUtc -gt $secInfo.LastWriteTimeUtc.AddSeconds(2)) {
+                    $secDetail = "Secondary copy is older than vault: vault modified $($srcInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm')), copy modified $($secInfo.LastWriteTime.ToString('yyyy-MM-dd HH:mm'))."
+                    $layers.Add((New-HealthLayer 'secondary' 'Secondary copy' 'STALE' 'warn' $secDetail)) | Out-Null
+                    & $addFlag 'SecondaryCopyStale' $secDetail
+                } else {
+                    $layers.Add((New-HealthLayer 'secondary' 'Secondary copy' 'OK' 'ok' "Secondary copy is present and up to date: $secFile")) | Out-Null
+                }
+            }
+        } catch {
+            $secDetail = "Secondary copy check failed: $($_.Exception.Message)"
+            $layers.Add((New-HealthLayer 'secondary' 'Secondary copy' 'UNKNOWN' 'warn' $secDetail)) | Out-Null
+        }
+    }
+
+    # ── Offsite immutable copy layer ───────────────────────────────────────
+    try {
+        $offOpts = $null
+        if (-not $entrySupplied) {
+            try { $offOpts = Get-OffsiteOptionsFromCurrentContext } catch { $offOpts = $null }
+        }
+        if ($null -eq $offOpts) { $offOpts = Get-OffsiteOptionsFromSettings $Entry }
+        $offSummary = Get-OffsiteStatusSummary -Options $offOpts -StatusPath $OffsiteStatusPath
+    } catch {
+        $offSummary = $null
+        $offErr = $_.Exception.Message
+    }
+    if ($null -eq $offSummary) {
+        $layers.Add((New-HealthLayer 'offsite' 'Offsite immutable copy' 'UNKNOWN' 'warn' "Offsite status unavailable: $offErr")) | Out-Null
+    } elseif (-not $offSummary.Enabled) {
+        $layers.Add((New-HealthLayer 'offsite' 'Offsite immutable copy' 'OFF' 'info' 'No offsite immutable copy is configured.')) | Out-Null
+    } elseif ($offSummary.Level -eq 'error') {
+        $layers.Add((New-HealthLayer 'offsite' 'Offsite immutable copy' 'FAIL' 'error' $offSummary.StatusText)) | Out-Null
+        & $addFlag 'OffsiteFailed' "Offsite copy failed: $($offSummary.StatusText)"
+    } elseif ($offSummary.Level -eq 'warn') {
+        $layers.Add((New-HealthLayer 'offsite' 'Offsite immutable copy' 'WARN' 'warn' $offSummary.StatusText)) | Out-Null
+    } else {
+        $layers.Add((New-HealthLayer 'offsite' 'Offsite immutable copy' 'OK' 'ok' $offSummary.StatusText)) | Out-Null
+    }
+
+    # ── Backup / verification / restore drill history ──────────────────────
+    $backupEntry = $null
+    $backupAttempt = $null
+    $verifyEntry = $null
+    $drillEntry = $null
+    foreach ($h in $histList) {
+        if ($null -eq $h) { continue }
+        $st = [string](Get-HealthProperty $h 'Status' '')
+        if ($null -eq $backupAttempt -and ($st -ieq 'OK' -or $st -ieq 'ERR')) { $backupAttempt = $h }
+        if ($null -eq $backupEntry -and $st -ieq 'OK') { $backupEntry = $h }
+        if ($null -eq $verifyEntry -and ($st -ieq 'VERIFY' -or $st -ieq 'VERIFY-FAIL')) { $verifyEntry = $h }
+        if ($null -eq $drillEntry -and ($st -ieq 'DRILL' -or $st -ieq 'DRILL-FAIL')) { $drillEntry = $h }
+    }
+
+    $backupDate = $null
+    $backupDateRaw = if ($null -ne $backupEntry) { [string](Get-HealthProperty $backupEntry 'Date' '') } else { '' }
+    if ($backupEntry) { $backupDate = ConvertTo-HealthDate $backupDateRaw }
+    $backupDisplay = if ($backupDate) { $backupDate.ToString('yyyy-MM-dd HH:mm') } elseif ($backupDateRaw) { $backupDateRaw } else { 'Never' }
+    $backupDetails = if ($null -ne $backupEntry) { [string](Get-HealthProperty $backupEntry 'Details' '') } else { '' }
+    $backupAgeDays = $null
+    $backupIsStale = $false
+    $backupStaleReason = ''
+
+    $attemptStatus = if ($null -ne $backupAttempt) { [string](Get-HealthProperty $backupAttempt 'Status' '') } else { '' }
+    $attemptDateRaw = if ($null -ne $backupAttempt) { [string](Get-HealthProperty $backupAttempt 'Date' '') } else { '' }
+    $attemptDate = if ($attemptDateRaw) { ConvertTo-HealthDate $attemptDateRaw } else { $null }
+    $attemptDetails = if ($null -ne $backupAttempt) { [string](Get-HealthProperty $backupAttempt 'Details' '') } else { '' }
+    $latestAttemptFailed = $false
+    if ($attemptStatus -ieq 'ERR') {
+        if ($null -eq $backupDate -or $null -eq $attemptDate -or $attemptDate -ge $backupDate) { $latestAttemptFailed = $true }
+    }
+
+    if ($null -eq $backupEntry) {
+        $backupIsStale = $true
+        $backupStaleReason = 'No successful backup is recorded for this vault.'
+    } elseif ($null -eq $backupDate) {
+        $backupIsStale = $true
+        $backupStaleReason = "Last successful backup date could not be parsed: $backupDateRaw"
+    } else {
+        $ageTotal = ($Now.ToUniversalTime() - $backupDate.ToUniversalTime()).TotalDays
+        if ($ageTotal -lt 0) { $ageTotal = 0 }
+        $backupAgeDays = [int][Math]::Floor($ageTotal)
+        if ($ageTotal -gt $StaleDays) {
+            $backupIsStale = $true
+            $backupStaleReason = "Last successful backup was $backupDisplay ($backupAgeDays day(s) ago) — older than $StaleDays day(s)."
+        }
+    }
+
+    if ($latestAttemptFailed) {
+        $attemptDisplay = Format-HealthDateValue $attemptDateRaw
+        if (-not $attemptDisplay) { $attemptDisplay = $attemptDateRaw }
+        $attemptReason = if (-not [string]::IsNullOrWhiteSpace($attemptDetails)) { $attemptDetails } else { 'No error detail was recorded.' }
+        $backupLayerDetail = "Latest backup attempt FAILED on $attemptDisplay`: $attemptReason"
+        if ($backupDate) { $backupLayerDetail += " Last successful backup: $backupDisplay." }
+        else { $backupLayerDetail += ' No successful backup has been recorded.' }
+        $layers.Add((New-HealthLayer 'backup' 'Last backup' 'FAIL' 'error' $backupLayerDetail)) | Out-Null
+        & $addFlag 'LastBackupFailed' "Last backup failed: $attemptReason"
+        if ($backupIsStale) {
+            & $addFlag 'BackupStale' "Stale backup: $backupStaleReason"
+        }
+    } elseif ($backupIsStale) {
+        $backupLayerDetail = $backupStaleReason
+        if ($null -ne $backupEntry -and $backupDetails) { $backupLayerDetail += " Details: $backupDetails" }
+        $layers.Add((New-HealthLayer 'backup' 'Last backup' $(if ($backupEntry) { 'STALE' } else { 'NEVER' }) 'warn' $backupLayerDetail)) | Out-Null
+        & $addFlag 'BackupStale' "Stale backup: $backupStaleReason"
+    } else {
+        $parts = New-Object System.Collections.Generic.List[string]
+        $parts.Add("Last successful backup: $backupDisplay ($backupAgeDays day(s) ago)") | Out-Null
+        $filesCount = Get-HealthProperty $backupEntry 'Files' $null
+        if ($null -ne $filesCount) { $parts.Add("$filesCount file(s)") | Out-Null }
+        if ($backupDetails) { $parts.Add($backupDetails) | Out-Null }
+        $layers.Add((New-HealthLayer 'backup' 'Last backup' 'OK' 'ok' ($parts -join '; '))) | Out-Null
+    }
+    $backupStatus = if ($latestAttemptFailed) { 'FAIL' } elseif ($backupIsStale) { if ($backupEntry) { 'STALE' } else { 'NEVER' } } else { 'OK' }
+
+    # Verification history
+    $verifyDateDisplay = 'Never'
+    $verifyStatus = 'NEVER'
+    $verifyLevel = 'info'
+    $verifyDetails = ''
+    if ($null -ne $verifyEntry) {
+        $vDateRaw = [string](Get-HealthProperty $verifyEntry 'Date' '')
+        $vDate = ConvertTo-HealthDate $vDateRaw
+        $verifyDateDisplay = if ($vDate) { $vDate.ToString('yyyy-MM-dd HH:mm') } elseif ($vDateRaw) { $vDateRaw } else { 'Unknown date' }
+        $vStatus = [string](Get-HealthProperty $verifyEntry 'Status' '')
+        $verifyDetails = [string](Get-HealthProperty $verifyEntry 'Details' '')
+        if ($vStatus -ieq 'VERIFY') {
+            $verifyStatus = 'PASS'; $verifyLevel = 'ok'
+            $vd = if ($verifyDetails) { $verifyDetails } else { 'Integrity verification passed.' }
+            $layers.Add((New-HealthLayer 'verify' 'Last verification' 'PASS' 'ok' "Last verification on $verifyDateDisplay`: $vd")) | Out-Null
+        } else {
+            $verifyStatus = 'FAIL'; $verifyLevel = 'error'
+            $vd = if ($verifyDetails) { $verifyDetails } else { 'Integrity verification failed with no detail recorded.' }
+            $layers.Add((New-HealthLayer 'verify' 'Last verification' 'FAIL' 'error' "Last verification FAILED on $verifyDateDisplay`: $vd")) | Out-Null
+            & $addFlag 'VerificationFailed' "Vault verification failed: $vd"
+        }
+    } else {
+        $layers.Add((New-HealthLayer 'verify' 'Last verification' 'NEVER' 'info' 'No vault integrity verification has been recorded.')) | Out-Null
+    }
+
+    # Restore drill history
+    $drillDateDisplay = 'Never'
+    $drillStatus = 'NEVER'
+    $drillLevel = 'info'
+    $drillDetails = ''
+    if ($null -ne $drillEntry) {
+        $dDateRaw = [string](Get-HealthProperty $drillEntry 'Date' '')
+        $dDate = ConvertTo-HealthDate $dDateRaw
+        $drillDateDisplay = if ($dDate) { $dDate.ToString('yyyy-MM-dd HH:mm') } elseif ($dDateRaw) { $dDateRaw } else { 'Unknown date' }
+        $dStatus = [string](Get-HealthProperty $drillEntry 'Status' '')
+        $drillDetails = [string](Get-HealthProperty $drillEntry 'Details' '')
+        if ($dStatus -ieq 'DRILL') {
+            $drillStatus = 'PASS'; $drillLevel = 'ok'
+            $dd = if ($drillDetails) { $drillDetails } else { 'Restore drill passed.' }
+            $layers.Add((New-HealthLayer 'drill' 'Last restore drill' 'PASS' 'ok' "Last restore drill on $drillDateDisplay`: $dd")) | Out-Null
+        } else {
+            $drillStatus = 'FAIL'; $drillLevel = 'error'
+            $dd = if ($drillDetails) { $drillDetails } else { 'Restore drill failed with no detail recorded.' }
+            $layers.Add((New-HealthLayer 'drill' 'Last restore drill' 'FAIL' 'error' "Last restore drill FAILED on $drillDateDisplay`: $dd")) | Out-Null
+            & $addFlag 'DrillFailed' "Restore drill failed: $dd"
+        }
+    } else {
+        $layers.Add((New-HealthLayer 'drill' 'Last restore drill' 'NEVER' 'info' 'No restore drill has been recorded.')) | Out-Null
+    }
+
+    # Schedule layer
+    $myTasks = @($taskRecords | Where-Object {
+        if ($null -eq $_) { return $false }
+        $p = [string](Get-HealthProperty $_ 'Profile' $script:CurrentProfile)
+        $vid = [string](Get-HealthProperty $_ 'VaultId' $selectedId)
+        ($p -ieq [string]$script:CurrentProfile) -and ($vid -eq $vaultId)
+    })
+    $scheduleStatus = 'OFF'
+    $scheduleLevel = 'info'
+    if ($myTasks.Count -eq 0) {
+        $layers.Add((New-HealthLayer 'schedule' 'Schedule' 'OFF' 'info' 'No scheduled auto-backup is configured for this vault.')) | Out-Null
+    } else {
+        $scheduleProblems = New-Object System.Collections.Generic.List[string]
+        $scheduleWarnings = New-Object System.Collections.Generic.List[string]
+        $nextTimes = New-Object System.Collections.Generic.List[datetime]
+        foreach ($task in $myTasks) {
+            $taskName = [string](Get-HealthProperty $task 'TaskName' 'Scheduled task')
+            $taskState = [string](Get-HealthProperty $task 'State' '')
+            if ($taskState -ieq 'Disabled') {
+                $scheduleProblems.Add("Scheduled task '$taskName' is disabled.") | Out-Null
+            }
+            $lastResultRaw = Get-HealthProperty $task 'LastResult' $null
+            $lastResult = 0
+            $hasResult = $false
+            if ($null -ne $lastResultRaw -and [int]::TryParse([string]$lastResultRaw, [ref]$lastResult)) { $hasResult = $true }
+            if ($hasResult -and (@(0, 267008, 267009, 267011) -notcontains $lastResult)) {
+                $hexResult = '0x{0:X8}' -f $lastResult
+                $lastRunRaw = Get-HealthProperty $task 'LastRunTime' $null
+                $lastRunText = Format-HealthDateValue $lastRunRaw
+                $runSuffix = if ($lastRunText) { " at $lastRunText" } else { "" }
+                $scheduleProblems.Add("Scheduled task '$taskName' last run FAILED$runSuffix (result $lastResult / $hexResult).") | Out-Null
+            }
+            $missed = 0
+            $rawMissed = Get-HealthProperty $task 'MissedRuns' 0
+            if ("$rawMissed" -match '^\d+$') { $missed = [int]$rawMissed }
+            if ($missed -gt 0) {
+                $scheduleWarnings.Add("Scheduled task '$taskName' missed $missed scheduled run(s).") | Out-Null
+            }
+            $nextRaw = Get-HealthProperty $task 'NextRunTime' $null
+            if ($nextRaw -is [datetime] -and $nextRaw -gt [datetime]::MinValue.AddYears(1)) {
+                $nextTimes.Add($nextRaw) | Out-Null
+            }
+        }
+        if ($scheduleProblems.Count -gt 0) {
+            $sDetail = @($scheduleProblems.ToArray()) -join ' '
+            if ($scheduleWarnings.Count -gt 0) { $sDetail += ' ' + (@($scheduleWarnings.ToArray()) -join ' ') }
+            $scheduleStatus = 'FAIL'; $scheduleLevel = 'error'
+            $layers.Add((New-HealthLayer 'schedule' 'Schedule' 'FAIL' 'error' $sDetail)) | Out-Null
+            & $addFlag 'ScheduleFailed' "Schedule failed: $sDetail"
+        } elseif ($scheduleWarnings.Count -gt 0) {
+            $sDetail = @($scheduleWarnings.ToArray()) -join ' '
+            $scheduleStatus = 'WARN'; $scheduleLevel = 'warn'
+            $layers.Add((New-HealthLayer 'schedule' 'Schedule' 'WARN' 'warn' $sDetail)) | Out-Null
+            & $addFlag 'ScheduleFailed' "Schedule failed: $sDetail"
+        } else {
+            $sDetail = "$($myTasks.Count) scheduled task(s) healthy."
+            if ($nextTimes.Count -gt 0) {
+                $earliest = @($nextTimes | Sort-Object)[0]
+                $sDetail += " Next run: $($earliest.ToString('yyyy-MM-dd HH:mm'))."
+            }
+            $scheduleStatus = 'OK'; $scheduleLevel = 'ok'
+            $layers.Add((New-HealthLayer 'schedule' 'Schedule' 'OK' 'ok' $sDetail)) | Out-Null
+        }
+    }
+
+    $layerArray = @($layers.ToArray())
+    $errorLayers = @($layerArray | Where-Object { $_.Level -eq 'error' })
+    $warnLayers  = @($layerArray | Where-Object { $_.Level -eq 'warn' })
+    $okLayers    = @($layerArray | Where-Object { $_.Level -eq 'ok' })
+    if ($errorLayers.Count -gt 0) {
+        $overallLevel = 'error'; $overallStatus = 'AT RISK'
+    } elseif ($warnLayers.Count -gt 0) {
+        $overallLevel = 'warn'; $overallStatus = 'ATTENTION'
+    } else {
+        $overallLevel = 'ok'; $overallStatus = 'PROTECTED'
+    }
+    $overallSummary = "$($okLayers.Count) layer(s) OK, $($warnLayers.Count) warning(s), $($errorLayers.Count) error(s)"
+    $flagArray = @($flagMessages.ToArray())
+    $flagCodeArray = @($flagCodes.ToArray())
+    $flagsLine = if ($flagArray.Count -gt 0) { "Flags: " + ($flagArray -join '; ') } else { 'Flags: none' }
+    $timelineLine = "Last backup: $backupDisplay ($backupStatus)  |  Last verification: $verifyDateDisplay ($verifyStatus)  |  Last restore drill: $drillDateDisplay ($drillStatus)"
+    $sizeText = if ($vhdExists) { "  |  VHD: ${sizeGB} GB" } else { '' }
+    $liveLine = "Live state: $liveState  |  Encryption: $encryptionStatus$sizeText"
+
+    $summaryLines = New-Object System.Collections.Generic.List[string]
+    $summaryLines.Add("Health: $overallStatus — $overallSummary") | Out-Null
+    $summaryLines.Add("Live state: $liveState") | Out-Null
+    $summaryLines.Add("Encryption: $encryptionStatus") | Out-Null
+    $summaryLines.Add("Last backup: $backupDisplay ($backupStatus)") | Out-Null
+    $summaryLines.Add("Last verification: $verifyDateDisplay ($verifyStatus)") | Out-Null
+    $summaryLines.Add("Last restore drill: $drillDateDisplay ($drillStatus)") | Out-Null
+    $summaryLines.Add($flagsLine) | Out-Null
+    $tooltipLines = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $summaryLines) { $tooltipLines.Add($line) | Out-Null }
+    $tooltipLines.Add('') | Out-Null
+    foreach ($layer in $layerArray) {
+        $line = "$($layer.Name): $($layer.Status) — $($layer.Detail)"
+        $tooltipLines.Add($line) | Out-Null
+    }
+    $tooltipText = ($tooltipLines -join "`n")
+    $backupShort = if ($backupDate) { $backupDate.ToString('yyyy-MM-dd') } else { 'Never' }
+    $trayText = "SecureVault: $overallStatus | $liveShort | Backup $backupShort"
+    if ($flagArray.Count -gt 0) { $trayText += " | Flags: $($flagArray.Count)" }
+    if ($trayText.Length -gt 63) { $trayText = $trayText.Substring(0, 63) }
+
+    return [PSCustomObject]@{
+        OverallLevel       = $overallLevel
+        OverallStatus      = $overallStatus
+        OverallSummary     = $overallSummary
+        OverallText        = "Health: $overallStatus — $overallSummary"
+        Profile            = [string]$script:CurrentProfile
+        VaultId            = $vaultId
+        VaultName          = $vaultName
+        VhdPath            = $vhdPath
+        SizeGB             = $sizeGB
+        LiveState          = $liveState
+        LiveLevel          = $liveLevel
+        LiveShort          = $liveShort
+        EncryptionStatus   = $encryptionStatus
+        LiveLine           = $liveLine
+        TimelineLine       = $timelineLine
+        FlagsLine          = $flagsLine
+        Flags              = @($flagArray)
+        FlagCodes          = @($flagCodeArray)
+        Layers             = @($layerArray)
+        LastBackup         = [PSCustomObject]@{
+            Date = if ($backupDate) { $backupDate.ToString('o') } else { '' }
+            Display = $backupDisplay
+            Status = $backupStatus
+            Details = $backupDetails
+            AgeDays = $backupAgeDays
+            IsStale = $backupIsStale
+        }
+        LastVerification   = [PSCustomObject]@{
+            Date = $verifyDateDisplay
+            Status = $verifyStatus
+            Level = $verifyLevel
+            Details = $verifyDetails
+        }
+        LastRestoreDrill   = [PSCustomObject]@{
+            Date = $drillDateDisplay
+            Status = $drillStatus
+            Level = $drillLevel
+            Details = $drillDetails
+        }
+        ScheduleStatus     = $scheduleStatus
+        ScheduleLevel      = $scheduleLevel
+        SummaryLines       = @($summaryLines.ToArray())
+        TooltipText        = $tooltipText
+        TrayText           = $trayText
+    }
+}
+
+function Update-HealthDashboard {
+    param($Report = $null)
+    $resolved = $false
+    if ($null -eq $Report) {
+        try {
+            $Report = Get-ProtectionHealthReport
+            $resolved = $true
+        } catch {
+            if ($script:lblHealthOverall) {
+                $script:lblHealthOverall.Text = "Health: dashboard error — $($_.Exception.Message)"
+                $script:lblHealthOverall.ForeColor = $script:clrAccent2
+            }
+            return
+        }
+    }
+    if ($null -eq $Report) { return }
+    $script:LastHealthReport = $Report
+    $level = [string]$Report.OverallLevel
+    $overallColor = if ($level -eq 'ok') { $script:clrGreen } elseif ($level -eq 'warn') { $script:clrOrange } else { $script:clrAccent2 }
+    if ($script:lblHealthOverall) {
+        $script:lblHealthOverall.Text = $Report.OverallText
+        $script:lblHealthOverall.ForeColor = $overallColor
+    }
+    if ($script:lblHealthLive) {
+        $script:lblHealthLive.Text = $Report.LiveLine
+        $script:lblHealthLive.ForeColor = if ($Report.LiveLevel -eq 'ok') { $script:clrText } elseif ($Report.LiveLevel -eq 'warn') { $script:clrOrange } else { $script:clrAccent2 }
+    }
+    if ($script:lblHealthTimeline) {
+        $script:lblHealthTimeline.Text = $Report.TimelineLine
+        $script:lblHealthTimeline.ForeColor = $script:clrMuted
+    }
+    if ($script:lblHealthFlags) {
+        $script:lblHealthFlags.Text = $Report.FlagsLine
+        $script:lblHealthFlags.ForeColor = if (@($Report.Flags).Count -gt 0) { $script:clrOrange } else { $script:clrGreen }
+    }
+    if ($script:lvHealthLayers) {
+        try {
+            $script:lvHealthLayers.BeginUpdate()
+            $script:lvHealthLayers.Items.Clear()
+            foreach ($layer in @($Report.Layers)) {
+                $item = New-Object System.Windows.Forms.ListViewItem([string]$layer.Name)
+                $item.SubItems.Add([string]$layer.Status) | Out-Null
+                $item.SubItems.Add([string]$layer.Detail) | Out-Null
+                $item.ToolTipText = "$($layer.Name): $($layer.Status) — $($layer.Detail)"
+                $item.ForeColor = if ($layer.Level -eq 'ok') { $script:clrGreen }
+                                  elseif ($layer.Level -eq 'warn') { $script:clrOrange }
+                                  elseif ($layer.Level -eq 'error') { $script:clrAccent2 }
+                                  else { $script:clrMuted }
+                $script:lvHealthLayers.Items.Add($item) | Out-Null
+            }
+        } catch { } finally {
+            try { $script:lvHealthLayers.EndUpdate() } catch { }
+        }
+    }
+    if ($script:healthTip) {
+        foreach ($ctrl in @($script:lblHealthOverall, $script:lblHealthLive, $script:lblHealthTimeline, $script:lblHealthFlags, $script:lvHealthLayers)) {
+            if ($ctrl) { try { $script:healthTip.SetToolTip($ctrl, $Report.TooltipText) } catch { } }
+        }
+    }
+
+    # Tray tooltip, summary and quick-action state
+    if ($script:trayIcon) {
+        try { $script:trayIcon.Text = [string]$Report.TrayText } catch { }
+    }
+    if ($script:trayHealthHeader) {
+        $script:trayHealthHeader.Text = "Protection: $($Report.OverallStatus)"
+        $script:trayHealthHeader.ForeColor = $overallColor
+    }
+    if ($script:trayHealthSummary) {
+        $script:trayHealthSummary.Text = "$($Report.LiveState) | Last backup: $($Report.LastBackup.Display)"
+        $script:trayHealthSummary.ToolTipText = $Report.TooltipText
+    }
+    if ($script:trayHealthFlags) {
+        if (@($Report.Flags).Count -gt 0) {
+            $script:trayHealthFlags.Text = "Flags: " + (@($Report.Flags) -join '; ')
+            $script:trayHealthFlags.ForeColor = $script:clrOrange
+            $script:trayHealthFlags.Visible = $true
+        } else {
+            $script:trayHealthFlags.Text = "Flags: none"
+            $script:trayHealthFlags.ForeColor = $script:clrGreen
+            $script:trayHealthFlags.Visible = $false
+        }
+    }
+    if ($script:trayHealthDetails) {
+        try {
+            $dd = $script:trayHealthDetails.DropDownItems
+            while ($dd.Count -gt 0) {
+                $old = $dd[0]
+                $dd.RemoveAt(0)
+                try { $old.Dispose() } catch { }
+            }
+            foreach ($line in @($Report.SummaryLines)) {
+                $mi = New-Object System.Windows.Forms.ToolStripMenuItem([string]$line)
+                $mi.Enabled = $false
+                $dd.Add($mi) | Out-Null
+            }
+            $sep = New-Object System.Windows.Forms.ToolStripSeparator
+            $dd.Add($sep) | Out-Null
+            foreach ($layer in @($Report.Layers)) {
+                $text = "$($layer.Name): $($layer.Status) — $($layer.Detail)"
+                $mi = New-Object System.Windows.Forms.ToolStripMenuItem($text)
+                $mi.Enabled = $false
+                $mi.ForeColor = if ($layer.Level -eq 'ok') { $script:clrGreen }
+                                elseif ($layer.Level -eq 'warn') { $script:clrOrange }
+                                elseif ($layer.Level -eq 'error') { $script:clrAccent2 }
+                                else { $script:clrMuted }
+                $dd.Add($mi) | Out-Null
+            }
+        } catch { }
+    }
+    $isOpenNow = [bool]($script:VaultMountLetter)
+    if ($script:trayOpenBack) { $script:trayOpenBack.Enabled = -not [bool]$script:BackupInProgress }
+    if ($script:trayOpenOnly) { $script:trayOpenOnly.Enabled = -not [bool]$script:VaultMountLetter }
+    if ($script:trayLock) { $script:trayLock.Enabled = $isOpenNow }
+    if ($script:trayVerify) { $script:trayVerify.Enabled = $isOpenNow }
+    if ($script:trayRestore) { $script:trayRestore.Enabled = $isOpenNow }
+    if ($script:trayDrill) { $script:trayDrill.Enabled = $isOpenNow }
+    if ($script:trayExportKey) { $script:trayExportKey.Enabled = $isOpenNow }
+}
+
+function Show-HealthDashboard {
+    try {
+        if ($form) {
+            $form.Show()
+            $form.WindowState = 'Normal'
+            $form.BringToFront()
+        }
+        $sp = Get-Variable -Name scrollPanel -Scope Script -ErrorAction SilentlyContinue
+        if ($sp -and $sp.Value) {
+            $sp.Value.AutoScrollPosition = New-Object System.Drawing.Point(0, 0)
+        }
+        Update-Dashboard
+    } catch { }
+}
+
 function Update-Dashboard {
     if (-not $script:lblDashboard) { return }
     try {
@@ -9127,6 +11319,10 @@ function Update-Dashboard {
         $script:lblDashboard.Text = "$prefix  |  VHD: ${vhdSize} GB  |  Status: $status  |  Last backup: $lastStr  |  Next: $nextRun"
     } catch {
         $script:lblDashboard.Text = "Dashboard update error"
+    } finally {
+        if (Get-Command Update-HealthDashboard -ErrorAction SilentlyContinue) {
+            try { Update-HealthDashboard } catch { }
+        }
     }
 }
 
@@ -9185,6 +11381,23 @@ function Register-BackupTask {
         $descArg += " | vault: $selName | id: $selId"
     }
 
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "ScheduleRegister" -Arguments @{
+            TaskName = $taskName
+            ScriptPath = $scriptPath
+            ProfileName = $profileArg
+            VaultName = $selName
+            VaultId = $selId
+            IncludeVault = [bool]$includeVaultArgs
+            IntervalDays = [int]$IntervalDays
+            RunTime = $RunTime
+            Description = $descArg
+        }
+        if (-not $hr.Success) { throw [string]$hr.Error }
+        Write-Log "Schedule '$taskName' created for profile '$profileArg' - every $IntervalDays day(s) at $RunTime." "OK"
+        return
+    }
+
     # The scheduled task remembers which profile/vault it belongs to
     $action   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argText
     $trigger  = New-ScheduledTaskTrigger -Daily -DaysInterval $IntervalDays -At $RunTime
@@ -9206,12 +11419,31 @@ function Register-BackupTask {
 
 function Remove-BackupTask {
     param([string]$TaskName)
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "ScheduleUnregister" -Arguments @{ TaskName = $TaskName }
+        if ($hr.Success) {
+            Write-Log "Scheduled task '$TaskName' removed." "OK"
+        } else {
+            Write-Log "Remove task: $($hr.Error)" "WARN"
+        }
+        return
+    }
     try {
         Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false -ErrorAction Stop
         Write-Log "Scheduled task '$TaskName' removed." "OK"
     } catch {
         Write-Log "Remove task: $_" "WARN"
     }
+}
+
+function Start-BackupTask {
+    param([string]$TaskName)
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "ScheduleStart" -Arguments @{ TaskName = $TaskName }
+        if (-not $hr.Success) { throw [string]$hr.Error }
+        return
+    }
+    Start-ScheduledTask -TaskName $TaskName -ErrorAction Stop
 }
 
 function Get-BackupTaskStatus {
@@ -9332,7 +11564,7 @@ function Update-ScheduleList {
 # ═══════════════════════════════════════════════════════════════════════════════
 
 $form = New-Object System.Windows.Forms.Form
-$form.Text            = "SecureVault Backup Tool — Complex To Easy"
+$form.Text            = "SecureVault Backup Tool v$($script:AppVersion) - Complex To Easy"
 $form.ClientSize      = New-Object System.Drawing.Size(820, 756)
 $form.StartPosition   = "CenterScreen"
 $form.BackColor       = [System.Drawing.Color]::FromArgb(15, 17, 26)
@@ -9539,12 +11771,24 @@ $btnUserGuide.Add_Click({ Show-ReadmeDialog | Out-Null })
 $pnlHeader.Controls.Add($btnUserGuide)
 $guideTip = New-Object System.Windows.Forms.ToolTip
 $guideTip.SetToolTip($btnUserGuide, "Open the built-in README reader - what SecureVault can do and how to use it")
-if (([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole(
-        [Security.Principal.WindowsBuiltInRole]::Administrator)) {
+
+# ADV-09: version display and About / Updates entry in the header
+$script:lblVersion = New-Label "v$($script:AppVersion)" 580 66 88 16 $clrMuted 7.5
+$script:lblVersion.TextAlign = "MiddleRight"
+$script:lblVersion.Cursor = [System.Windows.Forms.Cursors]::Hand
+$script:lblVersion.Add_Click({ Show-AboutDialog | Out-Null })
+$pnlHeader.Controls.Add($script:lblVersion)
+$versionTip = New-Object System.Windows.Forms.ToolTip
+$versionTip.SetToolTip($script:lblVersion, "About SecureVault Backup v$($script:AppVersion) - release notes and signed updates")
+
+if (Test-IsAdministrator) {
     $lblAdmin.Text      = "Running as Administrator"
     $lblAdmin.ForeColor = $clrGreen
+} elseif (Test-UsePrivilegeHelper) {
+    $lblAdmin.Text      = "Least privilege - helper on demand"
+    $lblAdmin.ForeColor = $clrAccent
 } else {
-    $lblAdmin.Text      = "NOT Administrator — restart elevated!"
+    $lblAdmin.Text      = "NOT Administrator - restart with Launch_SecureVault.bat"
     $lblAdmin.ForeColor = $clrAccent2
 }
 
@@ -10092,6 +12336,7 @@ $btnVerifyRecovery.Add_Click({
         Write-Log ("Recovery key verification FAILED: " + $rk.Message) "WARN"
         Show-MessageBox ("Recovery key verification failed:`n`n" + $rk.Message) "Recovery Key Verification" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
     }
+    try { Update-Dashboard } catch { }
 })
 $btnSmartcard.Add_Click({ Show-SmartcardDialog })
 
@@ -10493,7 +12738,7 @@ $btnAddSched.Add_Click({
     } catch {
         $errMsg = $_.Exception.Message
         if ($errMsg -match 'Access is denied|denied|0x80070005|not authorized|requires elevation') {
-            $errMsg += "`n`nAdministrator rights are required to register a scheduled task.`nClose the app and start it with Launch_SecureVault.bat (runs elevated), then try again."
+            $errMsg += "`n`nAdministrator rights are required to register a scheduled task.`nStart the app with Launch_SecureVault.bat (least privilege + privileged helper) or enable privilege separation, then try again."
         }
         Show-MessageBox ("Could not create schedule:`n$errMsg", "Error") | Out-Null
     }
@@ -10524,7 +12769,7 @@ $btnRunNow.Add_Click({
     }
     $name = $sel[0].Tag
     try {
-        Start-ScheduledTask -TaskName $name -ErrorAction Stop
+        Start-BackupTask -TaskName $name
         Write-Log "Triggered schedule '$name' manually." "OK"
         Start-Sleep -Seconds 2
         Update-ScheduleList
@@ -10603,9 +12848,80 @@ function Update-321Status {
 }
 $script:txtSecondary.Add_TextChanged({ Update-321Status })
 
-# ─── Section 8: Action Buttons ────────────────────────────────────────────────
+# ─── Section 8: Tamper-Evident Audit Log (ADV-07) ────────────────────────────
+$pnlAudit = New-Object System.Windows.Forms.Panel
+$pnlAudit.Location  = New-Object System.Drawing.Point(10, 1908)
+$pnlAudit.Size      = New-Object System.Drawing.Size(790, 108)
+$pnlAudit.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlAudit)
+$pnlAudit.Controls.Add((New-Label "⑧ TAMPER-EVIDENT AUDIT LOG" 12 8 400 22 $clrAccent 10 Bold))
+$script:lblAuditStatus = New-Label "Audit: loading..." 12 32 490 42 $clrMuted 8.5
+$script:lblAuditStatus.AutoEllipsis = $true
+$pnlAudit.Controls.Add($script:lblAuditStatus)
+$script:auditTip = New-Object System.Windows.Forms.ToolTip
+$script:auditTip.AutoPopDelay = 18000
+$script:auditTip.InitialDelay = 250
+$script:auditTip.ReshowDelay = 100
+$script:auditTip.ShowAlways = $true
+$btnVerifyAudit = New-Btn "Verify Audit Log" 512 34 132 30 $clrBorder $clrAccent
+$btnExportAudit = New-Btn "Export Audit Log" 652 34 126 30 $clrBorder $clrText
+$pnlAudit.Controls.Add($btnVerifyAudit)
+$pnlAudit.Controls.Add($btnExportAudit)
+$pnlAudit.Controls.Add((New-Label "Append-only JSONL log with SHA-256 hash chain and head anchor; create, open, backup, lock, restore, alert and verify events are recorded." 12 84 760 16 $clrMuted 7.5))
+
+$btnVerifyAudit.Add_Click({
+    try {
+        $res = Test-AuditLog
+        Update-AuditStatus
+        if ($res.Valid -and $res.Exists) {
+            Write-Log "Audit log verified: $($res.Message)" "OK"
+            $anchorTxt = if ($res.AnchorChecked) { "verified" } else { "not present" }
+            $msg = "Audit log VERIFIED.`n`n$($res.Message)`nEntries: $($res.EntryCount)`nLast sequence: $($res.LastSeq)`nHead anchor: $anchorTxt`n`nLog: $($res.LogPath)`nHead: $($res.HeadPath)"
+            Show-MessageBox ($msg) "Audit Log Verified" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        } elseif ($res.Valid) {
+            Show-MessageBox ("No audit log exists yet.`n`nVault actions (create, open, backup, lock, restore, alert, verify) will create it automatically.`n`nExpected location: $($res.LogPath)") "Audit Log Empty" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        } else {
+            Write-Log "Audit log verification FAILED: $($res.Error)" "ERR"
+            $msg = "Audit log verification FAILED.`n`n$($res.Error)`n`nEntries found: $($res.EntryCount)`nBroken at: $($res.BrokenAt)`nAnchor checked: $($res.AnchorChecked)`nAnchor mismatch: $($res.AnchorMismatch)`n`nLog: $($res.LogPath)`nHead: $($res.HeadPath)`n`nThe log may have been edited, truncated or deleted. New audit writes are refused until this is reviewed."
+            Show-MessageBox ($msg) "Audit Log Verification FAILED" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+    } catch {
+        Write-Log "Audit log verification error: $_" "ERR"
+        Show-MessageBox ("Audit log verification error:`n$_") "Audit Log Error" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    }
+})
+
+$btnExportAudit.Add_Click({
+    try {
+        $dlg = New-Object System.Windows.Forms.SaveFileDialog
+        $dlg.Title = "Export Audit Log"
+        $dlg.FileName = "SecureVault_Audit_$(Get-Date -Format 'yyyyMMdd_HHmmss').csv"
+        $dlg.Filter = "CSV file (*.csv)|*.csv|JSON file (*.json)|*.json|JSON Lines (*.jsonl)|*.jsonl"
+        $dlg.FilterIndex = 1
+        $dlg.AddExtension = $true
+        if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+        $ext = [System.IO.Path]::GetExtension($dlg.FileName).ToLowerInvariant()
+        $fmt = if ($ext -eq '.json') { 'Json' } elseif ($ext -eq '.jsonl') { 'Jsonl' } else { 'Csv' }
+        $res = Export-AuditLog -Destination $dlg.FileName -Format $fmt
+        if ($res.Success) {
+            Write-Log $res.Message "OK"
+            $chainTxt = if ($res.VerificationValid) { "Audit chain: VALID" } else { "Audit chain: VERIFICATION FAILED" }
+            Show-MessageBox ("$($res.Message)`n$chainTxt") "Audit Log Exported" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+        } else {
+            Write-Log "Audit export failed: $($res.Message)" "ERR"
+            Show-MessageBox ($res.Message) "Audit Export Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+        }
+    } catch {
+        Write-Log "Audit export error: $_" "ERR"
+        Show-MessageBox ("Audit export error:`n$_") "Audit Export Error" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } finally {
+        try { Update-AuditStatus } catch { }
+    }
+})
+
+# ─── Section 9: Action Buttons ────────────────────────────────────────────────
 $pnlActions = New-Object System.Windows.Forms.Panel
-$pnlActions.Location  = New-Object System.Drawing.Point(10, 1908)
+$pnlActions.Location  = New-Object System.Drawing.Point(10, 2024)
 $pnlActions.Size      = New-Object System.Drawing.Size(790, 50)
 $pnlActions.BackColor = $clrBg
 $scrollPanel.Controls.Add($pnlActions)
@@ -10637,13 +12953,13 @@ $pnlActions.Controls.Add($btnVerify)
 $pnlActions.Controls.Add($btnDrill)
 $pnlActions.Controls.Add($btnRepair)
 
-# ─── Section 9: Progress Bar ──────────────────────────────────────────────────
-$script:lblProgress = New-Label "Backing up..." 10 1996 400 18 $clrAccent 8
+# ─── Section 10: Progress Bar ─────────────────────────────────────────────────
+$script:lblProgress = New-Label "Backing up..." 10 2112 400 18 $clrAccent 8
 $script:lblProgress.Visible = $false
 $scrollPanel.Controls.Add($script:lblProgress)
 
 $script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
-$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 2018)
+$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 2134)
 $script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 16)
 $script:ProgressBar.Style     = "Continuous"
 $script:ProgressBar.ForeColor = $clrAccent
@@ -10651,11 +12967,11 @@ $script:ProgressBar.BackColor = $clrInput
 $script:ProgressBar.Visible   = $false
 $scrollPanel.Controls.Add($script:ProgressBar)
 
-# ─── Section 10: Activity Log ─────────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 2046 200 18 $clrMuted 8 Bold))
+# ─── Section 11: Activity Log ─────────────────────────────────────────────────
+$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 2162 200 18 $clrMuted 8 Bold))
 
 $script:LogBox = New-Object System.Windows.Forms.RichTextBox
-$script:LogBox.Location    = New-Object System.Drawing.Point(10, 2066)
+$script:LogBox.Location    = New-Object System.Drawing.Point(10, 2182)
 $script:LogBox.Size        = New-Object System.Drawing.Size(786, 110)
 $script:LogBox.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
 $script:LogBox.ForeColor   = $clrAccent
@@ -10665,11 +12981,11 @@ $script:LogBox.BorderStyle = "FixedSingle"
 $script:LogBox.ScrollBars  = "Vertical"
 $scrollPanel.Controls.Add($script:LogBox)
 
-# ─── Section 11: Backup History ───────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 2188 400 18 $clrMuted 8 Bold))
+# ─── Section 12: Backup History ───────────────────────────────────────────────
+$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 2304 400 18 $clrMuted 8 Bold))
 
 $script:lvHistory = New-Object System.Windows.Forms.ListView
-$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 2208)
+$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 2324)
 $script:lvHistory.Size          = New-Object System.Drawing.Size(786, 160)
 $script:lvHistory.BackColor     = $clrInput
 $script:lvHistory.ForeColor     = $clrText
@@ -10714,6 +13030,81 @@ function Update-HistoryList {
 }
 
 # ─── Status bar ───────────────────────────────────────────────────────────────
+# ADV-08: Protection Health Dashboard (top of the scroll area)
+# Shift every existing section down to make room for the health panel.
+$healthPanelOffset = 310
+foreach ($ctrl in @($scrollPanel.Controls)) {
+    $ctrl.Location = New-Object System.Drawing.Point($ctrl.Location.X, ($ctrl.Location.Y + $healthPanelOffset))
+}
+
+$pnlHealth = New-Object System.Windows.Forms.Panel
+$pnlHealth.Location  = New-Object System.Drawing.Point(10, 10)
+$pnlHealth.Size      = New-Object System.Drawing.Size(790, 300)
+$pnlHealth.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlHealth)
+
+$pnlHealth.Controls.Add((New-Label "PROTECTION HEALTH" 12 6 300 22 $clrAccent 10 Bold))
+$btnHealthRefresh = New-Btn "Refresh" 690 5 88 24 $clrBorder $clrText
+$btnHealthRefresh.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+$pnlHealth.Controls.Add($btnHealthRefresh)
+$btnHealthRefresh.Add_Click({
+    try {
+        $r = Get-ProtectionHealthReport
+        Update-HealthDashboard -Report $r
+        if ($script:lblStatus) {
+            $script:lblStatus.Text = "Protection health refreshed: $($r.OverallStatus) - $($r.OverallSummary)"
+            $script:lblStatus.ForeColor = if ($r.OverallLevel -eq 'ok') { $clrGreen } elseif ($r.OverallLevel -eq 'warn') { $clrOrange } else { $clrAccent2 }
+        }
+    } catch {
+        Write-Log "Protection health refresh failed: $_" "WARN"
+    }
+})
+
+$script:lblHealthOverall = New-Label "Health: loading..." 12 30 760 22 $clrMuted 10 Bold
+$script:lblHealthOverall.AutoEllipsis = $true
+$pnlHealth.Controls.Add($script:lblHealthOverall)
+
+$script:lblHealthLive = New-Label "" 12 56 760 18 $clrText 8.5
+$script:lblHealthLive.AutoEllipsis = $true
+$pnlHealth.Controls.Add($script:lblHealthLive)
+
+$script:lblHealthTimeline = New-Label "" 12 76 760 18 $clrMuted 8
+$script:lblHealthTimeline.AutoEllipsis = $true
+$pnlHealth.Controls.Add($script:lblHealthTimeline)
+
+$script:lblHealthFlags = New-Label "" 12 96 760 18 $clrMuted 8
+$script:lblHealthFlags.AutoEllipsis = $true
+$pnlHealth.Controls.Add($script:lblHealthFlags)
+
+$script:lvHealthLayers = New-Object System.Windows.Forms.ListView
+$script:lvHealthLayers.Location      = New-Object System.Drawing.Point(12, 122)
+$script:lvHealthLayers.Size          = New-Object System.Drawing.Size(764, 166)
+$script:lvHealthLayers.BackColor     = $clrInput
+$script:lvHealthLayers.ForeColor     = $clrText
+$script:lvHealthLayers.Font          = New-Object System.Drawing.Font("Segoe UI", 8)
+$script:lvHealthLayers.BorderStyle   = "FixedSingle"
+$script:lvHealthLayers.View          = "Details"
+$script:lvHealthLayers.FullRowSelect = $true
+$script:lvHealthLayers.GridLines     = $false
+$script:lvHealthLayers.HeaderStyle   = "Nonclickable"
+$script:lvHealthLayers.ShowItemToolTips = $true
+foreach ($col in @(
+    @("Layer",       175),
+    @("Status",       92),
+    @("Detail / exact failure reason", 485)
+)) {
+    $c = New-Object System.Windows.Forms.ColumnHeader
+    $c.Text = $col[0]; $c.Width = $col[1]
+    $script:lvHealthLayers.Columns.Add($c) | Out-Null
+}
+$pnlHealth.Controls.Add($script:lvHealthLayers)
+
+$script:healthTip = New-Object System.Windows.Forms.ToolTip
+$script:healthTip.AutoPopDelay = 24000
+$script:healthTip.InitialDelay = 200
+$script:healthTip.ReshowDelay = 80
+$script:healthTip.ShowAlways = $true
+
 $statusBar = New-Object System.Windows.Forms.StatusStrip
 $statusBar.BackColor = $clrPanel
 $statusBar.SizingGrip = $false
@@ -10738,7 +13129,7 @@ $statusBar.Items.Add($lblStatusDev) | Out-Null
 $form.Controls.Add($statusBar)
 
 # Subtle card outlines for a cleaner, structured layout
-foreach ($cardPanel in @($pnlVault, $pnlEnc, $pnlSrc, $pnlProtect, $pnlOffsite, $pnlSched, $pnlScripts, $pnl321)) {
+foreach ($cardPanel in @($pnlHealth, $pnlVault, $pnlEnc, $pnlSrc, $pnlProtect, $pnlOffsite, $pnlSched, $pnlScripts, $pnl321, $pnlAudit)) {
     Add-CardBorder $cardPanel
 }
 
@@ -10941,6 +13332,9 @@ $btnOpenBack.Add_Click({
         # sources can never touch the vault while it is open.
         $canaryIssues = Test-CanaryFiles -SourcePaths $sources
         if ($canaryIssues.Count -gt 0) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Alert" -Result "ALERT" -Details ("Pre-open canary anomaly detected: " + ($canaryIssues -join "; ")) | Out-Null } catch { }
+            }
             $msg = "RANSOMWARE ALERT — canary file anomaly detected:`n`n" +
                    ($canaryIssues -join "`n") +
                    "`n`n⚠ This may indicate ransomware activity in your backup sources." +
@@ -10949,6 +13343,9 @@ $btnOpenBack.Add_Click({
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Stop)
             if ($ca -eq [System.Windows.Forms.DialogResult]::Yes) {
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try { Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Backup aborted before vault open: canary anomaly detected" | Out-Null } catch { }
+                }
                 Write-Log "Backup ABORTED by user after canary alert (vault was NOT opened)." "WARN"
                 $script:lblStatus.Text      = "Backup ABORTED — canary alert (vault stays closed)"
                 $script:lblStatus.ForeColor = $clrAccent2
@@ -10960,6 +13357,9 @@ $btnOpenBack.Add_Click({
                             -ExcludePatterns $excludes `
                             -SourceExcludePatterns $sourceExcludes
         if ($srcChangeAlert) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Alert" -Result "ALERT" -Details ("Pre-open source change anomaly detected: " + $srcChangeAlert) | Out-Null } catch { }
+            }
             Write-Log $srcChangeAlert "WARN"
             $sa = Show-MessageBox (
                 "$srcChangeAlert`n`nThe vault has NOT been opened.`n`nAbort backup to protect the vault, or continue anyway (RISKY)?",
@@ -10967,6 +13367,9 @@ $btnOpenBack.Add_Click({
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Stop)
             if ($sa -eq [System.Windows.Forms.DialogResult]::Yes) {
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try { Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Backup aborted before vault open: source change anomaly detected" | Out-Null } catch { }
+                }
                 Write-Log "Backup ABORTED by user before vault was opened (source change alert)." "WARN"
                 $script:lblStatus.Text      = "Backup ABORTED — source change alert (vault stays closed)"
                 $script:lblStatus.ForeColor = $clrAccent2
@@ -10989,8 +13392,16 @@ $btnOpenBack.Add_Click({
                 Write-Log "Vault disk is already attached to Windows — skipping offline hash check (file in use)." "INFO"
             } elseif (-not (Test-VhdHash -VhdPath $vhdPath)) {
                 # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try { Write-AuditEvent -Event "Alert" -Result "ALERT" -Details "Offline VHD hash mismatch before opening vault for backup: $vhdPath" | Out-Null } catch { }
+                }
                 $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
-                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
+                    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                        try { Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Backup aborted by user: offline VHD hash mismatch for $vhdPath" | Out-Null } catch { }
+                    }
+                    return
+                }
             }
             # Mount-VaultVHD is idempotent: it skips attach/assign when already done
             # and accepts a locked BitLocker volume that has its drive letter assigned.
@@ -11012,6 +13423,9 @@ $btnOpenBack.Add_Click({
         # Unlock BitLocker if needed (shows password dialog or uses saved pwd)
         $unlocked = Unlock-VaultBitLocker -DriveLetter $letter
         if (-not $unlocked) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Open" -Result "ABORT" -Details "Unlock cancelled or failed for $vhdPath (drive ${letter}:); vault remains locked" | Out-Null } catch { }
+            }
             $script:lblStatus.Text      = "Unlock cancelled — vault remains locked."
             $script:lblStatus.ForeColor = $clrAccent2
             return
@@ -11019,6 +13433,9 @@ $btnOpenBack.Add_Click({
 
         $script:VaultVhdPath     = $vhdPath
         $script:VaultMountLetter = $letter
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Open" -Result "OK" -Details "Vault opened for backup: $vhdPath (drive ${letter}:)" | Out-Null } catch { }
+        }
         Start-AutoLockTimer
 
         # Lift WORM deny-delete while the vault is mounted for this backup (mirror/prune need delete rights)
@@ -11074,6 +13491,9 @@ $btnOpenBack.Add_Click({
     catch {
         if ($script:MonitorBackupPaused) {
             $pauseReason = if ($script:MonitorPauseReason) { $script:MonitorPauseReason } else { [string]$_ }
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Backup paused/aborted by ransomware monitor for ${vhdPath}: $pauseReason" | Out-Null } catch { }
+            }
             Write-Log "Backup PAUSED/ABORTED by ransomware monitor: $pauseReason" "ERR"
             $script:lblStatus.Text = "Backup PAUSED - suspicious ransomware activity detected"
             $script:lblStatus.ForeColor = $clrAccent2
@@ -11084,6 +13504,9 @@ $btnOpenBack.Add_Click({
                 [System.Windows.Forms.MessageBoxButtons]::OK,
                 [System.Windows.Forms.MessageBoxIcon]::Stop) | Out-Null
         } else {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Backup" -Result "FAIL" -Details "Backup failed for ${vhdPath}: $($_.Exception.Message)" | Out-Null } catch { }
+            }
             Write-Log "ERROR: $_" "ERR"
             Show-MessageBox ("Backup error:`n$_", "Error") | Out-Null
         }
@@ -11095,6 +13518,7 @@ $btnOpenBack.Add_Click({
         }
         $btnOpenBack.Enabled = $true
         $script:BackupInProgress = $false
+        try { Update-Dashboard } catch { }
     }
 })
 
@@ -11153,6 +13577,9 @@ $btnLock.Add_Click({
         }
     }
     catch {
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Lock" -Result "FAIL" -Details "Lock failed for ${vhdPath}: $($_.Exception.Message)" | Out-Null } catch { }
+        }
         Write-Log "ERROR: $_" "ERR"
         $script:lblStatus.Text      = "Lock failed — vault may still be mounted"
         $script:lblStatus.ForeColor = $clrAccent2
@@ -11191,8 +13618,16 @@ $btnOpenOnly.Add_Click({
                 Write-Log "Vault disk is already attached to Windows — skipping offline hash check (file in use)." "INFO"
             } elseif (-not (Test-VhdHash -VhdPath $vhdPath)) {
                 # ── Hash check BEFORE mounting — file is offline, readable, not locked ──
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try { Write-AuditEvent -Event "Alert" -Result "ALERT" -Details "Offline VHD hash mismatch before opening vault: $vhdPath" | Out-Null } catch { }
+                }
                 $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
-                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+                if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
+                    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                        try { Write-AuditEvent -Event "Open" -Result "ABORT" -Details "Vault open aborted by user: offline VHD hash mismatch for $vhdPath" | Out-Null } catch { }
+                    }
+                    return
+                }
             }
             # Mount-VaultVHD is idempotent: it skips attach/assign when already done
             # and accepts a locked BitLocker volume that has its drive letter assigned.
@@ -11204,6 +13639,9 @@ $btnOpenOnly.Add_Click({
         # Unlock BitLocker if needed
         $unlocked = Unlock-VaultBitLocker -DriveLetter $letter
         if (-not $unlocked) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Open" -Result "ABORT" -Details "Unlock cancelled or failed for $vhdPath (drive ${letter}:); vault remains locked" | Out-Null } catch { }
+            }
             $script:lblStatus.Text      = "Unlock cancelled — vault remains locked."
             $script:lblStatus.ForeColor = $clrAccent2
             return
@@ -11211,10 +13649,14 @@ $btnOpenOnly.Add_Click({
 
         $script:VaultVhdPath     = $vhdPath
         $script:VaultMountLetter = $letter
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Open" -Result "OK" -Details "Vault opened for restore/browse: $vhdPath (drive ${letter}:)" | Out-Null } catch { }
+        }
         Start-AutoLockTimer
         Update-PasswordAgeStatus
-        $script:lblStatus.Text      = "Vault OPEN on ${letter}:\ — remember to LOCK after restoring!"
+        $script:lblStatus.Text      = "Vault OPEN on ${letter}:\ - remember to LOCK after restoring!"
         $script:lblStatus.ForeColor = $clrOrange
+        try { Update-Dashboard } catch { }
 
         Start-Process "explorer.exe" -ArgumentList "${letter}:\"
         Show-PasswordRotationReminder
@@ -11223,8 +13665,14 @@ $btnOpenOnly.Add_Click({
             "Vault Open") | Out-Null
     }
     catch {
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Open" -Result "FAIL" -Details "Vault open failed for ${vhdPath}: $($_.Exception.Message)" | Out-Null } catch { }
+        }
         Write-Log "ERROR: $_" "ERR"
         Show-MessageBox ("Error opening vault:`n$_", "Error") | Out-Null
+    }
+    finally {
+        try { Update-Dashboard } catch { }
     }
 })
 
@@ -11250,6 +13698,7 @@ $btnExportKey.Add_Click({
                 [System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
         }
     }
+    try { Update-Dashboard } catch { }
 })
 
 # ─── RESTORE FILES ───────────────────────────────────────────────────────────
@@ -11260,6 +13709,7 @@ $btnRestore.Add_Click({
             "Vault Not Open") | Out-Null; return
     }
     Show-RestoreDialog -VaultDrive $script:VaultMountLetter
+    try { Update-Dashboard } catch { }
 })
 
 # ─── HTML REPORT ─────────────────────────────────────────────────────────────
@@ -11523,6 +13973,7 @@ $btnNewProfile.Add_Click({
     Update-Dashboard
     Update-ScheduleList
     Update-321Status
+    Update-AuditStatus
     Restart-RansomwareMonitor
     Write-Log "Profile '$name' created — configure vault path and sources." "OK"
 })
@@ -11539,6 +13990,7 @@ $script:cmbProfile.Add_SelectedIndexChanged({
         Update-Dashboard
         Update-ScheduleList
         Update-321Status
+        Update-AuditStatus
         Restart-RansomwareMonitor
         Write-Log "Switched to profile: $selected" "OK"
     }
@@ -11564,6 +14016,7 @@ if (Test-Path $logDir) {
         Remove-Item -Force -ErrorAction SilentlyContinue
 }
 Update-321Status
+Update-AuditStatus
 Update-HistoryList
 Update-Dashboard
 Register-UsbWatcher
@@ -11571,7 +14024,8 @@ if (-not $AutoBackup) {
     Restart-RansomwareMonitor
     Update-RansomwareMonitorOptions
 }
-Write-Log "SecureVault Backup Tool started. (Complex To Easy — developed by Aarif Rashid)"
+Write-Log "SecureVault Backup Tool started. (Complex To Easy — developed by Aarif Rashid)"
+Write-Log "Version v$($script:AppVersion) (build $($script:AppBuildDate)) | Privilege separation: $(if (Test-UsePrivilegeHelper) { 'ON (least privilege helper)' } else { 'off' })"
 Write-Log "Workflow: CREATE VAULT → OPEN+BACKUP → LOCK VAULT"
 Write-Log "Locked vault (.vhd file) is invisible to all running processes including ransomware."
 Write-Log "Active protections: BitLocker AES-256 | Read-Only | Shadow Copies | CFA | Secondary Copy"
@@ -11596,6 +14050,9 @@ if ($AutoBackup) {
     # Prune auto-backup logs older than 30 days (now done at startup)
     try {
         if (-not (Test-Path $script:ConfigPath)) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Backup" -Result "FAIL" -Details "Auto-backup aborted: config not found at $($script:ConfigPath)" | Out-Null } catch { }
+            }
             Write-Log "ERROR: No config found at $script:ConfigPath — run the GUI first to set up." "ERR"
             exit 1
         }
@@ -11642,6 +14099,9 @@ if ($AutoBackup) {
         if ($null -eq $selVault) {
             if (-not [string]::IsNullOrWhiteSpace($reqId) -or -not [string]::IsNullOrWhiteSpace($reqName)) {
                 $wantLabel = if ($reqId -and $reqName) { "$reqName ($reqId)" } elseif ($reqId) { $reqId } else { $reqName }
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try { Write-AuditEvent -Event "Backup" -Result "FAIL" -Details "Auto-backup aborted: vault '$wantLabel' was not found in profile '$($script:CurrentProfile)'" | Out-Null } catch { }
+                }
                 Write-Log "AUTO-BACKUP ABORTED - vault '$wantLabel' was not found in profile '$($script:CurrentProfile)'." "ERR"
                 exit 1
             }
@@ -11651,6 +14111,9 @@ if ($AutoBackup) {
             }
         }
         if ($null -eq $selVault) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Backup" -Result "FAIL" -Details "Auto-backup aborted: target vault is not configured for profile '$($script:CurrentProfile)'" | Out-Null } catch { }
+            }
             Write-Log "AUTO-BACKUP ABORTED - target vault is not configured for profile '$($script:CurrentProfile)'." "ERR"
             exit 1
         }
@@ -11666,6 +14129,9 @@ if ($AutoBackup) {
 
         $vhdPath    = $cfg.VhdPath
         if ([string]::IsNullOrWhiteSpace([string]$vhdPath)) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Backup" -Result "FAIL" -Details "Auto-backup aborted: vault '$selVaultName' has no VHD path configured" | Out-Null } catch { }
+            }
             Write-Log "AUTO-BACKUP ABORTED - vault '$selVaultName' has no VHD path configured." "ERR"
             exit 1
         }
@@ -11696,6 +14162,12 @@ if ($AutoBackup) {
         # sources can never touch the vault while it is open.
         $canaryIssues = Test-CanaryFiles -SourcePaths $sources
         if ($canaryIssues.Count -gt 0) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try {
+                    Write-AuditEvent -Event "Alert" -Result "ALERT" -Details ("Auto-backup pre-open canary anomaly detected: " + ($canaryIssues -join "; ")) | Out-Null
+                    Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Auto-backup aborted before vault open: canary anomaly detected" | Out-Null
+                } catch { }
+            }
             foreach ($ci in $canaryIssues) { Write-Log "CANARY ALERT: $ci" "ERR" }
             Write-Log "AUTO-BACKUP ABORTED — canary alert before vault open (vault stays closed)." "ERR"
             Write-EventNotification "SecureVault AUTO-BACKUP ABORTED:`n$($canaryIssues -join '; ')" "Error"
@@ -11707,6 +14179,12 @@ if ($AutoBackup) {
                                 -ExcludePatterns $excludes `
                                 -SourceExcludePatterns $sourceExcludes
             if ($srcChangeAlert) {
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try {
+                        Write-AuditEvent -Event "Alert" -Result "ALERT" -Details ("Auto-backup pre-open source change anomaly detected: " + $srcChangeAlert) | Out-Null
+                        Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Auto-backup aborted before vault open: source change anomaly detected" | Out-Null
+                    } catch { }
+                }
                 Write-Log $srcChangeAlert "ERR"
                 Write-Log "AUTO-BACKUP ABORTED — source change alert before vault open (vault stays closed)." "ERR"
                 Write-EventNotification "SecureVault AUTO-BACKUP ABORTED — source change alert:`n$srcChangeAlert" "Error"
@@ -11758,6 +14236,12 @@ if ($AutoBackup) {
             if ($wasDiskAttached) {
                 Write-Log "Vault disk is already attached to Windows — skipping offline hash check (file in use)." "INFO"
             } elseif (-not (Test-VhdHash -VhdPath $vhdPath)) {
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try {
+                        Write-AuditEvent -Event "Alert" -Result "ALERT" -Details "Auto-backup offline VHD hash mismatch: $vhdPath" | Out-Null
+                        Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Auto-backup aborted: offline VHD hash mismatch for $vhdPath (possible tampering)" | Out-Null
+                    } catch { }
+                }
                 Write-Log "AUTO-BACKUP ABORTED — VHD integrity check FAILED. Hash mismatch detected; vault may have been tampered with." "ERR"
                 Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: VHD hash mismatch — possible tampering detected." "Error"
                 exit 10
@@ -11771,22 +14255,29 @@ if ($AutoBackup) {
 
         # Unlock BitLocker silently using saved DPAPI password
         try {
-            $vol = Get-BitLockerVolume -MountPoint "${letter}:" -ErrorAction SilentlyContinue
+            $vol = $null
+            try { $vol = Get-VaultBitLockerVolumeState -MountPoint "${letter}:" } catch { $vol = $null }
             if ($vol -and $vol.LockStatus -eq "Locked") {
                 $savedPwd = Load-VaultPassword
                 if ($savedPwd) {
-                    $secPwd = ConvertTo-SecureString $savedPwd -AsPlainText -Force
-                    Unlock-BitLocker -MountPoint "${letter}:" -Password $secPwd -ErrorAction Stop
+                    $unlockRes = Invoke-VaultBitLockerUnlock -DriveLetter $letter -Password $savedPwd
+                    if (-not $unlockRes.Success) { throw $unlockRes.Error }
                     if (-not (Wait-VaultDrivePath -DriveLetter $letter -TimeoutSeconds 20)) {
                         throw "BitLocker unlocked but drive ${letter}:\ did not become accessible."
                     }
                     Write-Log "BitLocker unlocked (auto-backup)." "OK"
                 } else {
+                    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                        try { Write-AuditEvent -Event "Open" -Result "FAIL" -Details "Auto-backup unlock failed for ${vhdPath}: vault is BitLocker-locked but no saved password was found" | Out-Null } catch { }
+                    }
                     Write-Log "ERROR: Vault is BitLocker-locked but no saved password found. Run GUI once to save password." "ERR"
                     exit 1
                 }
             }
         } catch {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Open" -Result "FAIL" -Details "Auto-backup BitLocker unlock failed for ${vhdPath}: $($_.Exception.Message)" | Out-Null } catch { }
+            }
             Write-Log "BitLocker unlock failed in auto-backup: $_" "ERR"
             exit 1
         }
@@ -11796,12 +14287,18 @@ if ($AutoBackup) {
             throw "Vault drive ${letter}:\ is not accessible after mount/unlock. BitLocker may still be locked."
         }
         $script:VaultMountLetter = $letter
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try { Write-AuditEvent -Event "Open" -Result "OK" -Details "Vault opened for scheduled backup: $vhdPath (drive ${letter}:)" | Out-Null } catch { }
+        }
 
         # Lift WORM deny-delete while the vault is mounted for this backup (mirror/prune need delete rights)
         try { $null = Set-VaultWormProtection -DriveLetter $letter -Enable $false } catch { Write-Log "Could not lift WORM mode: $_" "WARN" }
 
         # Space check
         if ($sources.Count -gt 0 -and -not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes)) {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Auto-backup aborted: insufficient space in vault $vhdPath" | Out-Null } catch { }
+            }
             Write-Log "AUTO-BACKUP ABORTED — insufficient space in vault." "ERR"
             Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: insufficient vault space." "Error"
             try { $null = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter -ApplyWorm ([bool]$cfg.ChkWorm) } catch { Write-Log "Auto-backup abort lock failed: $_" "WARN" }
@@ -11829,6 +14326,9 @@ if ($AutoBackup) {
                 try { & $postScript 2>&1 | ForEach-Object { Write-Log $_ } } catch { Write-Log "Post-script error: $_" "WARN" }
             }
         } else {
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Backup" -Result "WARN" -Details "Scheduled backup completed with no sources configured" | Out-Null } catch { }
+            }
             Write-Log "No sources configured — skipping file copy." "WARN"
         }
 
@@ -11877,6 +14377,14 @@ if ($AutoBackup) {
         $autoErr = $_.Exception.Message
         $monitorPause = [bool]$script:MonitorBackupPaused
         $monitorReason = if ($script:MonitorPauseReason) { [string]$script:MonitorPauseReason } else { $autoErr }
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try {
+                $autoAuditResult = if ($monitorPause) { "ABORT" } else { "FAIL" }
+                $autoAuditDetails = if ($monitorPause) { "Auto-backup paused/aborted by ransomware monitor: $monitorReason" } else { "Auto-backup failed: $autoErr" }
+                if ($vhdPath) { $autoAuditDetails += " (vault: $vhdPath)" }
+                Write-AuditEvent -Event "Backup" -Result $autoAuditResult -Details $autoAuditDetails | Out-Null
+            } catch { }
+        }
         if ($monitorPause) {
             Write-Log "AUTO-BACKUP PAUSED/ABORTED by ransomware monitor: $monitorReason" "ERR"
             $autoErr = "Ransomware monitor paused backup: $monitorReason"
@@ -11927,14 +14435,72 @@ $menuShow.Add_Click({ $form.Show(); $form.WindowState = "Normal"; $form.BringToF
 $trayMenu.Items.Add($menuShow) | Out-Null
 $trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
-$menuLockTray = New-Object System.Windows.Forms.ToolStripMenuItem("Lock Vault Now")
-$menuLockTray.Add_Click({ if ($btnLock) { $btnLock.PerformClick() } })
-$trayMenu.Items.Add($menuLockTray) | Out-Null
+# ADV-08: live protection health summary and layer details in the tray menu
+$script:trayHealthDash = New-Object System.Windows.Forms.ToolStripMenuItem("Show Protection Health")
+$script:trayHealthDash.Add_Click({ Show-HealthDashboard })
+$trayMenu.Items.Add($script:trayHealthDash) | Out-Null
+
+$script:trayRefreshHealth = New-Object System.Windows.Forms.ToolStripMenuItem("Refresh Health")
+$script:trayRefreshHealth.Add_Click({
+    try {
+        $r = Get-ProtectionHealthReport
+        Update-HealthDashboard -Report $r
+    } catch { }
+})
+$trayMenu.Items.Add($script:trayRefreshHealth) | Out-Null
 $trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
 
-$menuAbout = New-Object System.Windows.Forms.ToolStripMenuItem("About SecureVault Backup")
+$script:trayHealthHeader = New-Object System.Windows.Forms.ToolStripMenuItem("Protection: loading...")
+$script:trayHealthHeader.Enabled = $false
+$script:trayHealthHeader.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 9, [System.Drawing.FontStyle]::Bold)
+$trayMenu.Items.Add($script:trayHealthHeader) | Out-Null
+
+$script:trayHealthSummary = New-Object System.Windows.Forms.ToolStripMenuItem("Health summary loading...")
+$script:trayHealthSummary.Enabled = $false
+$trayMenu.Items.Add($script:trayHealthSummary) | Out-Null
+
+$script:trayHealthFlags = New-Object System.Windows.Forms.ToolStripMenuItem("Flags: none")
+$script:trayHealthFlags.Enabled = $false
+$trayMenu.Items.Add($script:trayHealthFlags) | Out-Null
+
+$script:trayHealthDetails = New-Object System.Windows.Forms.ToolStripMenuItem("Layer details")
+$trayMenu.Items.Add($script:trayHealthDetails) | Out-Null
+$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
+# ADV-08: quick actions
+$script:trayOpenBack = New-Object System.Windows.Forms.ToolStripMenuItem("Open + Backup")
+$script:trayOpenBack.Add_Click({ Show-HealthDashboard; if ($btnOpenBack -and $btnOpenBack.Enabled) { $btnOpenBack.PerformClick() } })
+$trayMenu.Items.Add($script:trayOpenBack) | Out-Null
+
+$script:trayOpenOnly = New-Object System.Windows.Forms.ToolStripMenuItem("Open Vault")
+$script:trayOpenOnly.Add_Click({ Show-HealthDashboard; if ($btnOpenOnly) { $btnOpenOnly.PerformClick() } })
+$trayMenu.Items.Add($script:trayOpenOnly) | Out-Null
+
+$menuLockTray = New-Object System.Windows.Forms.ToolStripMenuItem("Lock Vault Now")
+$menuLockTray.Add_Click({ Show-HealthDashboard; if ($btnLock) { $btnLock.PerformClick() } })
+$trayMenu.Items.Add($menuLockTray) | Out-Null
+$script:trayLock = $menuLockTray
+
+$script:trayVerify = New-Object System.Windows.Forms.ToolStripMenuItem("Verify Vault")
+$script:trayVerify.Add_Click({ Show-HealthDashboard; if ($btnVerify) { $btnVerify.PerformClick() } })
+$trayMenu.Items.Add($script:trayVerify) | Out-Null
+
+$script:trayRestore = New-Object System.Windows.Forms.ToolStripMenuItem("Restore Files")
+$script:trayRestore.Add_Click({ Show-HealthDashboard; if ($btnRestore) { $btnRestore.PerformClick() } })
+$trayMenu.Items.Add($script:trayRestore) | Out-Null
+
+$script:trayDrill = New-Object System.Windows.Forms.ToolStripMenuItem("Restore Drill")
+$script:trayDrill.Add_Click({ Show-HealthDashboard; if ($btnDrill) { $btnDrill.PerformClick() } })
+$trayMenu.Items.Add($script:trayDrill) | Out-Null
+
+$script:trayExportKey = New-Object System.Windows.Forms.ToolStripMenuItem("Export Recovery Key")
+$script:trayExportKey.Add_Click({ Show-HealthDashboard; if ($btnExportKey) { $btnExportKey.PerformClick() } })
+$trayMenu.Items.Add($script:trayExportKey) | Out-Null
+$trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
+
+$menuAbout = New-Object System.Windows.Forms.ToolStripMenuItem("About / Updates (v$($script:AppVersion))")
 $menuAbout.Add_Click({
-    Show-MessageBox ("SecureVault Backup Tool`n`nBrand: Complex To Easy`nDeveloper: Aarif Rashid`n`nEncrypted Offline Vault · 5-Layer Anti-Ransomware · Windows VHD + BitLocker", "About SecureVault Backup") | Out-Null
+    Show-AboutDialog | Out-Null
 })
 $trayMenu.Items.Add($menuAbout) | Out-Null
 $trayMenu.Items.Add((New-Object System.Windows.Forms.ToolStripSeparator)) | Out-Null
@@ -11948,6 +14514,11 @@ $script:trayIcon.Icon             = [System.Drawing.SystemIcons]::Shield
 $script:trayIcon.Text             = "SecureVault Backup Tool - Complex To Easy | Aarif Rashid"
 $script:trayIcon.ContextMenuStrip = $trayMenu
 $script:trayIcon.Visible          = $true
+
+$trayMenu.Add_Opening({
+    try { if (Get-Command Update-HealthDashboard -ErrorAction SilentlyContinue) { Update-HealthDashboard } } catch { }
+})
+try { if (Get-Command Update-HealthDashboard -ErrorAction SilentlyContinue) { Update-HealthDashboard } } catch { }
 
 $script:trayIcon.Add_DoubleClick({
     $form.Show()
@@ -12010,6 +14581,9 @@ $form.Add_FormClosing({
             Write-Log "Vault auto-locked on program close." "OK"
         } catch {
             $errText = $_.Exception.Message
+            if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                try { Write-AuditEvent -Event "Lock" -Result "FAIL" -Details "Auto-lock on close failed for ${vhdPath}: $errText" | Out-Null } catch { }
+            }
             Write-Log "Auto-lock on close error: $errText" "WARN"
             $closingArgs.Cancel = $true   # keep app open so the vault is not left mounted silently
             if ($script:VaultMountLetter) { Start-AutoLockTimer }

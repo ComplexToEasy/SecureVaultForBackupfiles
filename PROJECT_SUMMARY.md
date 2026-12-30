@@ -3,7 +3,7 @@
 **Brand:** Complex To Easy  
 **Developer:** Aarif Rashid
 
-_Last updated: 2026-12-30 (immutable offsite copies, built-in README user guide, in-place BitLocker password change fix, multiple vaults per profile, stronger authentication)_
+_Last updated: 2026-12-30 (protection health dashboard, tamper-evident audit log, immutable offsite copies, built-in README user guide, in-place BitLocker password change fix, multiple vaults per profile, stronger authentication)_
 
 ## What it is
 
@@ -16,7 +16,7 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~555 KB, ~11,372 lines, parses clean)
+├── SecureVaultBackup.ps1          # Main application (~671 KB, ~12,683 lines, parses clean)
 ├── Launch_SecureVault.bat         # Launcher — elevates to Admin, starts the GUI (branded banner)
 ├── README.md                      # End-user guide
 ├── SecureVault_Documentation.docx # Generated reference document
@@ -100,6 +100,23 @@ D:\Projects\SecureVaultForBackupfiles\
     auto-backup skips the offsite copy when post-backup verification fails), or on
     demand via **Copy Locked Vault Now**. Offsite status/policy/target appear in the
     offsite panel, 3-2-1 status panel and HTML report.
+12. **Tamper-evident audit log (ADV-07)** - the **⑧ Tamper-Evident Audit Log** panel
+    shows verification status/counts and provides **Verify Audit Log** and **Export
+    Audit Log**. Create/open/backup/lock/restore/alert/verify/repair events (including
+    failure/abort paths and scheduled auto-backup aborts) are appended to a per-vault
+    JSONL file with a SHA-256 hash chain and a `.head.json` anchor that detects edits,
+    reordering, middle deletions and tail truncation. Writes are refused when the
+    existing log/anchor fails verification; details are redacted before storage, and
+    the HTML report includes audit verification, counts and paths.
+13. **Protection Health Dashboard (ADV-08)** - the top card shows overall health
+    (`PROTECTED`/`ATTENTION`/`AT RISK`), live vault state and BitLocker encryption
+    status, last backup/verification/restore drill, flags and a 13-row layer table with
+    exact failure reasons. Recovery-key export/verification timestamps are tracked per
+    vault; stale backups (older than 7 days), missing recovery keys and failed/missed
+    schedules are flagged. The tray tooltip/menu shows the same summary and layer
+    details with quick actions (Open + Backup, Open Vault, Lock Vault Now, Verify Vault,
+    Restore Files, Restore Drill, Export Recovery Key), and the HTML report adds health
+    summary and layer tables.
 
 ### Feature areas (from functions in the script)
 
@@ -117,15 +134,17 @@ D:\Projects\SecureVaultForBackupfiles\
 | Integrity / canary | `Save-VhdHash`, `Test-VhdHash`, `Test-BackupAnomaly`, `Test-VaultHealth`, `Protect-CanaryFiles`, `Test-CanaryFiles`, `Get-SourceBaselinePath`, `Get-SourceStateMap`, `Save-SourceBaseline`, `Test-SourceChangeAnomaly` |
 | Ransomware monitor (ADV-03) | `Initialize-MonitorEventType` (C# `FileSystemWatcher` event buffer), `Start-RansomwareMonitor`, `Restart-RansomwareMonitor`, `Stop-RansomwareMonitor`, `Invoke-RansomwareMonitorTick`, `Test-MonitorBurstAnomaly`, `Find-UnauthorizedVaultProcesses`, `Start-DefenderQuickScan`, `Invoke-RansomwareAlert`, `Test-MonitorBackupPausePoint`, `Update-RansomwareMonitorOptions`, `Update-MonitorStatusLabel`; watches canaries continuously, detects mass file change/rename/delete bursts (default 20 distinct files / 10 s, excludes honored), optional allowed-process policy while vault is open and optional Defender quick scan, records `ALERT` history entries, pauses active backups (AutoBackup exit code 5) |
 | Offsite immutable copies (ADV-06) | `Get-OffsiteOptionsFromSettings`, `Test-OffsiteOptions`, `Get-OffsiteRetentionPolicyText`, `Get-OffsiteStatusPath`, `Get-OffsiteStatus`, `Update-OffsiteStatus`, `Get-OffsiteStatusSummary`, `Get-OffsiteLocalCopies`, `Copy-VaultToOffsiteFolder`, `Get-OffsiteS3SignatureHeaders` (AWS SigV4), `Invoke-OffsiteHttpPut`, `Invoke-OffsiteS3Upload` (Object Lock), `Invoke-OffsiteAzureUpload` (immutable blob), `Invoke-OffsiteCopy`, `Get-OffsiteConfigFieldsFromUI`, `Update-OffsiteUIState`, `Update-OffsiteUIFromEvent`; S3/Azure uploads stream from the locked `.vhd` with secret/SAS data kept out of logs, status and displayed targets |
+| Tamper-evident audit log (ADV-07) | `Get-AuditLogPathValue`, `Get-AuditHeadPathValue`, `Get-AuditStringHash`, `ConvertTo-AuditLogDetails`, `ConvertFrom-AuditJson`, `Get-AuditEntryField`, `Get-AuditEntryHash`, `Format-AuditLogTime`, `Add-AuditLogEntry`, `Write-AuditEvent`, `Update-AuditStatus`, `Get-AuditLogEntries`, `Test-AuditLog`, `Get-AuditLogSummary`, `Export-AuditLog`; append-only SHA-256 hash chain (`GENESIS` start, `PrevHash`/`Hash`) plus head anchor `.head.json`, pre-append verification guard, redaction of URL query strings and key=value secrets, CSV/JSON/JSONL export, UI panel and report summary |
+| Protection health (ADV-08) | `Get-HealthProperty`, `ConvertTo-HealthDate`, `Format-HealthDateValue`, `New-HealthLayer`, `Get-HealthTaskRecords`, `Get-HealthLastLockInfo`, `Get-ProtectionHealthReport`, `Update-HealthDashboard`, `Show-HealthDashboard`, `Set-VaultRecoveryKeyState`; computes live vault/encryption state, backup/verification/drill timeline, recovery-key/read-only/VSS/WORM/CFA/secondary/offsite/schedule layers, flags, tray tooltip/menu text and HTML report rows |
 | Automation | `Register-BackupTask`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
 | Alerts / notifications | `Write-EventNotification`, `Show-BalloonTip`, `Send-WebhookAlert`, `Send-EmailAlert`, tray icon |
-| UI | WinForms GUI with dashboard, offsite copies panel, 3-2-1 status panel (including offsite provider/status/policy), schedule list, history list, settings, log |
+| UI | WinForms GUI with top Protection Health card (overall/live/timeline/flags and layer ListView with exact reasons, Refresh), dashboard, offsite copies panel, 3-2-1 status panel (including offsite provider/status/policy), tamper-evident audit log panel (status line with tooltip, Verify Audit Log, Export Audit Log), schedule list, history list, settings, log, and tray health summary/quick actions |
 | Built-in user guide | `Show-ReadmeDialog`, `ConvertFrom-ReadmeMarkdown`, `Add-ReadmeBlocks`; header **User Guide** button reads `README.md` next to the script and renders headings/bullets/tables/quotes/inline formatting with section jump, find, top and Notepad |
-| Config / secrets | Config + history + hash + profiles + offsite status stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false), `AutoLockMinutes` (default 0=off) and offsite settings (`OffsiteProvider` default Off, `OffsiteRetentionDays` default 30, `OffsiteKeepCopies` default 5, Folder/S3/Azure endpoint/target fields, S3 access/secret keys and Object Lock mode, Azure SAS URL); S3 secret key and Azure SAS query are never written to status/log/report output |
+| Config / secrets | Config + history + hash + profiles + offsite status stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false), `AutoLockMinutes` (default 0=off), `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt` and offsite settings (`OffsiteProvider` default Off, `OffsiteRetentionDays` default 30, `OffsiteKeepCopies` default 5, Folder/S3/Azure endpoint/target fields, S3 access/secret keys and Object Lock mode, Azure SAS URL); S3 secret key and Azure SAS query are never written to status/log/report output |
 
 ### Stored data locations (`%APPDATA%\SecureVaultTool\`)
 
-- `config.json` — Default profile settings (DPAPI-encrypted): `Vaults` array (per-vault name, id, path, mount letter, sources, excludes, protection layers, monitor and authentication settings), `SelectedVault`/`SelectedVaultId`, top-level selected-vault fields, and monitor/authentication fields (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`, `PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`)
+- `config.json` — Default profile settings (DPAPI-encrypted): `Vaults` array (per-vault name, id, path, mount letter, sources, excludes, protection layers, monitor and authentication settings), `SelectedVault`/`SelectedVaultId`, top-level selected-vault fields, and monitor/authentication fields (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`, `PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt`, `OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`)
 - `config_<profile>.json` — settings for each named profile, same vault-list format (DPAPI-encrypted); legacy single-vault and older configs load with safe defaults
 - `vaultpwd.dat` / `vaultpwd_<profile>.dat` — optional DPAPI-protected saved vault password for the primary vault per profile
 - `vaultpwd_<profile>_<vaultId>.dat` — saved password for non-primary vaults (or `vaultpwd_<vaultId>.dat` for Default)
@@ -134,6 +153,8 @@ D:\Projects\SecureVaultForBackupfiles\
 - `source_baseline.json` / `source_baseline_<profile>.json` and `source_baseline_<profile>_<vaultId>.json` — per-vault pre-open source change-detection baselines (size + LastWriteTimeUtc per non-excluded file)
 - `profiles.json` — named profile list and last active profile
 - `offsite_status.json` / `offsite_status_<profile>.json` / `offsite_status_<profile>_<vaultId>.json` — per-vault offsite status (next/last copy number, last success/error, target/object name, retain-until, copy history; newline-delimited JSON written atomically; Azure SAS query strings stripped)
+- `audit_log.jsonl` / `audit_log_<profile>.jsonl` / `audit_log_<profile>_<vaultId>.jsonl` — per-vault append-only audit log (JSON Lines: `Seq`, `Timestamp`, `Event`, `Result`, `Profile`, `VaultId`, `VaultName`, `Actor`, `Machine`, `Details`, `PrevHash`, `Hash`); legacy one-vault configs use `audit_log.jsonl` and migrate both audit files to the profile-scoped primary names on first save
+- `audit_log*.head.json` — audit head anchor (`Count`, `LastSeq`, `LastHash`, `UpdatedAt`) used to detect tail truncation, tail deletion or a missing/corrupt anchor
 - Scheduled tasks: `SecureVaultAutoBackup_<n>` — each task stores its profile in the description and passes `-AutoBackup -ProfileName "<profile>"` so it loads that profile's config and saved password
 
 Vault-internal metadata (excluded from manifests, scans and restore trees):
@@ -158,13 +179,17 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
 - **Layout:** 820×756 fixed window; 92 px header with a vector shield/keyhole logo,
   16 pt teal wordmark, gold brand line, developer credit, subtitle, live
   vault-status line, profile and vault selectors and admin-status indicator; scrollable
-  card-based content area with 1 px outlines around each numbered section (①–⑦);
+  card-based content area with 1 px outlines around each numbered section (①–⑧);
   the Protection Layers panel includes the Stronger Authentication block (rotation days,
   password age, Windows Hello, auto-lock, Verify Recovery Key, Smartcard / YubiKey); the
   Immutable Offsite Copies panel below it adds provider selection, retention days/keep
   last, provider-specific fields, status line and Save/Validate/Copy Now buttons; the
-  3-2-1 panel adds an offsite policy detail line; lower sections are shifted to keep
-  progress/log/history non-overlapping; two-row
+  3-2-1 panel adds an offsite policy detail line; the ⑧ Tamper-Evident Audit Log panel
+  adds a status line (with tooltip) and Verify Audit Log / Export Audit Log buttons;
+  the PROTECTION HEALTH card sits first at the top of the scroll area (overall status,
+  live vault/encryption line, timeline, flags, 13-layer ListView with exact failure
+  reasons and Refresh), shifting all existing sections down by 310 px;
+  lower sections are shifted to keep progress/log/history non-overlapping; two-row
   action bar (including Verify Vault, Restore Drill and Repair Vault); activity
   log; 25-run backup history; status bar with brand and developer credit. The restore
   dialog (1086×680) has restore-point selector, search box with match counts, tree,
@@ -186,8 +211,9 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   UTF-8 BOM so Windows PowerShell 5.1 reads its Unicode text correctly.
 - `README.md` has been rewritten to cover both the basic workflow and the advanced
   features (scheduling, WORM mode, canary files, continuous ransomware monitoring,
-  webhook alerts, immutable offsite copies, 3-2-1 tracking, pre/post scripts, profiles,
-  integrity checks, exclude rules).
+  webhook alerts, immutable offsite copies, tamper-evident audit log, protection health
+  dashboard, 3-2-1 tracking, pre/post scripts, profiles, integrity checks, exclude
+  rules).
 - Exclude rules are source-relative: bare names/wildcards match any file or folder at
   any depth; rules containing `\` target a path under each source root. Adding or
   changing a rule cleans stale matching items from `Backup_Current` on the next backup.
@@ -346,10 +372,70 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   for S3/Azure success and error paths, folder numbering/read-only/retention, lock-flow
   integration and UI/report/3-2-1 assertions; live S3-compatible/Azure credentials still
   need validation by the user.
+- Tamper-Evident Audit Log (ADV-07): `Add-AuditLogEntry` appends JSONL entries to a
+  per-vault log (`audit_log*.jsonl`) with `Seq`, UTC ISO timestamp, event/result,
+  profile/vault/actor/machine, redacted details, `PrevHash` and SHA-256 `Hash` over the
+  canonical fields, then writes the `audit_log*.head.json` anchor (`Count`, `LastSeq`,
+  `LastHash`, `UpdatedAt`). `Test-AuditLog` validates the anchor, file presence,
+  malformed JSON, sequence, `PrevHash` chain, entry hash and head anchor (detecting
+  edits with or without rehash, reordering, middle deletion, tail truncation/deletion,
+  missing/corrupt head and empty logs). Before appending, `Add-AuditLogEntry` verifies
+  any existing log/head and refuses to extend an invalid log so a deleted tail cannot
+  be legitimised. `ConvertFrom-AuditJson` uses `ConvertFrom-Json -DateKind String` on
+  PowerShell 7.5+ so ISO timestamps stay text and hashes verify identically under PS
+  5.1 and pwsh. `Write-AuditEvent` records `Create`, `Open`, `Backup`, `Lock`,
+  `Restore`, `Alert`, `Verify` and `Repair` results including failure/abort paths in
+  GUI actions and scheduled auto-backup (canary/source-change/hash-mismatch alerts,
+  monitor pause, unlock/space/config/vault failures and catch paths), logs a warning
+  if a write is refused, and refreshes the panel via `Update-AuditStatus`. Details are
+  flattened, capped at 2,000 characters, stripped of URL query strings and key=value
+  secrets (`sig`, `sas`, `password`, `pwd`, `secret`, `token`, `accesskey`,
+  `secretkey`). `Export-AuditLog` writes CSV, JSON (with `ExportedAt`, `LogPath`,
+  `Verification` and `Entries`) or JSONL, supports folder destinations with a
+  timestamped filename, creates parent folders, and warns when the verification result
+  is invalid. The Section 8 panel shows status/counts/last event plus **Verify Audit
+  Log** and **Export Audit Log**; the HTML report adds a Protection Layers audit row
+  and an **Audit Log (ADV-07)** table (verification/detail, event counts, failed/warning
+  count, last event, log and head paths), with values HTML-encoded. Legacy one-vault
+  audit log/head files migrate into profile-scoped primary names on first save.
+  ADV-07 harness: 290/290 checks in PowerShell 5.1 and pwsh (chain/sequence/anchor,
+  tamper cases and append refusal, redaction, exports including tampered/empty/folder
+  cases, summary/tooltip, Verify handler, report escaping/content, layout/wiring/event
+  coverage, storage scoping and migration).
+- Protection Health Dashboard (ADV-08): `Get-ProtectionHealthReport` derives a complete
+  report for the selected vault without persisting derived state: overall
+  `PROTECTED`/`ATTENTION`/`AT RISK` from layer levels, live vault state
+  (not configured, missing VHD, locked/offline, still attached, open/locked,
+  open/unlocked, inaccessible drive, unknown BitLocker), live BitLocker method/
+  protection/volume status while open, last successful/attempted backup with 7-day
+  staleness, last verification and restore drill, and 13 layer rows (Vault, Encryption,
+  Recovery key, Read-only attribute, Shadow copy, WORM deny-delete, Controlled Folder
+  Access, Secondary copy, Offsite immutable copy, Last backup, Last verification, Last
+  restore drill, Schedule) with exact failure details. Lock warnings come from the
+  latest `Lock` audit event (`Get-HealthLastLockInfo`); schedules come from
+  profile/vault-scoped scheduled-task metadata (disabled tasks, non-success last result
+  including hex code, missed runs, next run). `Export-RecoveryKey` records
+  `RecoveryKeyExportedAt` and `Test-VaultRecoveryKey` records `RecoveryKeyVerifiedAt`
+  in the vault entry (`Set-VaultRecoveryKeyState`, saved when changed); missing
+  protectors while open and missing exports raise `RecoveryKeyMissing`. Flags cover
+  vault/encryption, recovery key, read-only, VSS, WORM, CFA, secondary/offsite, backup
+  stale/failure, verification/drill failure and schedule failure. The top PROTECTION
+  HEALTH card has Refresh and a row-coloured ListView with tooltips;
+  `Update-HealthDashboard` updates text, tooltip, tray tooltip (63-char limit), tray
+  header/summary/flags, layer-details submenu and quick-action enabled states. It is
+  refreshed after backup/open/lock/verify/restore/drill/export, on startup and when
+  the tray menu opens. The HTML report adds **Protection Health (ADV-08)** and
+  **Protection Health Layers** tables with HTML-encoded values. ADV-08 harness:
+  169/169 checks in
+  PowerShell 5.1 and pwsh covering all live/encryption states, 13 layers and failure
+  reasons, recovery-key tracking, backup staleness/last failure, schedule
+  disabled/failed/missed detection, flags, tray tooltip/menu/quick actions, HTML
+  encoding, layout/card border and refresh/event wiring.
 - README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
   `SecureVault_Documentation.docx` describe the current lock/create, restore,
   integrity, continuous-monitoring, multiple-vault, stronger-authentication,
-  immutable-offsite-copy and built-in user-guide behavior.
+  immutable-offsite-copy, tamper-evident-audit-log, protection-health-dashboard and
+  built-in user-guide behavior.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and

@@ -6,10 +6,10 @@
 
 ## Current Position
 
-- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile, `ADV-05` Stronger Authentication and `ADV-06` Immutable Offsite Copies complete (updated 2026-12-30).
-- **Roadmap progress:** 6 of 12 enhancements complete (`ADV-01` through `ADV-06`).
-- **Latest test baseline:** parse 0 errors; ADV-06 immutable offsite copies 239/239 in PowerShell 5.1 and pwsh (validation, AWS SigV4 known vector and independent signature recomputation, local HTTP S3 Object Lock and Azure immutable blob uploads with header/error checks, rotated folder copies with numbering/read-only/retention, status JSON persistence, lock-flow integration, UI/config extraction, 3-2-1 panel, HTML report and source wiring); built-in README reader 54/54 in PowerShell 5.1 and pwsh (parser/renderer tests plus live dialog smoke test); ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change in-place fix 30/30 mocked in PowerShell 5.1 plus live temporary-VHD BitLocker test (ChangePassphrase changed protector id, new password unlocked, old password rejected); ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real cloud endpoint credentials (S3-compatible Object Lock / Azure immutable container) and BitLocker/smartcard/Windows Hello hardware paths still need live validation against the user's own accounts and on an elevated machine with compatible hardware.
-- **Recommended next:** `ADV-07` Tamper-Evident Audit Log.
+- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile, `ADV-05` Stronger Authentication, `ADV-06` Immutable Offsite Copies, `ADV-07` Tamper-Evident Audit Log and `ADV-08` Protection Health Dashboard complete (updated 2026-12-30).
+- **Roadmap progress:** 8 of 12 enhancements complete (`ADV-01` through `ADV-08`).
+- **Latest test baseline:** parse 0 errors; ADV-08 protection health dashboard 169/169 in PowerShell 5.1 and pwsh (live states, BitLocker states, layer statuses/exact failure reasons, recovery-key tracking, backup staleness/last failure, verification/drill history, schedules, flags, tray tooltip/menu/quick actions, HTML report encoding, layout/wiring/event coverage); ADV-07 tamper-evident audit log 290/290 in PowerShell 5.1 and pwsh (append/chain/sequence/PrevHash, per-vault/profile audit path scoping and legacy migration, head anchor, edit/reorder/middle-delete/tail-truncation/missing-head/corrupt-head/malformed/empty detection, refusal to append to an invalid log, summary counts/status/tooltip, CSV/JSON/JSONL exports including folder destinations and tampered-export warning, URL/query/secret redaction, Verify button handler, HTML report audit summary and HTML encoding, layout/wiring and event coverage); ADV-06 immutable offsite copies 239/239 in PowerShell 5.1 and pwsh (validation, AWS SigV4 known vector and independent signature recomputation, local HTTP S3 Object Lock and Azure immutable blob uploads with header/error checks, rotated folder copies with numbering/read-only/retention, status JSON persistence, lock-flow integration, UI/config extraction, 3-2-1 panel, HTML report and source wiring); built-in README reader 54/54 in PowerShell 5.1 and pwsh (parser/renderer tests plus live dialog smoke test); ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change in-place fix 30/30 mocked in PowerShell 5.1 plus live temporary-VHD BitLocker test (ChangePassphrase changed protector id, new password unlocked, old password rejected); ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real cloud endpoint credentials (S3-compatible Object Lock / Azure immutable container) and BitLocker/smartcard/Windows Hello hardware paths still need live validation against the user's own accounts and on an elevated machine with compatible hardware.
+- **Recommended next:** `ADV-09` Signed Installer & Privilege Separation.
 
 ### Status Legend
 
@@ -137,22 +137,58 @@ version-level immutability enabled. ADV-06 is implemented in `SecureVaultBackup.
 and documented in README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
 `.docx`.
 
-### [ ] ADV-07 — Tamper-Evident Audit Log
+### [x] ADV-07 — Tamper-Evident Audit Log
 **Priority:** P1 · **Effort:** M · **Depends on:** none
 
-- [ ] Log create/open/backup/lock/restore/alert/verify events in an append-only file
-- [ ] Hash-chain log entries so edits or deletions are detectable
-- [ ] Add audit-log verification and export
-- [ ] Include audit summary in HTML reports
+- [x] Log create/open/backup/lock/restore/alert/verify events in an append-only file
+- [x] Hash-chain log entries so edits or deletions are detectable
+- [x] Add audit-log verification and export
+- [x] Include audit summary in HTML reports
 
-### [ ] ADV-08 — Protection Health Dashboard
+**Verification (2026-12-30):** ADV-07 harness 290/290 under PowerShell 5.1 and pwsh:
+per-vault/per-profile `audit_log*.jsonl` + `.head.json` path scoping and legacy migration;
+append-only JSONL entries with `Seq`, `Timestamp`, `Event`, `Result`, `Profile`,
+`VaultId`, `VaultName`, `Actor`, `Machine`, `Details`, `PrevHash`, `Hash` and SHA-256
+hash chain from `GENESIS`; head anchor detects tail truncation/deletion; detection of
+content edits (with or without rehash), middle deletion, reordering, missing/corrupt
+head, missing log, malformed JSON and empty log; `Add-AuditLogEntry` refuses to append
+to an invalid log and leaves both files untouched; URL query strings and key=value
+secrets redacted; summary counts/status/tooltip; CSV/JSON/JSONL exports including
+folder destinations and tampered-export warning; Verify Audit Log handler and HTML
+report audit rows with HTML encoding; layout coords, button wiring, per-vault refresh
+and event coverage (`Create`, `Open`, `Backup`, `Lock`, `Restore`, `Alert`, `Verify`,
+`Repair`, plus failure/abort paths and auto-backup aborts). PowerShell 7.5+ date
+coercion is prevented by `ConvertFrom-AuditJson` (`ConvertFrom-Json -DateKind String`)
+so hash verification stays stable across PS 5.1 and pwsh. ADV-07 is implemented in
+`SecureVaultBackup.ps1` and documented in README, `PROJECT_SUMMARY.md`, `build_doc.ps1`
+and the regenerated `.docx`.
+
+### [x] ADV-08 — Protection Health Dashboard
 **Priority:** P1 · **Effort:** M · **Depends on:** layer status helpers
 
-- [ ] Show live vault state (locked/open/unlocked/encryption status)
-- [ ] Show last backup, last verification, and last restore drill
-- [ ] Show per-layer status and exact failure reason
-- [ ] Flag stale backups, missing recovery key, or failed schedule
-- [ ] Add tray tooltip/menu summary and quick actions
+- [x] Show live vault state (locked/open/unlocked/encryption status)
+- [x] Show last backup, last verification, and last restore drill
+- [x] Show per-layer status and exact failure reason
+- [x] Flag stale backups, missing recovery key, or failed schedule
+- [x] Add tray tooltip/menu summary and quick actions
+
+**Verification (2026-12-30):** ADV-08 harness 169/169 under PowerShell 5.1 and pwsh:
+overall health (`PROTECTED`/`ATTENTION`/`AT RISK`) and counts; live vault states
+(not configured, missing VHD, locked/offline, still attached, open/locked,
+open/unlocked, drive inaccessible, unknown BitLocker); BitLocker method,
+protection/volume status and disabled/not-encrypted failures; 13 layers (Vault,
+Encryption, Recovery key, Read-only, VSS, WORM, CFA, Secondary copy, Offsite, Last
+backup, Last verification, Last restore drill, Schedule) with exact failure reasons;
+last successful backup plus latest failed attempt and 7-day staleness; verification
+and restore-drill PASS/FAIL/NEVER; recovery-key export/verification timestamps and
+missing protector/export flags; secondary-copy missing/stale and offsite failure
+states; schedule disabled/failed-result/missed-run detection and scoped task
+matching; tray tooltip 63-character limit, header/summary/flags/layer-details submenu
+and quick-action enablement; HTML report health summary/layer tables with HTML
+encoding; layout/card-border/refresh wiring across verify, open, lock, restore,
+drill, export, tray and startup paths. ADV-08 is implemented in
+`SecureVaultBackup.ps1` and documented in README, `PROJECT_SUMMARY.md`,
+`build_doc.ps1` and the regenerated `.docx`.
 
 ---
 
