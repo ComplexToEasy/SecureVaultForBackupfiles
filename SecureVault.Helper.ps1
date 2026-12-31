@@ -181,11 +181,11 @@ function Test-HelperDiskpartScript {
     $clean = New-Object System.Collections.Generic.List[string]
     foreach ($line in $lines) {
         if ($line -match '^create vdisk file="([^"]+)" maximum=(\d+) type=fixed$') {
-            $p = $Matches[1]; $size = [int64]$Matches[2]
+            $p = $Matches[1]; $size = [int64]0
             if (-not (Test-HelperPath -Path $p -RequiredExtension ".vhd")) {
                 return [PSCustomObject]@{ Ok = $false; Error = "Diskpart create path is invalid."; Lines = @() }
             }
-            if ($size -lt 1 -or $size -gt 2097152) {
+            if ($Matches[2].Length -gt 10 -or -not [int64]::TryParse($Matches[2], [ref]$size) -or $size -lt 1 -or $size -gt 2097152) {
                 return [PSCustomObject]@{ Ok = $false; Error = "Diskpart create maximum size is out of range."; Lines = @() }
             }
             $clean.Add($line) | Out-Null
@@ -197,7 +197,14 @@ function Test-HelperDiskpartScript {
             }
             $clean.Add($line) | Out-Null
         }
-        elseif ($line -eq "attach vdisk" -or $line -eq "detach vdisk" -or $line -eq "select partition 1" -or $line -eq "create partition primary" -or $line -eq "exit") {
+        elseif ($line -match '^expand vdisk maximum=(\d+)$') {
+            $size = [int64]0
+            if ($Matches[1].Length -gt 10 -or -not [int64]::TryParse($Matches[1], [ref]$size) -or $size -lt 1 -or $size -gt 2097152) {
+                return [PSCustomObject]@{ Ok = $false; Error = "Diskpart expand maximum size is out of range."; Lines = @() }
+            }
+            $clean.Add($line) | Out-Null
+        }
+        elseif ($line -eq "attach vdisk" -or $line -eq "detach vdisk" -or $line -eq "select partition 1" -or $line -eq "create partition primary" -or $line -eq "extend" -or $line -eq "extend filesystem" -or $line -eq "exit") {
             $clean.Add($line) | Out-Null
         }
         elseif ($line -match '^format fs=ntfs label="([^"\r\n]*)" quick$') {

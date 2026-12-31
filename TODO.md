@@ -6,10 +6,10 @@
 
 ## Current Position
 
-- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile, `ADV-05` Stronger Authentication, `ADV-06` Immutable Offsite Copies, `ADV-07` Tamper-Evident Audit Log and `ADV-08` Protection Health Dashboard complete (updated 2026-12-30).
-- **Roadmap progress:** 8 of 12 enhancements complete (`ADV-01` through `ADV-08`).
-- **Latest test baseline:** parse 0 errors; ADV-08 protection health dashboard 169/169 in PowerShell 5.1 and pwsh (live states, BitLocker states, layer statuses/exact failure reasons, recovery-key tracking, backup staleness/last failure, verification/drill history, schedules, flags, tray tooltip/menu/quick actions, HTML report encoding, layout/wiring/event coverage); ADV-07 tamper-evident audit log 290/290 in PowerShell 5.1 and pwsh (append/chain/sequence/PrevHash, per-vault/profile audit path scoping and legacy migration, head anchor, edit/reorder/middle-delete/tail-truncation/missing-head/corrupt-head/malformed/empty detection, refusal to append to an invalid log, summary counts/status/tooltip, CSV/JSON/JSONL exports including folder destinations and tampered-export warning, URL/query/secret redaction, Verify button handler, HTML report audit summary and HTML encoding, layout/wiring and event coverage); ADV-06 immutable offsite copies 239/239 in PowerShell 5.1 and pwsh (validation, AWS SigV4 known vector and independent signature recomputation, local HTTP S3 Object Lock and Azure immutable blob uploads with header/error checks, rotated folder copies with numbering/read-only/retention, status JSON persistence, lock-flow integration, UI/config extraction, 3-2-1 panel, HTML report and source wiring); built-in README reader 54/54 in PowerShell 5.1 and pwsh (parser/renderer tests plus live dialog smoke test); ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change in-place fix 30/30 mocked in PowerShell 5.1 plus live temporary-VHD BitLocker test (ChangePassphrase changed protector id, new password unlocked, old password rejected); ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real cloud endpoint credentials (S3-compatible Object Lock / Azure immutable container) and BitLocker/smartcard/Windows Hello hardware paths still need live validation against the user's own accounts and on an elevated machine with compatible hardware.
-- **Recommended next:** `ADV-09` Signed Installer & Privilege Separation.
+- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile, `ADV-05` Stronger Authentication, `ADV-06` Immutable Offsite Copies, `ADV-07` Tamper-Evident Audit Log `ADV-08` Protection Health Dashboard and `ADV-09` Signed Installer & Privilege Separation complete; intervening user-requested offline Resize Vault feature complete (updated 2026-12-31).
+- **Roadmap progress:** 9 of 12 enhancements complete (`ADV-01` through `ADV-09`). The user-requested offline vault resize is an extra delivered feature and is not counted as a roadmap enhancement.
+- **Latest test baseline:** parse 0 errors; offline Resize Vault harness 102/102 in PowerShell 5.1 and pwsh (existing helper 18-operation allowlist, diskpart validator expand/extend/range/unknown-command rejection, resize validation/path/size/free-space/2 TB plan, mocked detached expand -> mount -> BitLocker unlock -> partition extend -> re-lock/detach sequence, attached/open-handle/in-use-letter blocks, READ-ONLY clear/restore and restore-warning paths, failure cleanup/fallback detach/hash refresh/audit FAIL, audit OK/WARN/FAIL, UI/static wiring, parse/BOM/CRLF checks) plus resize-dialog live smoke 11/11 in PowerShell 5.1 and pwsh (quick GB presets fill editable MB box, disabled presets at/below current size, custom typing, invalid Continue stays open, Cancel returns null); ADV-09 signed installer, signed update manifest/download verification and privilege-separation helper 575/575 in PowerShell 5.1 and pwsh (version/release notes/About text, RSA-SHA256 manifest sign/verify including tampered/wrong-key/invalid-field/URL-safety cases, update check/download gating on size/hash/Authenticode/thumbprint/version, helper protocol/allowlist/path/diskpart/read-only/WORM/schedule/password non-echo validation, wrapper request-response mapping, installer/build static wiring and parse checks, plus unsigned `Build-Installer.ps1 -SkipSign` build, signed `latest.json` generation and silent per-user install/uninstall smoke test with no leftovers); ADV-08 protection health dashboard 169/169 in PowerShell 5.1 and pwsh (live states, BitLocker states, layer statuses/exact failure reasons, recovery-key tracking, backup staleness/last failure, verification/drill history, schedules, flags, tray tooltip/menu/quick actions, HTML report encoding, layout/wiring/event coverage); ADV-07 tamper-evident audit log 290/290 in PowerShell 5.1 and pwsh (append/chain/sequence/PrevHash, per-vault/profile audit path scoping and legacy migration, head anchor, edit/reorder/middle-delete/tail-truncation/missing-head/corrupt-head/malformed/empty detection, refusal to append to an invalid log, summary counts/status/tooltip, CSV/JSON/JSONL exports including folder destinations and tampered-export warning, URL/query/secret redaction, Verify button handler, HTML report audit summary and HTML encoding, layout/wiring and event coverage); ADV-06 immutable offsite copies 239/239 in PowerShell 5.1 and pwsh (validation, AWS SigV4 known vector and independent signature recomputation, local HTTP S3 Object Lock and Azure immutable blob uploads with header/error checks, rotated folder copies with numbering/read-only/retention, status JSON persistence, lock-flow integration, UI/config extraction, 3-2-1 panel, HTML report and source wiring); built-in README reader 54/54 in PowerShell 5.1 and pwsh (parser/renderer tests plus live dialog smoke test); ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change in-place fix 30/30 mocked in PowerShell 5.1 plus live temporary-VHD BitLocker test (ChangePassphrase changed protector id, new password unlocked, old password rejected); ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real cloud endpoint credentials (S3-compatible Object Lock / Azure immutable container) and BitLocker/smartcard/Windows Hello hardware paths still need live validation against the user's own accounts and on an elevated machine with compatible hardware; a live signed installer/update run still needs a real code-signing certificate/PFX and trusted Authenticode status. Live diskpart/BitLocker resize execution also needs an elevated Windows test; this session is non-admin and the real vault was not touched.
+- **Recommended next:** `ADV-10` Advanced Scheduling & Retention.
 
 ### Status Legend
 
@@ -194,14 +194,68 @@ drill, export, tray and startup paths. ADV-08 is implemented in
 
 ## Operations & Packaging
 
-### [ ] ADV-09 — Signed Installer & Privilege Separation
+### [x] ADV-09 — Signed Installer & Privilege Separation
 **Priority:** P1 · **Effort:** L · **Depends on:** release/signing setup
 
-- [ ] Package as a signed MSI/EXE with Start Menu and uninstall entries
-- [ ] Add signed update check/download flow
-- [ ] Move privileged disk/BitLocker/VSS operations into a narrow helper
-- [ ] Keep the GUI runnable with least privilege where possible
-- [ ] Add version display and release notes in the app/About dialog
+- [x] Package as a signed MSI/EXE with Start Menu and uninstall entries
+- [x] Add signed update check/download flow
+- [x] Move privileged disk/BitLocker/VSS operations into a narrow helper
+- [x] Keep the GUI runnable with least privilege where possible
+- [x] Add version display and release notes in the app/About dialog
+
+**Verification (2026-12-31):** ADV-09 harness 575/575 under PowerShell 5.1 and pwsh:
+version `2.0.0`/build/publisher/release notes/About dialog text; RSA-SHA256
+`latest.json` canonical signing and verification (valid, tampered, wrong key, invalid
+fields, URL safety incl. IPv4/IPv6 loopback HTTP); update check/download size, hash,
+Authenticode (Valid/NotSigned/null) and pinned-thumbprint/version gating with failed
+`.part` cleanup; helper bridge/protocol (Ping, 18-operation allowlist, strict message
+paths/ids, 64 KB limit, drive-letter/path/diskpart-script/schedule validation, arbitrary
+command rejection, read-only/WORM behavior, password non-echo) and app wrapper
+request-response mapping; installer/uninstaller/manifest and `Launch_SecureVault.bat`
+static wiring; source parse checks. Also verified `Build-Installer.ps1 -SkipSign`
+produces `SecureVaultBackup-Setup-2.0.0.exe` + `.sha256.txt`, a signed `latest.json`
+generates with an RSA XML key, and an unsigned silent per-user install/uninstall into a
+temporary directory creates the Start Menu/Desktop shortcuts and HKCU uninstall entry
+and removes them cleanly. Live signed-build validation still requires a real
+code-signing certificate/PFX and trusted Authenticode status. ADV-09 is implemented in
+`SecureVaultBackup.ps1`, `SecureVault.Helper.ps1`, `Launch_SecureVault.bat`,
+`Build-Installer.ps1`, `Install-SecureVault.ps1`, `Uninstall_SecureVault.ps1`,
+`InstallerStub.cs`, `New-SignedUpdateManifest.ps1` and documented in README,
+`PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated `.docx`.
+
+### [x] Vault Resize (offline) - user-requested feature
+**Priority:** Delivered intervening request (not part of the 12-item roadmap)
+
+- [x] Add **Resize Vault...** in **Attach Existing Vault** mode only; blocked while open/backup/lock is active
+- [x] Replace MB-only input with a resize dialog offering quick 5/6/8/10/12/15/20 GB buttons that auto-fill the editable MB textbox, with live MB/GB + extra-space preview and disabled presets at/below current size
+- [x] Validate `.vhd` path, target > current fixed VHD size, target <= 2,097,152 MB (2 TB), growth + 256 MB free space, offline/unattached file (including open-handle guard) and free Mount Letter
+- [x] Safely grow locked vault: clear READ-ONLY, detached `expand vdisk maximum=<n>`, verify file growth, attach/unlock BitLocker on temporary letter, extend partition 1, re-lock/detach, restore READ-ONLY, refresh VHD SHA-256 baseline
+- [x] Cleanup on failure: attempt lock/detach, fallback `detach vdisk`, restore READ-ONLY, refresh hash when touched, audit `Resize` FAIL; success audited OK/WARN and UI/config/dashboard updated
+- [x] Extend existing helper `Diskpart` validator for `expand vdisk maximum=<n>` (1..2097152), `extend` and `extend filesystem` without adding a helper operation
+
+**Verification (2026-12-31):** Vault resize harness 102/102 under PowerShell 5.1 and pwsh:
+helper 18-operation allowlist unchanged and diskpart validation (valid full
+select/expand/attach/extend script, max 2 TB expand, `extend`/`extend filesystem`,
+rejection of zero/over-limit/malformed/negative/shrink/unknown commands and invalid
+paths); file-size probe and plan validation (empty/missing/non-VHD/quote path, zero,
+same/shrink, >2 TB rejection, max 2 TB accepted, free-space buffer arithmetic);
+mocked full resize success order and state (detached expand first, mount on chosen
+letter, unlock, partition extend, dismount, READ-ONLY cleared then restored, hash
+refreshed, audit OK with sizes); blocked when attached, file handle open, drive
+letter in use, or invalid drive letter; expand failure restores READ-ONLY and audits
+FAIL; unlock failure dismounts, restores READ-ONLY, explains unextended partition and
+retry path, audits FAIL; extend failure cleanup; READ-ONLY restore failure returns
+warning and audits WARN; dismount failure falls back to raw detach and audits FAIL;
+writable vault leaves state writable; UI button/mode/handler/confirmation/validation
+wiring; parse 0 errors, UTF-8 BOM on `SecureVaultBackup.ps1`/`build_doc.ps1` and
+pre-existing CRLF-only line endings. Resize dialog live smoke test 11/11 in
+PowerShell 5.1 and pwsh (quick GB presets populate the editable MB box, 5 GB disabled
+when current size is 5 GB, custom 8192 typing accepted, invalid Continue keeps dialog
+open, Cancel returns null). Live diskpart/BitLocker resize validation remains
+pending an elevated Windows session; the real vault was not modified. Resize is
+implemented in `SecureVaultBackup.ps1` (helper validation in `SecureVault.Helper.ps1`)
+and documented in README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
+`.docx`.
 
 ### [ ] ADV-10 — Advanced Scheduling & Retention
 **Priority:** P1 · **Effort:** M · **Depends on:** schedule engine

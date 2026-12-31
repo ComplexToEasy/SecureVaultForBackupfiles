@@ -83,6 +83,7 @@ $script:ReleaseNotes = @(
         Version = "2.0.0"
         Date    = "2026-12-30"
         Highlights = @(
+            "Vault resize: offline Resize Vault... dialog with quick 5/6/8/10/12/15/20 GB preset buttons that fill the editable MB size box, grows an existing fixed-size VHD, unlocks BitLocker, extends the partition, re-locks and restores protection with audit logging.",
             "ADV-09: Signed installer and signed update check/download flow with RSA-signed manifests, SHA-256 and Authenticode verification.",
             "ADV-09: Least-privilege GUI with narrow allowlisted privileged helper for diskpart, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations.",
             "ADV-09: Version display in the header/window, About dialog, release notes and Check for Updates / Download Update actions.",
@@ -144,6 +145,7 @@ $script:lbl321_3         = $null
 $script:lblStatus        = $null
 $script:rdoNew           = $null
 $script:rdoExist         = $null
+$script:btnResizeVault   = $null
 $script:chkEncrypt       = $null
 $script:chkIncremental   = $null
 $script:chkVerifyAfter   = $null
@@ -398,7 +400,9 @@ function Test-UpdateUrlSafe {
     if ($parsed.Scheme -eq "https") { return $true }
     if ($parsed.Scheme -eq "http") {
         $hostName = $parsed.Host.Trim('[', ']').ToLowerInvariant()
-        if ($hostName -eq "localhost" -or $hostName -eq "127.0.0.1" -or $hostName -eq "::1") { return $true }
+        if ($hostName -eq "localhost" -or $hostName -eq "127.0.0.1") { return $true }
+        $loopIp = [System.Net.IPAddress]$null
+        if ([System.Net.IPAddress]::TryParse($hostName, [ref]$loopIp) -and [System.Net.IPAddress]::IsLoopback($loopIp)) { return $true }
     }
     return $false
 }
@@ -1369,7 +1373,7 @@ exit
 
 # ─── CORE: Dismount VHD vault ────────────────────────────────────────────────
 function Dismount-VaultVHD {
-    param([string]$VhdPath, [string]$DriveLetter = "")
+    param([string]$VhdPath, [string]$DriveLetter = "", [switch]$SkipHashUpdate)
 
     # Already offline? Then there is nothing to detach (keeps repeat clicks safe).
     $diskAttached = Test-VaultDiskAttached -VhdPath $VhdPath
@@ -1456,7 +1460,248 @@ exit
     Write-Log "Vault dismounted. The VHD file is now OFFLINE — invisible to running processes." "OK"
     # Save integrity hash of the locked .vhd file for tamper detection on next open
     Start-Sleep -Seconds 2
-    try { Save-VhdHash -VhdPath $VhdPath } catch { }
+    if (-not $SkipHashUpdate) { try { Save-VhdHash -VhdPath $VhdPath } catch { } }
+}
+
+# ─── CORE: Resize an offline existing VHD vault ──────────────────────────────
+function Get-VaultVHDCurrentSizeMB {
+    param([string]$VhdPath)
+    if ([string]::IsNullOrWhiteSpace($VhdPath)) { return [int64]0 }
+    try {
+        $item = Get-Item -LiteralPath $VhdPath -Force -ErrorAction Stop
+        if ($item.PSIsContainer) { return [int64]0 }
+        return [int64][Math]::Floor(([double]$item.Length / 1MB))
+    } catch {
+        return [int64]0
+    }
+}
+
+function Test-VaultResizeRequest {
+    param(
+        [string]$VhdPath,
+        [int]$TargetSizeMB,
+        [switch]$SkipDiskSpaceCheck
+    )
+    $bufferMB = [int64]256
+    $res = [ordered]@{
+        Ok           = $false
+        Error        = ""
+        CurrentMB    = [int64]0
+        TargetMB     = [int64]$TargetSizeMB
+        AdditionalMB = [int64]0
+        FreeMB       = [int64]0
+        BufferMB     = $bufferMB
+    }
+    if ([string]::IsNullOrWhiteSpace($VhdPath)) {
+        $res.Error = "No vault file path specified."
+        return [PSCustomObject]$res
+    }
+    if ($VhdPath -match '["\r\n]') {
+        $res.Error = "Vault path contains characters that are not allowed."
+        return [PSCustomObject]$res
+    }
+    if ($VhdPath -notmatch '\.vhd$') {
+        $res.Error = "Vault file must use the .vhd extension."
+        return [PSCustomObject]$res
+    }
+    if (-not (Test-Path -LiteralPath $VhdPath -PathType Leaf)) {
+        $res.Error = "Vault file was not found: $VhdPath"
+        return [PSCustomObject]$res
+    }
+    if ($TargetSizeMB -lt 1) {
+        $res.Error = "Enter a new vault size in MB."
+        return [PSCustomObject]$res
+    }
+    if ($TargetSizeMB -gt 2097152) {
+        $res.Error = "Vault size cannot exceed 2097152 MB (2 TB)."
+        return [PSCustomObject]$res
+    }
+    $current = Get-VaultVHDCurrentSizeMB -VhdPath $VhdPath
+    $res.CurrentMB = $current
+    if ($current -lt 1) {
+        $res.Error = "Could not determine the current vault size."
+        return [PSCustomObject]$res
+    }
+    if ($TargetSizeMB -le $current) {
+        $res.Error = "New size must be larger than the current size ($current MB)."
+        return [PSCustomObject]$res
+    }
+    $additional = [int64]$TargetSizeMB - $current
+    $res.AdditionalMB = $additional
+    if ($SkipDiskSpaceCheck) {
+        $res.Ok = $true
+        return [PSCustomObject]$res
+    }
+    try {
+        $drive = Split-Path -Qualifier $VhdPath
+        $driveInfo = [System.IO.DriveInfo]::new($drive)
+        $res.FreeMB = [int64][Math]::Floor(([double]$driveInfo.AvailableFreeSpace / 1MB))
+    } catch {
+        $res.Error = "Could not check free disk space for ${VhdPath}: $($_.Exception.Message)"
+        return [PSCustomObject]$res
+    }
+    $required = $additional + $bufferMB
+    if ($res.FreeMB -lt $required) {
+        $res.Error = "Insufficient disk space to grow the vault. Need $required MB free (including $bufferMB MB safety buffer); only $($res.FreeMB) MB available on $(Split-Path -Qualifier $VhdPath)."
+        return [PSCustomObject]$res
+    }
+    $res.Ok = $true
+    return [PSCustomObject]$res
+}
+
+function Resize-VaultVHD {
+    param(
+        [Parameter(Mandatory = $true)][string]$VhdPath,
+        [Parameter(Mandatory = $true)][int]$TargetSizeMB,
+        [string]$DriveLetter = ""
+    )
+    if ([string]::IsNullOrWhiteSpace($DriveLetter)) {
+        throw "No temporary drive letter was selected for resizing the vault."
+    }
+    $letter = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+    if ($letter -notmatch '^[A-Z]$') {
+        throw "Invalid drive letter '$DriveLetter'. Choose a single drive letter (for example W)."
+    }
+
+    $plan = Test-VaultResizeRequest -VhdPath $VhdPath -TargetSizeMB $TargetSizeMB
+    if (-not $plan.Ok) { throw $plan.Error }
+
+    if (Get-Command Test-VaultDiskAttached -ErrorAction SilentlyContinue) {
+        $attached = Test-VaultDiskAttached -VhdPath $VhdPath
+        if ($attached -eq $true) {
+            throw "The vault disk is still attached. Lock the vault and close any program using it before resizing."
+        }
+    }
+    if (Get-Command Test-DriveLetterInUse -ErrorAction SilentlyContinue) {
+        if (Test-DriveLetterInUse -DriveLetter $letter) {
+            throw "Drive letter ${letter}: is already in use. Choose a free Mount Letter before resizing the vault."
+        }
+    }
+
+    # Extra offline guard: succeed only if no other handle (including an attached
+    # VHD held by the Virtual Disk service) has the file open.
+    $probe = $null
+    try {
+        $probe = [System.IO.File]::Open($VhdPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::None)
+    } catch {
+        throw "The vault file is in use or still attached. Lock the vault and close any program using it before resizing. ($($_.Exception.Message))"
+    } finally {
+        if ($probe) { $probe.Dispose() }
+    }
+
+    $previousMB = [int64]$plan.CurrentMB
+    $wasReadOnly = $false
+    try { $wasReadOnly = [bool](Get-Item -LiteralPath $VhdPath -Force -ErrorAction Stop).IsReadOnly } catch { }
+    $success = $false
+    $errorMessage = ""
+    $attachedForExtend = $false
+    $readOnlyRestoreFailed = $false
+    $vhdTouched = $false
+
+    try {
+        if (-not (Set-VaultReadOnly -VhdPath $VhdPath -ReadOnly $false)) {
+            throw "Could not clear the READ-ONLY attribute on the vault file."
+        }
+
+        $vhdTouched = $true
+        $dpExpand = @"
+select vdisk file="$VhdPath"
+expand vdisk maximum=$TargetSizeMB
+exit
+"@
+        $rExpand = Invoke-DiskpartScript -ScriptText $dpExpand
+        $outExpand = [string]$rExpand.Output
+        if ($rExpand.ExitCode -ne 0 -or $outExpand -match 'Virtual Disk Service error|DiskPart has encountered an error|not enough space|failed') {
+            throw "Could not expand the detached VHD: $outExpand"
+        }
+        $afterMB = Get-VaultVHDCurrentSizeMB -VhdPath $VhdPath
+        if ($afterMB -lt $TargetSizeMB) {
+            throw "VHD expansion did not reach the requested size ($afterMB MB of $TargetSizeMB MB)."
+        }
+
+        $attachedForExtend = $true
+        Mount-VaultVHD -VhdPath $VhdPath -DriveLetter $letter
+        $unlocked = Unlock-VaultBitLocker -DriveLetter $letter
+        if (-not $unlocked) {
+            throw "Could not unlock the vault for resizing. The VHD file is expanded, but its partition was not extended. Retry with a slightly larger target size (for example $($TargetSizeMB + 1) MB) after confirming the password or recovery key, or extend the partition in Disk Management."
+        }
+        if (-not (Wait-VaultDrivePath -DriveLetter $letter -TimeoutSeconds 20)) {
+            throw "Drive ${letter}: did not become accessible after unlocking the expanded vault."
+        }
+
+        $dpExtend = @"
+select vdisk file="$VhdPath"
+select partition 1
+extend
+exit
+"@
+        $rExtend = Invoke-DiskpartScript -ScriptText $dpExtend
+        $outExtend = [string]$rExtend.Output
+        if ($rExtend.ExitCode -ne 0 -or $outExtend -match 'Virtual Disk Service error|DiskPart has encountered an error|failed') {
+            throw "Could not extend the vault partition: $outExtend"
+        }
+
+        Dismount-VaultVHD -VhdPath $VhdPath -DriveLetter $letter -SkipHashUpdate
+        $attachedForExtend = $false
+        $success = $true
+    } catch {
+        $errorMessage = $_.Exception.Message
+    } finally {
+        if ($attachedForExtend) {
+            try {
+                Dismount-VaultVHD -VhdPath $VhdPath -DriveLetter $letter -SkipHashUpdate
+                $attachedForExtend = $false
+            } catch {
+                try {
+                    $cleanupScript = "select vdisk file=`"$VhdPath`"`ndetach vdisk`nexit`n"
+                    $null = Invoke-DiskpartScript -ScriptText $cleanupScript
+                } catch { }
+            }
+        }
+        if ($wasReadOnly) {
+            try {
+                if (-not (Set-VaultReadOnly -VhdPath $VhdPath -ReadOnly $true)) { $readOnlyRestoreFailed = $true }
+            } catch {
+                $readOnlyRestoreFailed = $true
+            }
+        }
+        if ($vhdTouched) {
+            try { Save-VhdHash -VhdPath $VhdPath } catch { }
+        }
+        if (-not $success -and [string]::IsNullOrWhiteSpace($errorMessage)) {
+            $errorMessage = "Vault resize failed."
+        }
+    }
+
+    if (-not $success) {
+        if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+            try {
+                Write-AuditEvent -Event "Resize" -Result "FAIL" -Details "Vault resize failed for ${VhdPath} (${previousMB} MB -> ${TargetSizeMB} MB): $errorMessage" | Out-Null
+            } catch { }
+        }
+        throw $errorMessage
+    }
+
+    $warning = ""
+    if ($readOnlyRestoreFailed) {
+        $warning = "The vault was resized, but the READ-ONLY attribute could not be restored. Lock the vault again or set the file read-only manually."
+    }
+    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+        try {
+            $auditResult = if ($readOnlyRestoreFailed) { "WARN" } else { "OK" }
+            $auditDetails = "Vault resized: ${VhdPath} (${previousMB} MB -> ${TargetSizeMB} MB, drive ${letter}:)"
+            if ($readOnlyRestoreFailed) { $auditDetails += "; READ-ONLY attribute restore failed" }
+            Write-AuditEvent -Event "Resize" -Result $auditResult -Details $auditDetails | Out-Null
+        } catch { }
+    }
+    return [PSCustomObject]@{
+        Success     = $true
+        VhdPath     = $VhdPath
+        PreviousMB  = $previousMB
+        NewMB       = [int64]$TargetSizeMB
+        DriveLetter = $letter
+        Warning     = $warning
+    }
 }
 
 # ─── CORE: Encrypt VHD with BitLocker ────────────────────────────────────────
@@ -2193,8 +2438,26 @@ function Remove-VaultSmartcardProtector {
         $res.Message = "A vault drive letter and protector id are required."
         return [PSCustomObject]$res
     }
-    $mount = "$($DriveLetter.Trim().TrimEnd(':')):"
+    $letter = $DriveLetter.Trim().TrimEnd(':').ToUpperInvariant()
+    if ($letter -notmatch '^[A-Z]$') {
+        $res.Message = "Invalid drive letter: '$DriveLetter'."
+        return [PSCustomObject]$res
+    }
+    $mount = "${letter}:"
     $id = ([string]$KeyProtectorId).Trim()
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "BitLockerSmartcardRemove" -Arguments @{
+            DriveLetter    = $letter
+            KeyProtectorId = $id
+        }
+        if (-not $hr.Success) {
+            $res.Message = [string]$hr.Error
+            return [PSCustomObject]$res
+        }
+        $res.Success = [bool](Get-AppProperty $hr.Data "Success" $true)
+        $res.Message = [string](Get-AppProperty $hr.Data "Message" "")
+        return [PSCustomObject]$res
+    }
     try {
         $vol = Get-BitLockerVolume -MountPoint $mount -ErrorAction Stop
         if ($vol.LockStatus -ne "Unlocked") {
@@ -2235,7 +2498,7 @@ function Update-SmartcardProtectorList {
     $ListView.Items.Clear()
     if ([string]::IsNullOrWhiteSpace($DriveLetter)) { return }
     try {
-        $vol = Get-BitLockerVolume -MountPoint "$($DriveLetter.Trim().TrimEnd(':')):" -ErrorAction Stop
+        $vol = Get-VaultBitLockerVolumeState -MountPoint "$($DriveLetter.Trim().TrimEnd(':')):"
         foreach ($p in @($vol.KeyProtector)) {
             $type = [string]$p.KeyProtectorType
             $detail = if ($type -eq "PublicKey") { [string]$p.Thumbprint }
@@ -6356,7 +6619,7 @@ function Get-AuditLogSummary {
     $verify = Test-AuditLog -LogPath $lp -HeadPath $hp
     $entries = @(Get-AuditLogEntries -LogPath $lp -HeadPath $hp)
     $counts = [ordered]@{
-        Create = 0; Open = 0; Backup = 0; Lock = 0; Restore = 0; Alert = 0; Verify = 0; Repair = 0
+        Create = 0; Open = 0; Backup = 0; Lock = 0; Resize = 0; Restore = 0; Alert = 0; Verify = 0; Repair = 0
     }
     $otherCount = 0
     $failedCount = 0
@@ -6372,6 +6635,7 @@ function Get-AuditLogSummary {
     foreach ($k in @('Create','Open','Backup','Lock','Restore','Alert','Verify')) {
         $eventParts.Add("$k $($counts[$k])") | Out-Null
     }
+    if ([int]$counts['Resize'] -gt 0) { $eventParts.Add("Resize $($counts['Resize'])") | Out-Null }
     if ([int]$counts['Repair'] -gt 0) { $eventParts.Add("Repair $($counts['Repair'])") | Out-Null }
     if ($otherCount -gt 0) { $eventParts.Add("Other $otherCount") | Out-Null }
 
@@ -10536,7 +10800,7 @@ function Get-ProtectionHealthReport {
         }
         if ($null -eq $volume -and -not [string]::IsNullOrWhiteSpace($DriveLetter)) {
             try {
-                $volume = Get-BitLockerVolume -MountPoint "${DriveLetter}:" -ErrorAction Stop
+                $volume = Get-VaultBitLockerVolumeState -MountPoint "${DriveLetter}:"
             } catch {
                 $blQueryError = $_.Exception.Message
             }
@@ -11876,6 +12140,11 @@ $script:cmbLetter.SelectedIndex = 0
 $pnlVault.Controls.Add($script:cmbLetter)
 $pnlVault.Controls.Add((New-Label "(temporary drive letter while vault is open)" 235 132 350 20))
 
+# Resize existing vault (offline) - only shown in Attach Existing Vault mode
+$script:btnResizeVault = New-Btn "Resize Vault..." 595 126 100 26 $clrBorder $clrAccent
+$script:btnResizeVault.Visible = $false
+$pnlVault.Controls.Add($script:btnResizeVault)
+
 # Vault Label (Create New only)
 $script:lblLabelL = New-Label "Vault Label:" 12 167 140 20
 $script:txtLabel  = New-Input "SecureVault" 155 164 200 26
@@ -11891,6 +12160,7 @@ function Update-VaultMode {
     $script:lblSizeHint.Visible = $isNew
     $script:lblLabelL.Visible   = $isNew
     $script:txtLabel.Visible    = $isNew
+    if ($script:btnResizeVault) { $script:btnResizeVault.Visible = (-not $isNew) }
     # Encryption section only applies when creating
     $pnlEnc.Visible             = $isNew
     # Radio button highlight colours
@@ -11922,6 +12192,221 @@ $btnBrowseVhd.Add_Click({
         if ($dlg.ShowDialog() -eq "OK") {
             $script:txtVhdPath.Text = $dlg.FileName
         }
+    }
+})
+
+# Resize target-size dialog with quick GB preset buttons that fill the MB field
+function Show-ResizeVaultDialog {
+    param(
+        [Parameter(Mandatory = $true)][string]$VhdPath,
+        [Parameter(Mandatory = $true)][int64]$CurrentMB,
+        [Parameter(Mandatory = $true)][int64]$SuggestedMB
+    )
+    $maxMB = [int64]2097152
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = "Resize Vault"
+    $dlg.ClientSize      = New-Object System.Drawing.Size(520, 360)
+    $dlg.StartPosition   = "CenterParent"
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox     = $false
+    $dlg.MinimizeBox     = $false
+    $dlg.ShowInTaskbar   = $false
+    $dlg.TopMost         = $true
+    $dlg.BackColor       = $clrPanel
+    $dlg.ForeColor       = $clrText
+    $dlg.Font            = New-Object System.Drawing.Font("Segoe UI", 9)
+
+    $lblVault = New-Label "Vault: $VhdPath" 20 16 480 20 $clrText 8.5
+    $lblVault.AutoEllipsis = $true
+    $lblVault.Anchor = "Left,Right,Top"
+    $dlg.Controls.Add($lblVault)
+
+    $curGB = ([math]::Round($CurrentMB / 1024.0, 2)).ToString("0.##")
+    $lblCurrent = New-Label "Current size: $CurrentMB MB ($curGB GB)" 20 40 480 20 $clrMuted 8.5
+    $dlg.Controls.Add($lblCurrent)
+
+    $dlg.Controls.Add((New-Label "Quick size presets (click to fill the MB box):" 20 76 480 18 $clrMuted 8.5))
+
+    # Common GB presets; clicking one writes the equivalent MB value into the editable box.
+    $presetX = 20
+    foreach ($gb in @(5, 6, 8, 10, 12, 15, 20)) {
+        $presetMB = [int64]$gb * 1024
+        $btnPreset = New-Btn "$gb GB" $presetX 100 62 28 ([System.Drawing.Color]::FromArgb(45, 52, 80)) $clrText
+        $btnPreset.Font = New-Object System.Drawing.Font("Segoe UI Semibold", 8.5, [System.Drawing.FontStyle]::Bold)
+        $btnPreset.Tag = $presetMB
+        if ($presetMB -le $CurrentMB -or $presetMB -gt $maxMB) {
+            $btnPreset.Enabled = $false
+            $btnPreset.BackColor = [System.Drawing.Color]::FromArgb(30, 35, 55)
+            $btnPreset.ForeColor = [System.Drawing.Color]::FromArgb(90, 98, 128)
+            $btnPreset.Cursor = [System.Windows.Forms.Cursors]::Default
+        }
+        $btnPreset.Add_Click({
+            param($sender, $e)
+            $mb = [int64]$sender.Tag
+            $txtTargetMB.Text = $mb.ToString()
+            $txtTargetMB.Focus() | Out-Null
+            $txtTargetMB.SelectionStart = 0
+            $txtTargetMB.SelectionLength = $txtTargetMB.Text.Length
+        })
+        $dlg.Controls.Add($btnPreset)
+        $presetX += 68
+    }
+
+    $dlg.Controls.Add((New-Label "New total size (MB):" 20 148 145 20 $clrText 9))
+    $txtTargetMB = New-Input "$SuggestedMB" 172 144 130 28
+    $txtTargetMB.MaxLength = 10
+    $txtTargetMB.Add_KeyPress({
+        param($sender, $e)
+        if (-not [char]::IsControl($e.KeyChar) -and $e.KeyChar -notmatch '[0-9]') { $e.Handled = $true }
+    })
+    $dlg.Controls.Add($txtTargetMB)
+    $dlg.Controls.Add((New-Label "MB" 310 148 30 20 $clrMuted 8.5))
+
+    $lblPreview = New-Label "" 20 184 480 42 $clrAccent 8.5
+    $dlg.Controls.Add($lblPreview)
+
+    $lblHint = New-Label "Click a GB preset above or type a custom value in MB. The new size must be larger than the current size and at most 2 TB (2097152 MB); you can still edit the MB value before continuing." 20 232 480 52 $clrMuted 8
+    $dlg.Controls.Add($lblHint)
+
+    $updatePreview = {
+        $val = [int64]0
+        $text = $txtTargetMB.Text.Trim()
+        if (-not [int64]::TryParse($text, [ref]$val)) {
+            $lblPreview.ForeColor = $clrOrange
+            $lblPreview.Text = "Enter a whole number of megabytes, or click a GB preset above."
+            return
+        }
+        $gbText = ([math]::Round($val / 1024.0, 2)).ToString("0.##")
+        if ($val -le $CurrentMB) {
+            $lblPreview.ForeColor = $clrOrange
+            $lblPreview.Text = "$val MB ($gbText GB) is not larger than the current $CurrentMB MB.`r`nChoose a larger size to continue."
+        } elseif ($val -gt $maxMB) {
+            $lblPreview.ForeColor = $clrAccent2
+            $lblPreview.Text = "$val MB ($gbText GB) exceeds the maximum size of 2097152 MB (2 TB)."
+        } else {
+            $extraMB = $val - $CurrentMB
+            $lblPreview.ForeColor = $clrAccent
+            $lblPreview.Text = "New size: $val MB ($gbText GB)`r`nExtra disk space needed: $extraMB MB (+ 256 MB safety buffer)"
+        }
+    }
+    $txtTargetMB.Add_TextChanged({ & $updatePreview })
+
+    $btnContinue = New-Btn "Continue" 312 306 92 32 $clrAccent $clrBg
+    $btnContinue.Add_Click({
+        $val = [int64]0
+        $text = $txtTargetMB.Text.Trim()
+        if (-not [int64]::TryParse($text, [ref]$val)) {
+            & $updatePreview
+            $txtTargetMB.Focus() | Out-Null
+            $txtTargetMB.SelectAll()
+            return
+        }
+        if ($val -le $CurrentMB -or $val -gt $maxMB) {
+            & $updatePreview
+            $txtTargetMB.Focus() | Out-Null
+            $txtTargetMB.SelectAll()
+            return
+        }
+        $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    })
+    $dlg.AcceptButton = $btnContinue
+    $dlg.Controls.Add($btnContinue)
+
+    $btnCancel = New-Btn "Cancel" 414 306 86 32 $clrBorder $clrText
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnCancel
+    $dlg.Controls.Add($btnCancel)
+
+    & $updatePreview
+
+    $res = $dlg.ShowDialog()
+    if ($res -ne [System.Windows.Forms.DialogResult]::OK) {
+        $dlg.Dispose()
+        return $null
+    }
+    $targetMB = [int64]0
+    if (-not [int64]::TryParse($txtTargetMB.Text.Trim(), [ref]$targetMB)) {
+        $dlg.Dispose()
+        return $null
+    }
+    $dlg.Dispose()
+    return $targetMB
+}
+
+# Resize an existing offline vault (Attach Existing Vault mode)
+$script:btnResizeVault.Add_Click({
+    if (Test-VaultOperationBlocked) {
+        Show-MessageBox ("Lock and close the vault before resizing it.", "Vault In Use") | Out-Null; return
+    }
+    $vhdPath = $script:txtVhdPath.Text.Trim()
+    if ([string]::IsNullOrWhiteSpace($vhdPath)) {
+        Show-MessageBox ("Enter the path of the existing vault file to resize.", "Missing Vault Path") | Out-Null; return
+    }
+    if ($vhdPath -notmatch '\.vhd$' -or -not (Test-Path -LiteralPath $vhdPath -PathType Leaf)) {
+        Show-MessageBox ("Vault file not found or not a .vhd file:`n$vhdPath", "Vault Not Found") | Out-Null; return
+    }
+    if ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true) {
+        Show-MessageBox ("The vault disk is still attached to Windows.`n`nLock the vault and close any program using it before resizing.", "Vault Attached") | Out-Null; return
+    }
+    $currentMB = Get-VaultVHDCurrentSizeMB -VhdPath $vhdPath
+    if ($currentMB -lt 1) {
+        Show-MessageBox ("Could not determine the current size of the vault file.`n`nIf the vault is still attached or in use, lock it first and try again.", "Cannot Read Vault Size") | Out-Null; return
+    }
+    if ($currentMB -ge 2097152) {
+        Show-MessageBox ("This vault is already at the maximum supported size (2097152 MB / 2 TB).", "Maximum Vault Size") | Out-Null; return
+    }
+    $suggestMB = [Math]::Min([int64]($currentMB + 1024), [int64]2097152)
+    $targetMB = Show-ResizeVaultDialog -VhdPath $vhdPath -CurrentMB $currentMB -SuggestedMB $suggestMB
+    if ($null -eq $targetMB) { return }
+    $plan = Test-VaultResizeRequest -VhdPath $vhdPath -TargetSizeMB ([int]$targetMB)
+    if (-not $plan.Ok) {
+        Show-MessageBox ($plan.Error) "Cannot Resize Vault" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        return
+    }
+    if ($null -eq $script:cmbLetter.SelectedItem) {
+        Show-MessageBox ("Select a Mount Letter to use temporarily while resizing the vault.", "Mount Letter Required") | Out-Null; return
+    }
+    $letter = $script:cmbLetter.SelectedItem.ToString()
+    if (Test-DriveLetterInUse -DriveLetter $letter) {
+        Show-MessageBox ("Drive letter ${letter}: is already in use.`n`nSelect a free Mount Letter before resizing the vault.", "Drive Letter In Use") | Out-Null; return
+    }
+    $msg = "Resize vault:`n$vhdPath`n`n" +
+           "Current size: $($plan.CurrentMB) MB ($([math]::Round($plan.CurrentMB / 1024, 2)) GB)`n" +
+           "New size: $($plan.TargetMB) MB ($([math]::Round($plan.TargetMB / 1024, 2)) GB)`n" +
+           "Extra disk space needed: $($plan.AdditionalMB) MB (+ $($plan.BufferMB) MB safety buffer)`n" +
+           "Available free space: $($plan.FreeMB) MB`n" +
+           "Temporary drive letter while resizing: ${letter}:`n`n" +
+           "The vault must stay locked/offline while resizing. Do not interrupt the resize or power off the PC.`n" +
+           "Keep your BitLocker recovery key safe; if the vault is encrypted you will be asked to unlock it temporarily.`n`n" +
+           "Continue?"
+    $ans = Show-MessageBox ($msg) "Confirm Resize Vault" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Warning)
+    if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) { return }
+
+    $script:btnResizeVault.Enabled = $false
+    $script:lblStatus.Text = "Resizing vault..."
+    $script:lblStatus.ForeColor = $clrOrange
+    try {
+        $result = Resize-VaultVHD -VhdPath $vhdPath -TargetSizeMB $targetMB -DriveLetter $letter
+        $script:txtSize.Text = "$($result.NewMB)"
+        Save-Config
+        Update-VaultRelatedViews
+        $warn = [string]$result.Warning
+        if (-not [string]::IsNullOrWhiteSpace($warn)) {
+            $script:lblStatus.Text = "Vault resized with warning - check READ-ONLY protection"
+            $script:lblStatus.ForeColor = $clrOrange
+            Show-MessageBox ("Vault resized from $($result.PreviousMB) MB to $($result.NewMB) MB.`n`nWarning: $warn") "Vault Resized - Warning" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        } else {
+            $script:lblStatus.Text = "Vault resized to $($result.NewMB) MB - locked and offline"
+            $script:lblStatus.ForeColor = $clrGreen
+            Show-MessageBox ("Vault resized successfully!`n`nNew size: $($result.NewMB) MB ($([math]::Round($result.NewMB / 1024, 2)) GB)`nThe vault is locked and offline.") "Vault Resized" | Out-Null
+        }
+    } catch {
+        Write-Log "Resize error: $_" "ERR"
+        $script:lblStatus.Text = "Vault resize failed - see log"
+        $script:lblStatus.ForeColor = $clrAccent2
+        Show-MessageBox ("Could not resize vault:`n$($_.Exception.Message)") "Resize Failed" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Error) | Out-Null
+    } finally {
+        $script:btnResizeVault.Enabled = $true
     }
 })
 
@@ -12867,7 +13352,7 @@ $btnVerifyAudit = New-Btn "Verify Audit Log" 512 34 132 30 $clrBorder $clrAccent
 $btnExportAudit = New-Btn "Export Audit Log" 652 34 126 30 $clrBorder $clrText
 $pnlAudit.Controls.Add($btnVerifyAudit)
 $pnlAudit.Controls.Add($btnExportAudit)
-$pnlAudit.Controls.Add((New-Label "Append-only JSONL log with SHA-256 hash chain and head anchor; create, open, backup, lock, restore, alert and verify events are recorded." 12 84 760 16 $clrMuted 7.5))
+$pnlAudit.Controls.Add((New-Label "Append-only JSONL log with SHA-256 hash chain and head anchor; create, open, backup, lock, resize, restore, alert, verify and repair events are recorded." 12 84 760 16 $clrMuted 7.5))
 
 $btnVerifyAudit.Add_Click({
     try {
@@ -12879,7 +13364,7 @@ $btnVerifyAudit.Add_Click({
             $msg = "Audit log VERIFIED.`n`n$($res.Message)`nEntries: $($res.EntryCount)`nLast sequence: $($res.LastSeq)`nHead anchor: $anchorTxt`n`nLog: $($res.LogPath)`nHead: $($res.HeadPath)"
             Show-MessageBox ($msg) "Audit Log Verified" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         } elseif ($res.Valid) {
-            Show-MessageBox ("No audit log exists yet.`n`nVault actions (create, open, backup, lock, restore, alert, verify) will create it automatically.`n`nExpected location: $($res.LogPath)") "Audit Log Empty" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+            Show-MessageBox ("No audit log exists yet.`n`nVault actions (create, open, backup, lock, resize, restore, alert, verify) will create it automatically.`n`nExpected location: $($res.LogPath)") "Audit Log Empty" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
         } else {
             Write-Log "Audit log verification FAILED: $($res.Error)" "ERR"
             $msg = "Audit log verification FAILED.`n`n$($res.Error)`n`nEntries found: $($res.EntryCount)`nBroken at: $($res.BrokenAt)`nAnchor checked: $($res.AnchorChecked)`nAnchor mismatch: $($res.AnchorMismatch)`n`nLog: $($res.LogPath)`nHead: $($res.HeadPath)`n`nThe log may have been edited, truncated or deleted. New audit writes are refused until this is reviewed."

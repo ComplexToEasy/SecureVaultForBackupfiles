@@ -20,7 +20,7 @@ from the operating system — and from any malware or ransomware running on it.
 |---|---|
 | OS | Windows 10 / 11 |
 | PowerShell | 5.1+ (built into Windows) |
-| Privileges | Must run as **Administrator** |
+| Privileges | Least privilege by default (`Launch_SecureVault.bat`); privileged disk/BitLocker/VSS operations elevate on demand through the narrow helper. An **Administrator** account is required for those operations. Use `--elevated` to run the whole GUI as Administrator |
 | BitLocker | Windows 10/11 Pro or Enterprise for encryption |
 | Robocopy | Built into Windows |
 | Disk space | Enough free space for the `.vhd` (plus source sizes for copying) |
@@ -34,8 +34,12 @@ from the operating system — and from any malware or ransomware running on it.
 ## Quick Start
 
 ### 1. Launch
-Double-click **`Launch_SecureVault.bat`**. It requests Administrator privileges
-automatically and opens the SecureVault window.
+Double-click **`Launch_SecureVault.bat`** (or the installed Start Menu / Desktop
+shortcut). It starts the GUI with least privilege (`-PrivilegeSeparation`) and routes
+privileged disk, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations
+through the narrow allowlisted `SecureVault.Helper.ps1` helper, which prompts for
+UAC elevation only when an operation needs it. To start the whole GUI as
+Administrator instead, run `Launch_SecureVault.bat --elevated`.
 
 Click **User Guide** in the top-right header at any time to open the built-in README
 reader: it shows this guide with formatted headings, a **Jump to section** list,
@@ -46,7 +50,8 @@ reader: it shows this guide with formatted headings, a **Jump to section** list,
 | Field | What to enter |
 |---|---|
 | Vault File (.vhd) | Where to save the vault, e.g. `D:\Backups\MyVault.vhd` |
-| Vault Size (MB) | Size of the virtual disk — `5120` = 5 GB, `20480` = 20 GB. **Suggest Vault Size** calculates a value from your sources |
+| Vault Size (MB) | Size of the virtual disk when creating a vault — `5120` = 5 GB, `20480` = 20 GB. **Suggest Vault Size** calculates a value from your sources. To grow an existing vault, use **Resize Vault...** in **Attach Existing Vault** mode |
+| Resize Vault... | Shown in **Attach Existing Vault** mode only. Safely grows an existing locked/offline `.vhd`; see **Resize an Existing Vault** below |
 | Mount Letter | Temporary drive letter used only while the vault is open (V, X, Z, etc.) |
 | Vault Label | Friendly name shown in Explorer |
 | Profile | Switch between saved profiles (use **+** to add one). Each profile can hold multiple vaults. Switching saves the current profile first; the last active profile is restored on next launch |
@@ -116,6 +121,7 @@ vault), the lock stops with an error and the vault remains mounted.
 | Button | What it does |
 |---|---|
 | **CREATE VAULT** | Creates and formats the `.vhd`, mounts it, enables BitLocker |
+| **Resize Vault...** | Attach Existing Vault mode only: grows a locked/offline existing `.vhd` (expand, unlock, extend partition, re-lock, restore READ-ONLY, refresh hash and audit) |
 | **OPEN+BACKUP** | Checks sources first (canary + source-change baseline), then mounts/unlocks the vault, runs a backup of all sources, updates history |
 | **LOCK VAULT** | Dismounts the vault and applies protection layers |
 | **OPEN VAULT** | Mounts the vault and opens it in Explorer (for manual restore) |
@@ -127,6 +133,7 @@ vault), the lock stops with an error and the vault remains mounted.
 | **Verify Audit Log** | Recomputes the SHA-256 hash chain and head anchor of the selected vault's audit log and reports valid/empty/TAMPERED with details |
 | **Export Audit Log** | Saves the audit log as CSV, JSON (with embedded verification result) or JSON Lines through a Save dialog |
 | **Refresh (Protection Health)** | Recomputes the top Protection Health panel: live vault/encryption state, timeline, flags and every layer's status and exact failure reason |
+| **Version label (`v2.0.0`)** | Click the header version label (or tray **About / Updates**) to open the About dialog: version/build/publisher/developer, current privilege mode, release notes, and signed **Check for Updates** / **Download Update** actions |
 | **Change Password** | Changes the vault password in place via BitLocker `ChangePassphrase` (Windows allows only one `Password` protector per volume), with strength meter, confirmation of the new protector id, optional update of the saved password, and resets the password age |
 | **Verify Recovery Key** | Checks that the open vault has a readable `RecoveryPassword` protector with a valid 48-digit recovery key; offers to add one if missing (Protection Layers) |
 | **Smartcard / YubiKey...** | Opens the certificate protector dialog to add or remove a BitLocker `PublicKey` (PIV smartcard / YubiKey) protector while the vault is open |
@@ -136,6 +143,69 @@ vault), the lock stops with an error and the vault remains mounted.
 | **User Guide** | Opens the built-in README reader from the top-right header: formatted view of this guide with Jump to section, Find / Find Next (Enter/F3), Top and Open in Notepad |
 | **Secure Delete** | Securely removes files |
 | **Vault selector / + / Rename / Remove** | Choose, add, rename or remove vaults in the current profile (Section 1) |
+
+---
+
+## Resize an Existing Vault
+
+Existing SecureVault vaults are fixed-size `.vhd` files, so they do not grow
+automatically. To increase an existing vault's capacity without losing data:
+
+1. Make sure the vault is **locked and offline** (not mounted as a drive letter)
+   and that no backup, lock, restore or scheduled task is using it.
+2. Select **Attach Existing Vault** and verify the Vault File path and Mount Letter.
+   The **Resize Vault...** button appears only in this mode.
+3. Click **Resize Vault...**. In the resize dialog, click a quick preset
+   (**5 GB**, **6 GB**, **8 GB**, **10 GB**, **12 GB**, **15 GB** or **20 GB**) to
+   automatically fill the editable **New total size (MB)** box with that size in
+   MB, or type any whole MB value yourself (for example `8192` for 8 GB or
+   `15360` for 15 GB). The dialog shows the new size in MB/GB and the extra disk
+   space needed (plus the 256 MB safety buffer) as you type; presets at or below
+   the current size are disabled. The new size must be larger than the current
+   `.vhd` size and cannot exceed **2,097,152 MB (2 TB)**.
+4. Review the confirmation. It shows current size, new size, extra disk space
+   needed (growth plus a **256 MB safety buffer**) and available free space on the
+   vault drive. The allocated `.vhd` grows on disk by the difference, so that
+   much free space must be available before starting.
+5. SecureVault validates the path, `.vhd` extension, target size and free space,
+   rejects a vault that is attached, open or has an open file handle, and rejects
+   a Mount Letter already in use.
+6. During resize the vault stays offline except for the temporary Mount Letter:
+   SecureVault clears the READ-ONLY attribute, runs detached
+   `diskpart` (`select vdisk` / `expand vdisk maximum=<new size MB>`), verifies
+   the file grew, attaches the vault on the selected letter, unlocks BitLocker
+   if encrypted (using the password/recovery-key prompt), waits for the drive,
+   extends partition 1 with `diskpart` (`select partition 1` / `extend`),
+   dismounts and re-locks BitLocker, and restores the original READ-ONLY state.
+7. On success SecureVault saves a fresh SHA-256 integrity baseline for the
+   resized `.vhd`, updates the selected vault's stored SizeMB, refreshes the
+   dashboard/views, shows the new size and records a `Resize` audit event
+   (`OK`, or `WARN` if READ-ONLY could not be restored). Failures are audited as
+   `Resize` / `FAIL`.
+
+**Safety notes:**
+
+- Resizing never shrinks a vault and never deletes backup data inside it.
+- The MB box is always editable: quick GB buttons just fill it, so you can pick
+  a preset and still adjust the value before clicking **Continue**.
+- Do not interrupt the resize, close the app, or power off the PC while it runs.
+- Keep the BitLocker recovery key safe; an encrypted vault must be unlocked
+  temporarily to extend its partition. If unlock is cancelled after the `.vhd`
+  was expanded, the file is at the new maximum size but the partition is not yet
+  extended: retry with a slightly larger target (for example current + 1 MB) or
+  extend the partition in Disk Management.
+- On any failure SecureVault attempts to lock/detach the vault (with a fallback
+  `detach vdisk`), restores the original READ-ONLY attribute, refreshes the hash
+  if the VHD was touched, and reports the error.
+- Privileged diskpart, BitLocker and READ-ONLY operations use the existing
+  allowlisted helper when least-privilege mode is active; the helper's diskpart
+  validator permits `expand vdisk maximum=<n>` (1..2097152 MB), `extend` and
+  `extend filesystem` and still rejects unknown commands.
+- Live resize/BitLocker diskpart steps require an administrator-approved
+  elevation path (helper UAC or `--elevated`); tests without elevation use the
+  same validation logic and mocked diskpart/BitLocker operations.
+
+---
 
 ## Multiple Vaults per Profile (ADV-04)
 
@@ -264,9 +334,9 @@ status line shows the verification result and entry count, the last event with i
 details, and event counts; hover it for the full verification message and file paths.
 Use **Verify Audit Log** to re-check the chain and **Export Audit Log** to save a copy.
 
-**Recorded events:** `Create`, `Open`, `Backup`, `Lock`, `Restore`, `Alert`, `Verify`
-and `Repair` (restore/vault repair), plus failure and abort variants (`OK`, `WARN`,
-`FAIL`, `ABORT`, `ALERT`). Both GUI actions and scheduled auto-backup runs record
+**Recorded events:** `Create`, `Open`, `Backup`, `Lock`, `Resize`, `Restore`, `Alert`,
+`Verify` and `Repair` (restore/vault repair), plus failure and abort variants (`OK`,
+`WARN`, `FAIL`, `ABORT`, `ALERT`). Both GUI actions and scheduled auto-backup runs record
 events: pre-open canary/source-change/hash-mismatch abort alerts, monitor pauses,
 unlock failures, insufficient vault space, no-source warnings, lock failures and
 unexpected errors. Auto-backup events use the profile/vault the task was pinned to.
@@ -366,6 +436,79 @@ including every layer and its exact reason.
   status, scheduled-task metadata and the latest `Lock` audit event; the only new
   persisted fields are `RecoveryKeyExportedAt` and `RecoveryKeyVerifiedAt` in the
   vault's config entry.
+
+---
+
+## Signed Installer, Updates & Privilege Separation (ADV-09)
+
+The app displays its version (`v2.0.0`) in the window title, the header version label
+and the startup log; click the header version or tray **About / Updates** for the About
+dialog with release notes and update actions.
+
+### Installer & uninstall
+
+- **Build:** `Build-Installer.ps1` packages `SecureVaultBackup.ps1`,
+  `SecureVault.Helper.ps1`, `Launch_SecureVault.bat`, the installer/uninstaller scripts
+  and docs into a self-extracting `SecureVaultBackup-Setup-<version>.exe` (compiled with
+  the built-in .NET Framework `csc.exe`, no WiX/Inno/NSIS) plus a `.sha256.txt` sidecar.
+  Sign it with `-PfxPath` / `-PfxPassword` or `-CertificateThumbprint` (optionally
+  `-TimestampServer`); `-RequireSignature` fails builds without a signing certificate.
+  `-SkipSign` is only for local testing and produces an unsigned installer.
+- **Install:** the bootstrapper accepts `/silent`, `/allusers`, `/uninstall` and
+  `/dir=<path>`. `Install-SecureVault.ps1` installs per-user by default
+  (`%LOCALAPPDATA%\SecureVaultBackup`, HKCU `Uninstall\SecureVaultBackup` entry, Start
+  Menu and Desktop shortcuts, `install-manifest.json`). `-AllUsers` requires
+  Administrator and installs to `%ProgramFiles%\SecureVaultBackup` with HKLM/common Start
+  Menu entries. The installed shortcut starts with `-PrivilegeSeparation` so the GUI
+  stays least-privileged.
+- **Uninstall:** `Uninstall_SecureVault.ps1` removes shortcuts, the uninstall registry
+  entry and installed program files; user data in `%APPDATA%\SecureVaultTool` and
+  `%LOCALAPPDATA%\SecureVaultTool` is preserved unless `-RemoveUserData` is passed.
+
+### Signed update check & download
+
+- **Manifest:** `New-SignedUpdateManifest.ps1` creates `latest.json` from a release
+  package (`Version`, `Channel`, `Url`, `Sha256`, `Size`, `Published`, `Notes`) and signs
+  the canonical field text with RSA SHA-256 using `-PrivateKeyXmlPath`, `-PfxPath` or
+  `-CertificateThumbprint` (optionally writing the public key XML). The app pins its
+  public key in `$script:UpdatePublicKeyXml`; keep the private key offline.
+- **Check:** **Check for Updates** fetches the manifest from the configured HTTPS feed
+  (HTTP is allowed only for loopback `localhost`/`127.0.0.1`/`::1` for local testing),
+  rejects feeds larger than 256 KB, verifies the RSA signature against the pinned key,
+  validates version/URL/SHA-256/size/field lengths, and compares versions. Errors are
+  reported in the About dialog without changing the vault.
+- **Download:** **Download Update** only runs for a newer valid manifest. It downloads
+  to `%LOCALAPPDATA%\SecureVaultTool\updates\`, enforces the maximum size, checks the
+  actual byte length and SHA-256, verifies the installer's Authenticode signature is
+  `Valid` (optionally matching `-SignerThumbprint`/`$script:UpdateSignerThumbprint`), and
+  only then moves the verified `.exe` into place. Failed downloads delete the `.part`
+  file. **Start-UpdateInstaller** launches the verified installer after you confirm.
+
+### Least-privilege GUI & narrow privileged helper
+
+- **Default mode:** `Launch_SecureVault.bat` (and installed shortcuts) pass
+  `-PrivilegeSeparation` (also enabled by `SECUREVAULT_PRIVILEGE_SEPARATION=1`), so the
+  GUI runs as the signed-in user. Privileged disk, BitLocker, VSS, read-only, WORM, CFA
+  and Task Scheduler operations are sent to `SecureVault.Helper.ps1` through
+  `Invoke-PrivilegedHelper`; when the user is not elevated the helper is started with
+  UAC `RunAs`, so elevation is requested only for the operation that needs it.
+- **Allowlist:** the helper accepts only 18 named operations (`Ping`, `Diskpart`,
+  `ReadOnly`, `BitLockerStatus`, `BitLockerEnable`, `BitLockerUnlock`, `BitLockerLock`,
+  `BitLockerRecoveryKey`, `BitLockerChangePassword`, `BitLockerSmartcardAdd`,
+  `BitLockerSmartcardRemove`, `ShadowCopy`, `CfaEnable`, `CfaAllowAttrib`, `WormSet`,
+  `ScheduleRegister`, `ScheduleUnregister`, `ScheduleStart`). Requests are
+  `SecureVaultHelper/1` JSON files in `%LOCALAPPDATA%\SecureVaultTool\helper` with
+  strict `req_<32hex>.json` / `resp_<32hex>.json` names, matching ids, a 64 KB limit,
+  and validated drive letters, paths, diskpart scripts and scheduled-task fields.
+  Arbitrary commands/scripts are rejected and passwords are never echoed in responses.
+- **Fallback:** if privilege separation is off or the helper script is missing, the app
+  uses the legacy elevated path; `Launch_SecureVault.bat --elevated` requests
+  Administrator for the whole GUI. Non-elevated use without the helper is shown as a
+  persistent warning in the header and About dialog.
+- **Version & About:** `Get-AppVersionInfo`, `Get-ReleaseNotes`,
+  `Get-ReleaseNotesText`, `Compare-AppVersion`, the header/window title, tray menu and
+  **About SecureVault Backup** dialog show the current version, build date, publisher,
+  developer, privilege mode, helper path and release notes.
 
 ---
 
@@ -607,6 +750,11 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | "Vault was attached but drive X: did not appear" | The vault disk was already attached while its BitLocker volume was still locked, so the filesystem was not visible yet. Current builds detect the attached partition/volume and continue to the password unlock; if another volume owns the letter, pick a different letter or click **LOCK VAULT** first |
 | Vault is already attached as a different drive letter | The `.vhd` is mounted on another letter than the profile setting. Click **LOCK VAULT** to detach it, or select the drive letter named in the message and try again |
 | CREATE VAULT fails | Read the error message: it reports an existing file, a drive letter in use, a formatting/diskpart failure, or a failed drive-letter verification |
+| Resize Vault... button is missing | Switch to **Attach Existing Vault** mode. The button is intentionally hidden while creating a new vault |
+| Resize Vault refuses to start | The vault must be locked and offline, not attached/open, and the selected Mount Letter must be free. Close Explorer windows/programs using the vault and click **LOCK VAULT** first |
+| Resize says insufficient disk space | The drive holding the `.vhd` needs the growth amount plus a 256 MB safety buffer free. Free space or move the vault to a larger drive before resizing |
+| Resize failed after "Could not unlock" | The `.vhd` file was expanded but partition 1 was not extended yet. Re-run Resize with a slightly larger target size (for example current size + 1 MB), or unlock the vault and extend the partition in Disk Management |
+| Resize failed after partition extend/dismount | Read the error and check the log; SecureVault attempts to detach and restore READ-ONLY and refresh the integrity hash. Close any program using the temporary drive letter, then verify the vault opens and run **Verify Vault** |
 | "Encryption Failed" after create | BitLocker is unavailable (often Windows Home) or failed to start. The vault is open but unencrypted; check the log, or enable BitLocker / recreate the vault |
 | LOCK VAULT says vault may still be mounted | Close any files, Explorer windows, or programs using the vault drive, then click **LOCK VAULT** again. The app will not claim the vault is offline until detach is confirmed |
 | "Vault Locked — Warnings" | The vault is offline, but the named layer failed (for example read-only attribute, VSS, or secondary copy). Check the activity log and fix that layer before relying on it |
@@ -646,6 +794,11 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | Verify Audit Log reports a broken entry number | Entry numbers are 1-based lines in the log. `hash mismatch` means an entry was edited; `sequence break` or `hash chain break` means entries were inserted, deleted or reordered; `head anchor` mismatch means tail entries were deleted/truncated; missing/corrupt head means the anchor file was removed or damaged |
 | Export Audit Log says verification failed | The export still completes and embeds the verification result so it can be kept as evidence. Check **Verify Audit Log** and the activity log for the failure reason |
 | Audit log grows large | The log is append-only by design. Export and archive periodically if needed; do not hand-edit the `.jsonl` or `.head.json` files |
+| Update check fails or says the feed is unreachable/empty | The default `$script:UpdateFeedUrl` is a placeholder (`securevault.example.invalid`). Configure your HTTPS `latest.json` feed and replace the pinned `$script:UpdatePublicKeyXml` with the public key written by `New-SignedUpdateManifest.ps1` |
+| Download Update rejects an installer | Only a newer manifest accepted by **Check for Updates** can be downloaded. The app verifies the SHA-256, byte size, Authenticode `Valid` status and optional signer thumbprint; sign the installer in `Build-Installer.ps1` and keep the manifest package hash in sync |
+| Windows SmartScreen warns about the installer | A local test build made with `-SkipSign` is unsigned. For release builds supply a trusted code-signing PFX/certificate (optionally `-TimestampServer`) and sign the EXE |
+| UAC prompts while using the GUI | The GUI runs with least privilege by default and the narrow helper elevates only for privileged operations. To avoid per-operation prompts run `Launch_SecureVault.bat --elevated`; AutoBackup tasks run elevated as scheduled |
+| Uninstall left settings/history behind | `Uninstall_SecureVault.ps1` preserves `%APPDATA%\SecureVaultTool` and `%LOCALAPPDATA%\SecureVaultTool` user data by default. Pass `-RemoveUserData` (or remove those folders manually) to delete profiles, audit logs, history and saved settings |
 
 ---
 
@@ -662,6 +815,10 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 - `SecureVault_Documentation.docx` — detailed reference document
 - `PROJECT_SUMMARY.md` — technical overview of the codebase
 - `TODO.md` — prioritized enhancement roadmap and progress tracker
+- `Launch_SecureVault.bat` - least-privilege launcher (`--elevated` for whole-app admin)
+- `SecureVault.Helper.ps1` - narrow allowlisted privileged helper (ADV-09)
+- `Build-Installer.ps1` / `Install-SecureVault.ps1` / `Uninstall_SecureVault.ps1` / `InstallerStub.cs` - installer build, install and uninstall (ADV-09)
+- `New-SignedUpdateManifest.ps1` - RSA-signed update manifest generator (ADV-09)
 
 To regenerate the Word documentation, run `build_doc.ps1`; it writes
 `SecureVault_Documentation.docx` next to itself.

@@ -3,7 +3,7 @@
 **Brand:** Complex To Easy  
 **Developer:** Aarif Rashid
 
-_Last updated: 2026-12-30 (protection health dashboard, tamper-evident audit log, immutable offsite copies, built-in README user guide, in-place BitLocker password change fix, multiple vaults per profile, stronger authentication)_
+_Last updated: 2026-12-31 (signed installer and update flow, least-privilege GUI with narrow privileged helper, offline Resize Vault feature, documentation sync for all completed ADV enhancements)_
 
 ## What it is
 
@@ -16,8 +16,14 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~671 KB, ~12,683 lines, parses clean)
-├── Launch_SecureVault.bat         # Launcher — elevates to Admin, starts the GUI (branded banner)
+├── SecureVaultBackup.ps1          # Main application (~720 KB, ~14,627 lines, parses clean)
+├── Launch_SecureVault.bat         # Least-privilege launcher (--elevated starts GUI as Admin)
+├── SecureVault.Helper.ps1         # Narrow allowlisted privileged helper (ADV-09)
+├── Build-Installer.ps1            # Builds signed/unsigned self-extracting installer + .sha256
+├── Install-SecureVault.ps1        # Per-user or all-users installer (shortcuts + uninstall entry)
+├── Uninstall_SecureVault.ps1      # Uninstaller (preserves user data unless -RemoveUserData)
+├── InstallerStub.cs               # Bootstrapper compiled into the setup EXE
+├── New-SignedUpdateManifest.ps1   # RSA-SHA256 signed latest.json update manifest generator
 ├── README.md                      # End-user guide
 ├── SecureVault_Documentation.docx # Generated reference document
 ├── build_doc.ps1                  # Generator script for the .docx (Office Open XML)
@@ -29,8 +35,11 @@ D:\Projects\SecureVaultForBackupfiles\
 
 ## Main script (`SecureVaultBackup.ps1`)
 
-- **Requirements:** Windows 10/11, PowerShell 5.1+, Administrator privileges, Robocopy,
-  BitLocker (Pro/Enterprise for encryption; Home still works without encryption).
+- **Requirements:** Windows 10/11, PowerShell 5.1+, Robocopy, BitLocker (Pro/Enterprise
+  for encryption; Home still works without encryption). The GUI runs with least
+  privilege by default and a narrow helper requests UAC elevation only for
+  privileged disk/BitLocker/VSS/CFA/WORM/schedule operations; an Administrator account
+  is still required for those operations and for `--elevated`/AutoBackup runs.
 - **Encoding:** UTF-8 with BOM; uses real Unicode (em-dashes, box drawing, arrows) in the UI.
 - **Entry point:** GUI by default; supports `-AutoBackup` switch for silent runs via
   Task Scheduler.
@@ -117,12 +126,37 @@ D:\Projects\SecureVaultForBackupfiles\
     details with quick actions (Open + Backup, Open Vault, Lock Vault Now, Verify Vault,
     Restore Files, Restore Drill, Export Recovery Key), and the HTML report adds health
     summary and layer tables.
+14. **Signed installer, updates & privilege separation (ADV-09)** - `Launch_SecureVault.bat`
+    and installed shortcuts start the GUI with `-PrivilegeSeparation`, routing privileged
+    disk, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations through the
+    allowlisted `SecureVault.Helper.ps1` helper (UAC on demand). `Build-Installer.ps1`
+    packages a self-extracting setup EXE with shortcuts, uninstall registry entry and
+    SHA-256 sidecar; `Install-SecureVault.ps1`/`Uninstall_SecureVault.ps1` handle
+    per-user/all-users install and clean removal. The header version label and About
+    dialog show version, build, privilege mode and release notes; update checks verify
+    an RSA-SHA256 signed `latest.json` against a pinned key, and downloads enforce
+    size/SHA-256/Authenticode/pinned-thumbprint checks before launching the installer.
+15. **Offline vault resize** - **Resize Vault...** appears in **Attach Existing
+    Vault** mode only and opens `Show-ResizeVaultDialog` with quick 5/6/8/10/12/15/20 GB
+    preset buttons that write the equivalent MB value into an editable MB text box
+    (with live MB/GB and extra-space preview). `Test-VaultResizeRequest` validates path/target/free space
+    (growth + 256 MB buffer, max 2,097,152 MB / 2 TB); `Resize-VaultVHD` rejects an
+    attached/busy vault and in-use mount letter, clears READ-ONLY, expands the
+    detached fixed VHD via `diskpart` (`select vdisk` / `expand vdisk maximum=<MB>`),
+    mounts on the selected temporary letter, unlocks BitLocker when needed, extends
+    partition 1 (`select partition 1` / `extend`), re-locks/detaches with
+    `Dismount-VaultVHD -SkipHashUpdate`, restores READ-ONLY, refreshes the VHD hash
+    baseline and writes `Resize` audit events. Failures attempt cleanup/detach,
+    restore READ-ONLY, refresh the hash when the VHD was touched and audit `FAIL`.
+    The UI updates the vault's stored SizeMB and dashboard; the existing helper
+    `Diskpart` validator permits `expand vdisk maximum=<n>` (1..2097152),
+    `extend` and `extend filesystem` without adding a new helper operation.
 
 ### Feature areas (from functions in the script)
 
 | Area | Functions / behavior |
 |---|---|
-| Vault lifecycle | `Invoke-DiskpartScript`, `Test-VaultDiskAttached`, `Test-DriveLetterInUse`, `Test-VaultVolumeAssigned`, `Wait-VaultDrivePath`, `New-VaultVHD`, `Mount-VaultVHD`, `Dismount-VaultVHD`, `Lock-VaultVHD`, `Test-VaultDiskSpace`, `Test-VaultSpace`, `Get-VaultSizeSuggestion` |
+| Vault lifecycle | `Invoke-DiskpartScript`, `Test-VaultDiskAttached`, `Test-DriveLetterInUse`, `Test-VaultVolumeAssigned`, `Wait-VaultDrivePath`, `New-VaultVHD`, `Mount-VaultVHD`, `Dismount-VaultVHD`, `Lock-VaultVHD`, `Test-VaultDiskSpace`, `Test-VaultSpace`, `Get-VaultSizeSuggestion`, `Get-VaultVHDCurrentSizeMB`, `Test-VaultResizeRequest`, `Resize-VaultVHD` (offline grow only: validate, expand detached VHD, mount/unlock, extend partition, re-lock/restore READ-ONLY/hash/audit) |
 | Encryption | `Enable-VaultBitLocker`, `Unlock-VaultBitLocker`, `Export-RecoveryKey`, `Change-VaultPassword`, `Test-PasswordStrength` |
 | Stronger auth (ADV-05) | `Invoke-BitLockerPasswordChange`, `Test-VaultRecoveryKey`, `Wait-WinRtOperation`, `Test-WindowsHelloSupport`, `Request-WindowsHelloVerification`, `Test-VaultWindowsHelloConfigured`, `Invoke-ManageBde`, `Get-VaultCertificateKind`, `Get-VaultSmartcardCertificates`, `Get-VaultSmartcardProtectors`, `Add-VaultSmartcardProtector`, `Remove-VaultSmartcardProtector`, `Update-SmartcardProtectorList`, `Update-SmartcardCertificateList`, `Show-SmartcardDialog`, `Get-PasswordAgeInfo`, `Set-VaultPasswordChangedAt`, `Update-PasswordAgeStatus`, `Show-PasswordRotationReminder`, `Get-VaultAutoLockMinutes`, `Start-AutoLockTimer`, `Stop-AutoLockTimer`, `Invoke-VaultAutoLock` |
 | Multiple vaults (ADV-04) | `Get-DefaultVaultSettings`, `Get-VaultSettingsFromUI`, `ConvertTo-VaultEntryHashtable`, `Get-NormalizedVaultList`, `Find-VaultEntry`, `Get-VaultEntryField`, `Get-SelectedVaultEntry`, `Sync-CurrentVaultEntry`, `Apply-VaultSettingsToUI`, `Update-VaultSelector`, `Add-ProfileVaultEntry`, `Rename-ProfileVault`, `Remove-ProfileVault`, `Update-VaultStoragePaths`, `ConvertTo-ScopedVaultStorage` |
@@ -134,8 +168,9 @@ D:\Projects\SecureVaultForBackupfiles\
 | Integrity / canary | `Save-VhdHash`, `Test-VhdHash`, `Test-BackupAnomaly`, `Test-VaultHealth`, `Protect-CanaryFiles`, `Test-CanaryFiles`, `Get-SourceBaselinePath`, `Get-SourceStateMap`, `Save-SourceBaseline`, `Test-SourceChangeAnomaly` |
 | Ransomware monitor (ADV-03) | `Initialize-MonitorEventType` (C# `FileSystemWatcher` event buffer), `Start-RansomwareMonitor`, `Restart-RansomwareMonitor`, `Stop-RansomwareMonitor`, `Invoke-RansomwareMonitorTick`, `Test-MonitorBurstAnomaly`, `Find-UnauthorizedVaultProcesses`, `Start-DefenderQuickScan`, `Invoke-RansomwareAlert`, `Test-MonitorBackupPausePoint`, `Update-RansomwareMonitorOptions`, `Update-MonitorStatusLabel`; watches canaries continuously, detects mass file change/rename/delete bursts (default 20 distinct files / 10 s, excludes honored), optional allowed-process policy while vault is open and optional Defender quick scan, records `ALERT` history entries, pauses active backups (AutoBackup exit code 5) |
 | Offsite immutable copies (ADV-06) | `Get-OffsiteOptionsFromSettings`, `Test-OffsiteOptions`, `Get-OffsiteRetentionPolicyText`, `Get-OffsiteStatusPath`, `Get-OffsiteStatus`, `Update-OffsiteStatus`, `Get-OffsiteStatusSummary`, `Get-OffsiteLocalCopies`, `Copy-VaultToOffsiteFolder`, `Get-OffsiteS3SignatureHeaders` (AWS SigV4), `Invoke-OffsiteHttpPut`, `Invoke-OffsiteS3Upload` (Object Lock), `Invoke-OffsiteAzureUpload` (immutable blob), `Invoke-OffsiteCopy`, `Get-OffsiteConfigFieldsFromUI`, `Update-OffsiteUIState`, `Update-OffsiteUIFromEvent`; S3/Azure uploads stream from the locked `.vhd` with secret/SAS data kept out of logs, status and displayed targets |
-| Tamper-evident audit log (ADV-07) | `Get-AuditLogPathValue`, `Get-AuditHeadPathValue`, `Get-AuditStringHash`, `ConvertTo-AuditLogDetails`, `ConvertFrom-AuditJson`, `Get-AuditEntryField`, `Get-AuditEntryHash`, `Format-AuditLogTime`, `Add-AuditLogEntry`, `Write-AuditEvent`, `Update-AuditStatus`, `Get-AuditLogEntries`, `Test-AuditLog`, `Get-AuditLogSummary`, `Export-AuditLog`; append-only SHA-256 hash chain (`GENESIS` start, `PrevHash`/`Hash`) plus head anchor `.head.json`, pre-append verification guard, redaction of URL query strings and key=value secrets, CSV/JSON/JSONL export, UI panel and report summary |
+| Tamper-evident audit log (ADV-07) | `Get-AuditLogPathValue`, `Get-AuditHeadPathValue`, `Get-AuditStringHash`, `ConvertTo-AuditLogDetails`, `ConvertFrom-AuditJson`, `Get-AuditEntryField`, `Get-AuditEntryHash`, `Format-AuditLogTime`, `Add-AuditLogEntry`, `Write-AuditEvent`, `Update-AuditStatus`, `Get-AuditLogEntries`, `Test-AuditLog`, `Get-AuditLogSummary`, `Export-AuditLog`; append-only SHA-256 hash chain (`GENESIS` start, `PrevHash`/`Hash`) plus head anchor `.head.json`, pre-append verification guard, redaction of URL query strings and key=value secrets, CSV/JSON/JSONL export, UI panel and report summary; summary counts include `Resize` events alongside Create/Open/Backup/Lock/Restore/Alert/Verify/Repair |
 | Protection health (ADV-08) | `Get-HealthProperty`, `ConvertTo-HealthDate`, `Format-HealthDateValue`, `New-HealthLayer`, `Get-HealthTaskRecords`, `Get-HealthLastLockInfo`, `Get-ProtectionHealthReport`, `Update-HealthDashboard`, `Show-HealthDashboard`, `Set-VaultRecoveryKeyState`; computes live vault/encryption state, backup/verification/drill timeline, recovery-key/read-only/VSS/WORM/CFA/secondary/offsite/schedule layers, flags, tray tooltip/menu text and HTML report rows |
+| Installer, updates & privilege separation (ADV-09) | `Get-AppVersionInfo`, `Get-ReleaseNotes`, `Get-ReleaseNotesText`, `ConvertTo-AppVersionParts`, `Compare-AppVersion`, `Get-UpdateManifestCanonicalText`, `Test-UpdateUrlSafe`, `Test-UpdateManifestSignature`, `Test-UpdateManifest`, `Invoke-UpdateHttpGet`, `Invoke-UpdateFileDownload`, `Check-ForUpdates`, `Invoke-SignedUpdateDownload`, `Start-UpdateInstaller`, `Get-AboutText`, `Show-AboutDialog`, `Get-PrivilegeHelperPath`, `Test-PrivilegeHelperAvailable`, `Test-UsePrivilegeHelper`, `Get-HelperAllowedOperations`, `Invoke-HelperProcess`, `Invoke-PrivilegedHelper`; version/release notes/About dialog, pinned-RSA-signed update manifest verification with loopback HTTP allowance, verified installer download (size/SHA-256/Authenticode/signer thumbprint), `SecureVault.Helper.ps1` request/response bridge with 18 allowlisted operations, validated paths/drive letters/diskpart scripts/passwords never echoed, and per-vault/helper-aware smartcard and health queries |
 | Automation | `Register-BackupTask`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
 | Alerts / notifications | `Write-EventNotification`, `Show-BalloonTip`, `Send-WebhookAlert`, `Send-EmailAlert`, tray icon |
 | UI | WinForms GUI with top Protection Health card (overall/live/timeline/flags and layer ListView with exact reasons, Refresh), dashboard, offsite copies panel, 3-2-1 status panel (including offsite provider/status/policy), tamper-evident audit log panel (status line with tooltip, Verify Audit Log, Export Audit Log), schedule list, history list, settings, log, and tray health summary/quick actions |
@@ -155,6 +190,9 @@ D:\Projects\SecureVaultForBackupfiles\
 - `offsite_status.json` / `offsite_status_<profile>.json` / `offsite_status_<profile>_<vaultId>.json` — per-vault offsite status (next/last copy number, last success/error, target/object name, retain-until, copy history; newline-delimited JSON written atomically; Azure SAS query strings stripped)
 - `audit_log.jsonl` / `audit_log_<profile>.jsonl` / `audit_log_<profile>_<vaultId>.jsonl` — per-vault append-only audit log (JSON Lines: `Seq`, `Timestamp`, `Event`, `Result`, `Profile`, `VaultId`, `VaultName`, `Actor`, `Machine`, `Details`, `PrevHash`, `Hash`); legacy one-vault configs use `audit_log.jsonl` and migrate both audit files to the profile-scoped primary names on first save
 - `audit_log*.head.json` — audit head anchor (`Count`, `LastSeq`, `LastHash`, `UpdatedAt`) used to detect tail truncation, tail deletion or a missing/corrupt anchor
+- `%LOCALAPPDATA%\SecureVaultTool\helper\` - privileged helper request/response JSON files (`req_<32hex>.json`, `resp_<32hex>.json`) with matching ids, removed after each request
+- `%LOCALAPPDATA%\SecureVaultTool\updates\` - verified installer downloads and temporary `.part` files (failed downloads are removed)
+- Installed application files: `%LOCALAPPDATA%\SecureVaultBackup` for a per-user install or `%ProgramFiles%\SecureVaultBackup` for `-AllUsers` (requires Administrator); `install-manifest.json` records installed version/files, and Start Menu/Desktop shortcuts launch with `-PrivilegeSeparation`
 - Scheduled tasks: `SecureVaultAutoBackup_<n>` — each task stores its profile in the description and passes `-AutoBackup -ProfileName "<profile>"` so it loads that profile's config and saved password
 
 Vault-internal metadata (excluded from manifests, scans and restore trees):
@@ -212,8 +250,8 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
 - `README.md` has been rewritten to cover both the basic workflow and the advanced
   features (scheduling, WORM mode, canary files, continuous ransomware monitoring,
   webhook alerts, immutable offsite copies, tamper-evident audit log, protection health
-  dashboard, 3-2-1 tracking, pre/post scripts, profiles, integrity checks, exclude
-  rules).
+  dashboard, signed installer/update flow, least-privilege helper, 3-2-1 tracking,
+  pre/post scripts, profiles, integrity checks, exclude rules).
 - Exclude rules are source-relative: bare names/wildcards match any file or folder at
   any depth; rules containing `\` target a path under each source root. Adding or
   changing a rule cleans stale matching items from `Backup_Current` on the next backup.
@@ -431,11 +469,77 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   reasons, recovery-key tracking, backup staleness/last failure, schedule
   disabled/failed/missed detection, flags, tray tooltip/menu/quick actions, HTML
   encoding, layout/card border and refresh/event wiring.
+- Signed Installer, Updates & Privilege Separation (ADV-09): version `2.0.0`
+  (build date 2026-12-30, publisher Complex To Easy, developer Aarif Rashid) is shown
+  in the window title, header version label, startup log and **About SecureVault
+  Backup** dialog (`Show-AboutDialog`) with release notes, privilege mode and helper
+  status. `Get-ReleaseNotes`/`Get-ReleaseNotesText` describe the 2.0.0 features;
+  `Compare-AppVersion` implements numeric major.minor.build.revision comparison.
+  `New-SignedUpdateManifest.ps1` creates `latest.json` (Version, Channel, Url, Sha256,
+  Size, Published, Notes) and signs its canonical field text with RSA-SHA256 using a
+  private-key XML, PFX or certificate thumbprint (optionally exporting public key XML).
+  `Check-ForUpdates` fetches the HTTPS manifest (loopback `localhost`/`127.0.0.1`/`::1`
+  HTTP allowed for local testing; >256 KB rejected), verifies the signature against
+  the pinned `$script:UpdatePublicKeyXml` and validates version/URL/SHA-256/size/field
+  limits. `Invoke-SignedUpdateDownload` only runs for a newer valid manifest;
+  it downloads with max-size enforcement to `%LOCALAPPDATA%\SecureVaultTool\updates`,
+  verifies byte length and SHA-256, requires Authenticode `Valid` (plus optional pinned
+  signer thumbprint), and moves the verified installer into place only after all checks
+  (failed `.part` files are deleted); `Start-UpdateInstaller` launches only that verified
+  file after confirmation. `Launch_SecureVault.bat` and installed shortcuts run the GUI
+  with `-PrivilegeSeparation` (or `SECUREVAULT_PRIVILEGE_SEPARATION=1`); privileged
+  disk/BitLocker/VSS/read-only/WORM/CFA/schedule operations are sent through
+  `Invoke-PrivilegedHelper` to `SecureVault.Helper.ps1`, which elevates via UAC on demand
+  and accepts only 18 allowlisted operations (`Ping`, `Diskpart`, `ReadOnly`,
+  `BitLockerStatus`, `BitLockerEnable`, `BitLockerUnlock`, `BitLockerLock`,
+  `BitLockerRecoveryKey`, `BitLockerChangePassword`, `BitLockerSmartcardAdd`,
+  `BitLockerSmartcardRemove`, `ShadowCopy`, `CfaEnable`, `CfaAllowAttrib`, `WormSet`,
+  `ScheduleRegister`, `ScheduleUnregister`, `ScheduleStart`). Protocol validation covers
+  64 KB limits, strict `req_/resp_<32hex>.json` paths under the helper folder, matching
+  message ids, drive-letter/path/diskpart-script/schedule field validation, refusal of
+  arbitrary commands and non-echoing of passwords. Smartcard removal/list and health
+  BitLocker queries use the helper when separation is active. `Build-Installer.ps1`
+  builds `SecureVaultBackup-Setup-<version>.exe` + `.sha256.txt` from the app, helper,
+  launcher, installer/uninstaller scripts, docs and compiled `InstallerStub.cs`
+  bootstrapper (supports `-PfxPath`/`-PfxPassword`/`-CertificateThumbprint`/
+  `-TimestampServer`, `-RequireSignature`, `-SkipSign` for local tests);
+  `Install-SecureVault.ps1` performs per-user or `-AllUsers` install with Start
+  Menu/Desktop shortcuts, uninstall registry entry and manifest, and
+  `Uninstall_SecureVault.ps1` removes shortcuts/registry/files while preserving user
+  data unless `-RemoveUserData`. ADV-09 harness: 575/575 checks in PowerShell 5.1 and
+  pwsh (version/release notes/About text, RSA manifest sign/verify incl. tampered/wrong
+  key/invalid fields/URL safety, update check/download stubs with size/hash/Authenticode
+  (Valid/NotSigned/null)/thumbprint/version gating, helper bridge/protocol/allowlist/path
+  validation/diskpart/read-only/WORM/schedule/password non-echo, wrapper request-response
+  mapping, installer/build static wiring and parse checks), plus unsigned
+  `Build-Installer.ps1 -SkipSign` build and silent per-user install/uninstall smoke test
+  in a temporary directory with no leftovers and signed `latest.json` generation. Live
+  signed-build validation still requires a real code-signing certificate/PFX and a
+  trusted Authenticode status.
+- Offline Vault Resize (user-requested feature, 2026-12-31): `Attach Existing Vault`
+  mode shows **Resize Vault...**, which validates a target larger than the current
+  fixed VHD (up to 2,097,152 MB / 2 TB), requires growth + 256 MB free on the vault
+  drive, rejects attached/open/in-use vaults and in-use mount letters, then clears
+  READ-ONLY, expands the detached VHD, mounts/unlocks BitLocker, extends partition 1,
+  re-locks/detaches, restores READ-ONLY, refreshes the VHD hash and audits `Resize`
+  (`OK`/`WARN`/`FAIL`). Failures clean up/detach, restore READ-ONLY and audit FAIL.
+  The existing 18-operation helper is unchanged except its `Diskpart` validator now
+  accepts `expand vdisk maximum=<n>` (1..2097152), `extend` and `extend filesystem`.
+  Resize harness: 102/102 checks in PowerShell 5.1 and pwsh (helper allowlist/range
+  rejection, resize validation/plan, mocked full diskpart/BitLocker sequence,
+  attached/in-use/open-handle blocks, read-only restoration, failure cleanup/hash,
+  audit OK/WARN/FAIL, UI/static wiring, parse and encoding/line-ending checks), plus
+  11/11 `Show-ResizeVaultDialog` live smoke checks in PowerShell 5.1 and pwsh
+  (preset buttons fill the MB box, disabled presets at/below current size, custom
+  typing, invalid-size Continue keeps the dialog open, Cancel returns null). Live
+  diskpart/BitLocker resize execution still needs an elevated Windows run, because
+  this session is non-admin; the real vault was not touched.
 - README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
-  `SecureVault_Documentation.docx` describe the current lock/create, restore,
+  `SecureVault_Documentation.docx` describe the current lock/create, resize, restore,
   integrity, continuous-monitoring, multiple-vault, stronger-authentication,
-  immutable-offsite-copy, tamper-evident-audit-log, protection-health-dashboard and
-  built-in user-guide behavior.
+  immutable-offsite-copy, tamper-evident-audit-log, protection-health-dashboard,
+  signed-installer/update-releasenotes, least-privilege-helper and built-in user-guide
+  behavior.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and
