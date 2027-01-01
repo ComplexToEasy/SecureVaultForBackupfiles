@@ -20,7 +20,7 @@ from the operating system — and from any malware or ransomware running on it.
 |---|---|
 | OS | Windows 10 / 11 |
 | PowerShell | 5.1+ (built into Windows) |
-| Privileges | Least privilege by default (`Launch_SecureVault.bat`); privileged disk/BitLocker/VSS operations elevate on demand through the narrow helper. An **Administrator** account is required for those operations. Use `--elevated` to run the whole GUI as Administrator |
+| Privileges | Least privilege by default (`Launch_SecureVault.bat`); privileged disk/BitLocker/VSS operations use one elevated helper session (a single UAC prompt per GUI session) through the narrow helper. An **Administrator** account is required for those operations. Use `--elevated` to run the whole GUI as Administrator |
 | BitLocker | Windows 10/11 Pro or Enterprise for encryption |
 | Robocopy | Built into Windows |
 | Disk space | Enough free space for the `.vhd` (plus source sizes for copying) |
@@ -37,8 +37,9 @@ from the operating system — and from any malware or ransomware running on it.
 Double-click **`Launch_SecureVault.bat`** (or the installed Start Menu / Desktop
 shortcut). It starts the GUI with least privilege (`-PrivilegeSeparation`) and routes
 privileged disk, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations
-through the narrow allowlisted `SecureVault.Helper.ps1` helper, which prompts for
-UAC elevation only when an operation needs it. To start the whole GUI as
+through the narrow allowlisted `SecureVault.Helper.ps1` helper. The first privileged
+action asks for UAC confirmation once, then reuses that elevated helper session for the
+rest of the GUI session (it stops when the app exits). To start the whole GUI as
 Administrator instead, run `Launch_SecureVault.bat --elevated`.
 
 Click **User Guide** in the top-right header at any time to open the built-in README
@@ -94,9 +95,11 @@ encryption fails, the vault is still saved but the app shows a
 Click **OPEN+BACKUP**. First, **before the vault is mounted or unlocked**, SecureVault
 checks the backup sources: it verifies the hidden canary files (for sources covered by
 a previous backup) and compares current source sizes/timestamps against the baseline
-saved after the last successful backup. If a canary is missing/tampered or at least 40%
-of source files (minimum 5 files) changed, you get an alert and can abort while the
-vault is still closed. If the checks pass, the vault is mounted (unlocked if needed),
+saved after the last successful backup. New files and newly added source folders are
+treated as normal additions and do not count toward the change alert; only modifications
+or deletions of previously backed-up files count. If a canary is missing/tampered or at
+least 40% of previously backed-up files (minimum 5 files) were modified or deleted, you
+get an alert and can abort while the vault is still closed. If the checks pass, the vault is mounted (unlocked if needed),
 every source is copied in with Robocopy into a timestamped folder (e.g.
 `Backup_20250601_143022`), and the run is recorded in the history log. If WORM mode is
 enabled, its deny-delete ACL is temporarily lifted while the vault is open so backups
@@ -202,7 +205,7 @@ automatically. To increase an existing vault's capacity without losing data:
   validator permits `expand vdisk maximum=<n>` (1..2097152 MB), `extend` and
   `extend filesystem` and still rejects unknown commands.
 - Live resize/BitLocker diskpart steps require an administrator-approved
-  elevation path (helper UAC or `--elevated`); tests without elevation use the
+  elevation path (helper session UAC or `--elevated`); tests without elevation use the
   same validation logic and mocked diskpart/BitLocker operations.
 
 ---
@@ -272,10 +275,10 @@ Additional options:
 
 - **WORM mode** — deny-delete on backup folders, so past backups cannot be deleted even by ransomware with admin rights. Re-applied automatically before lock and suspended only while the vault is open for backup/restore.
 - **Canary files** — hidden `_canary_securevault.txt` sentinel files planted in each source folder after a successful backup and verified **before the vault is opened**; a missing or tampered canary alerts you to possible ransomware.
-- **Pre-open source change check** — after each successful backup SecureVault saves a size/timestamp baseline of the source files (`source_baseline.json`, per profile, with `_<vaultId>` appended for non-primary vaults). Before mounting the vault it compares the current files; if 40% or more changed (and at least 5 files), it warns you while the vault is still closed. Excluded files are ignored and the baseline is refreshed after the next successful backup.
+- **Pre-open source change check** — after each successful backup SecureVault saves a size/timestamp baseline of the source files (`source_baseline.json`, per profile, with `_<vaultId>` appended for non-primary vaults). Before mounting the vault it compares the current files; if 40% or more of previously backed-up files were modified or deleted (and at least 5 files), it warns you while the vault is still closed. New files and newly added source folders are additions and do not trigger the alert. Excluded files and sources removed from the configuration are ignored, and the baseline is refreshed after the next successful backup.
 - **Continuous ransomware monitoring** — live canary watch, mass file change/rename/delete burst detection, optional allowed-process policy and optional Defender quick scan while SecureVault is running (see **Continuous Ransomware Monitoring (ADV-03)** below).
 - **VHD integrity hash** — a baseline hash of the locked `.vhd`; if it doesn't match before opening, SecureVault warns you before proceeding.
-- **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of file hashes changed.
+- **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of previously backed-up files were modified or deleted. Newly added files (including newly added source folders) are counted as additions and do not trigger a warning.
 - **Network isolation warning** — alerts you if a network connection is active when opening the vault.
 - **3-2-1 status panel** — tracks whether you have 3 copies, on 2 media, with 1 off-site/secondary.
 - **Tamper-evident audit log (ADV-07)** - append-only JSONL log with a SHA-256 hash chain and head anchor recording create, open, backup, lock, restore, alert and verify events (see **Tamper-Evident Audit Log (ADV-07)** below).
@@ -492,17 +495,25 @@ dialog with release notes and update actions.
   `-PrivilegeSeparation` (also enabled by `SECUREVAULT_PRIVILEGE_SEPARATION=1`), so the
   GUI runs as the signed-in user. Privileged disk, BitLocker, VSS, read-only, WORM, CFA
   and Task Scheduler operations are sent to `SecureVault.Helper.ps1` through
-  `Invoke-PrivilegedHelper`; when the user is not elevated the helper is started with
-  UAC `RunAs`, so elevation is requested only for the operation that needs it.
+  `Invoke-PrivilegedHelper`. On the first privileged operation the helper is started
+  once with UAC `RunAs` in persistent session mode (`-Persistent -SessionId <32hex>
+  -ParentProcessId <gui-pid>`), then reused for every later operation in that GUI
+  session. This gives one UAC confirmation per GUI session instead of one per call. The
+  elevated helper exits on the stop sentinel, when the GUI closes, or automatically when
+  the parent GUI process ends; if it dies unexpectedly the next privileged call starts a
+  fresh session (one new UAC prompt).
 - **Allowlist:** the helper accepts only 18 named operations (`Ping`, `Diskpart`,
   `ReadOnly`, `BitLockerStatus`, `BitLockerEnable`, `BitLockerUnlock`, `BitLockerLock`,
   `BitLockerRecoveryKey`, `BitLockerChangePassword`, `BitLockerSmartcardAdd`,
   `BitLockerSmartcardRemove`, `ShadowCopy`, `CfaEnable`, `CfaAllowAttrib`, `WormSet`,
   `ScheduleRegister`, `ScheduleUnregister`, `ScheduleStart`). Requests are
   `SecureVaultHelper/1` JSON files in `%LOCALAPPDATA%\SecureVaultTool\helper` with
-  strict `req_<32hex>.json` / `resp_<32hex>.json` names, matching ids, a 64 KB limit,
-  and validated drive letters, paths, diskpart scripts and scheduled-task fields.
-  Arbitrary commands/scripts are rejected and passwords are never echoed in responses.
+  strict `req_<32hex>.json` / `resp_<32hex>.json` names for one-shot calls (used by an
+  already-elevated GUI) and `req_<session32hex>_<32hex>.json` /
+  `resp_<session32hex>_<32hex>.json` names for a persistent helper session, matching
+  ids, a 64 KB limit, and validated drive letters, paths, diskpart scripts and
+  scheduled-task fields. Arbitrary commands/scripts are rejected and passwords are never
+  echoed in responses.
 - **Fallback:** if privilege separation is off or the helper script is missing, the app
   uses the legacy elevated path; `Launch_SecureVault.bat --elevated` requests
   Administrator for the whole GUI. Non-elevated use without the helper is shown as a
@@ -770,7 +781,9 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | diskpart fails | Ensure no other diskpart session is running; close Disk Management |
 | Can't open vault after reboot | Use **OPEN VAULT** — it remounts the `.vhd` |
 | VHD integrity alert on open | The `.vhd` changed while locked; investigate before continuing (a shadow copy may help roll back) |
-| "Source Change Alert" before backup | 40% or more of source files (at least 5) changed since the last backup. Investigate the sources for ransomware; choosing Yes/Abort leaves the vault closed and unmounted |
+| "Source Change Alert" before backup | 40% or more of previously backed-up source files (at least 5) were modified or deleted since the last backup. New files and newly added source folders do not count as changes. Investigate the modified/deleted files for ransomware; choosing Yes/Abort leaves the vault closed and unmounted |
+| New folder added to vault looked like ransomware | Fixed: source-change and post-backup anomaly checks now treat new files/new source folders as normal additions; only modifications or deletions of previously backed-up files can trigger the alert |
+| Backup copied 0 files / new folders missing in least-privilege mode | Fixed: Robocopy mirroring uses `/COPY:DAT` instead of `/COPYALL`, which needed the Manage Auditing privilege and failed with exit 16 in a non-elevated GUI. If a Robocopy exit code >=8 warning still appears, check source permissions and free space |
 | "Canary Alert" before backup | A canary file in a source is missing or altered. Check the source for ransomware before continuing; aborting keeps the vault closed |
 | "Ransomware Monitor Alert" | The continuous monitor found a tampered/missing canary, a mass file activity burst, a watcher overflow/error, or an unauthorized process using the open vault. Review the sources immediately; an active backup stops at the next checkpoint. Lock the vault when safe and investigate before continuing |
 | Scheduled backup exited with code 5 | The ransomware monitor paused the scheduled run and the vault was locked. Check the `AutoBackup_*.log`, the `ALERT` history entry, Event Log and webhook for the detected kind (Canary, Burst, ProcessPolicy or MonitorError) |
@@ -810,7 +823,7 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | Update check fails or says the feed is unreachable/empty | The default `$script:UpdateFeedUrl` is a placeholder (`securevault.example.invalid`). Configure your HTTPS `latest.json` feed and replace the pinned `$script:UpdatePublicKeyXml` with the public key written by `New-SignedUpdateManifest.ps1` |
 | Download Update rejects an installer | Only a newer manifest accepted by **Check for Updates** can be downloaded. The app verifies the SHA-256, byte size, Authenticode `Valid` status and optional signer thumbprint; sign the installer in `Build-Installer.ps1` and keep the manifest package hash in sync |
 | Windows SmartScreen warns about the installer | A local test build made with `-SkipSign` is unsigned. For release builds supply a trusted code-signing PFX/certificate (optionally `-TimestampServer`) and sign the EXE |
-| UAC prompts while using the GUI | The GUI runs with least privilege by default and the narrow helper elevates only for privileged operations. To avoid per-operation prompts run `Launch_SecureVault.bat --elevated`; AutoBackup tasks run elevated as scheduled |
+| UAC prompts while using the GUI | Fixed: the first privileged operation prompts once and the elevated helper is reused for the rest of the GUI session, so Open/Close vault and other actions no longer ask repeatedly. The session helper stops on app exit. To start the whole GUI as Administrator instead run `Launch_SecureVault.bat --elevated`; AutoBackup tasks run elevated as scheduled |
 | Uninstall left settings/history behind | `Uninstall_SecureVault.ps1` preserves `%APPDATA%\SecureVaultTool` and `%LOCALAPPDATA%\SecureVaultTool` user data by default. Pass `-RemoveUserData` (or remove those folders manually) to delete profiles, audit logs, history and saved settings |
 
 ---

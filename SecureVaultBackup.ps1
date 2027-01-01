@@ -62,7 +62,7 @@ $script:auditTip          = $null
 # ��� ADV-09: VERSION, RELEASE NOTES, SIGNED UPDATES & PRIVILEGE SEPARATION ����
 $script:AppName               = "SecureVault Backup Tool"
 $script:AppVersion            = "2.0.0"
-$script:AppBuildDate          = "2026-12-30"
+$script:AppBuildDate          = "2027-01-01"
 $script:AppPublisher          = "Complex To Easy"
 $script:AppDeveloper          = "Aarif Rashid"
 $script:UpdateFeedUrl         = "https://securevault.example.invalid/updates/latest.json"
@@ -77,16 +77,18 @@ $script:LastUpdateCheck       = $null
 $script:PrivilegeSeparation   = ([bool]$PrivilegeSeparation -or ($env:SECUREVAULT_PRIVILEGE_SEPARATION -eq "1"))
 $script:PrivilegeHelperPath   = $null
 $script:PrivilegeHelperTimeoutSeconds = 180
+$script:PrivilegeHelperSession = $null   # persistent elevated helper reused for one UAC prompt per GUI session
 $script:lblVersion            = $null
 $script:ReleaseNotes = @(
     [PSCustomObject]@{
         Version = "2.0.0"
-        Date    = "2026-12-30"
+        Date    = "2027-01-01"
         Highlights = @(
+            "Stability: adding new source folders or new files to an existing vault is no longer treated as ransomware activity - source-change and post-backup anomaly checks now evaluate only modifications or deletions of previously backed-up files. Robocopy now mirrors with /COPY:DAT so least-privilege backups copy new folders without requiring the admin auditing privilege.",
             "ADV-10: Advanced Scheduling & Retention with Grandfather-Father-Son snapshot retention, missed-backup detection and catch-up, AC-power/network task conditions, bandwidth throttling, and schedule conflict/overlap warnings.",
             "Vault resize: offline Resize Vault... dialog with quick 5/6/8/10/12/15/20 GB preset buttons that fill the editable MB size box, grows an existing fixed-size VHD, unlocks BitLocker, extends the partition, re-locks and restores protection with audit logging.",
             "ADV-09: Signed installer and signed update check/download flow with RSA-signed manifests, SHA-256 and Authenticode verification.",
-            "ADV-09: Least-privilege GUI with narrow allowlisted privileged helper for diskpart, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations.",
+            "ADV-09: Least-privilege GUI with narrow allowlisted privileged helper for diskpart, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations. The elevated helper is now reused as one session, so normal actions prompt for UAC only once instead of on every privileged call.",
             "ADV-09: Version display in the header/window, About dialog, release notes and Check for Updates / Download Update actions.",
             "ADV-08: Protection Health Dashboard with 13-layer health table, flags, tray summary and HTML report.",
             "ADV-07: Tamper-evident hash-chained audit log with append-only verification and exports.",
@@ -226,6 +228,7 @@ $script:numAutoLock         = $null
 $script:chkWindowsHello     = $null
 $script:AutoLockTimer       = $null
 $script:AutoLockOpenedAt    = $null
+$script:DeadManSwitchTimer  = $null   # ADV-11 periodic dead-man's-switch check
 $script:PasswordReminderShown = @{}
 $script:SuppressAuthEvents  = $false
 
@@ -714,7 +717,7 @@ function Get-AboutText {
     if ($isAdmin) {
         $mode = "Administrator"
     } elseif (Test-UsePrivilegeHelper) {
-        $mode = "Least privilege (narrow privileged helper on demand)"
+        $mode = "Least privilege (narrow privileged helper session, one UAC prompt per session)"
     } else {
         $mode = "Standard user (helper not active - restart via Launch_SecureVault.bat)"
     }
@@ -765,7 +768,7 @@ function Show-AboutDialog {
     $dlg.Controls.Add($lblHead)
 
     $lblMeta = New-Object System.Windows.Forms.Label
-    $modeLabel = if (Test-IsAdministrator) { "Administrator" } elseif (Test-UsePrivilegeHelper) { "Least privilege (helper on demand)" } else { "Standard user" }
+    $modeLabel = if (Test-IsAdministrator) { "Administrator" } elseif (Test-UsePrivilegeHelper) { "Least privilege (helper session, one UAC prompt)" } else { "Standard user" }
     $lblMeta.Text = "Build $($script:AppBuildDate)  |  $($script:AppPublisher)  |  Developer: $($script:AppDeveloper)`r`nPrivilege mode: $modeLabel"
     $lblMeta.Location = New-Object System.Drawing.Point(18, 44)
     $lblMeta.Size = New-Object System.Drawing.Size(620, 38)
@@ -931,6 +934,110 @@ function Get-HelperAllowedOperations {
     )
 }
 
+function Get-PrivilegeHelperDirectory {
+    return (Join-Path $env:LOCALAPPDATA "SecureVaultTool\helper")
+}
+
+function Test-PrivilegeHelperProcessRunning {
+    param($Session)
+    if ($null -eq $Session) { return $false }
+    if ($null -ne $Session.Process) {
+        try { if ($Session.Process.HasExited) { return $false } } catch { }
+    }
+    try {
+        $p = Get-Process -Id ([int]$Session.ProcessId) -ErrorAction SilentlyContinue
+        return ($null -ne $p)
+    } catch { return $false }
+}
+
+function Start-PrivilegeHelperProcess {
+    param([string]$PowerShellExe, [string]$ArgumentLine)
+    if (Test-IsAdministrator) {
+        return (Start-Process -FilePath $PowerShellExe -ArgumentList $ArgumentLine -PassThru -WindowStyle Hidden -ErrorAction Stop)
+    }
+    return (Start-Process -FilePath $PowerShellExe -ArgumentList $ArgumentLine -Verb RunAs -PassThru -WindowStyle Hidden -ErrorAction Stop)
+}
+
+function Stop-PrivilegeHelperSession {
+    param([int]$WaitMilliseconds = 1500)
+    $sess = $script:PrivilegeHelperSession
+    $script:PrivilegeHelperSession = $null
+    if ($null -eq $sess) { return }
+    $stopped = $false
+    try {
+        if ($sess.StopFile) {
+            $utf8 = New-Object System.Text.UTF8Encoding($false)
+            [System.IO.File]::WriteAllText($sess.StopFile, "stop", $utf8)
+        }
+    } catch { }
+    try {
+        # Poll process existence instead of relying on Process.WaitForExit: the
+        # elevated helper may be owned by a higher integrity level, so a standard
+        # user may not hold a waitable handle even though Get-Process can see it.
+        $deadline = (Get-Date).AddMilliseconds($WaitMilliseconds)
+        while ((Get-Date) -lt $deadline -and (Test-PrivilegeHelperProcessRunning -Session $sess)) {
+            Start-Sleep -Milliseconds 50
+        }
+        $stopped = -not (Test-PrivilegeHelperProcessRunning -Session $sess)
+    } catch { $stopped = -not (Test-PrivilegeHelperProcessRunning -Session $sess) }
+    if ($stopped) {
+        try {
+            if ($sess.BaseDir -and (Test-Path -LiteralPath $sess.BaseDir)) {
+                foreach ($prefix in @("req_" + $sess.SessionId + "_", "resp_" + $sess.SessionId + "_")) {
+                    Get-ChildItem -LiteralPath $sess.BaseDir -Filter ($prefix + "*") -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+                }
+                if ($sess.StopFile -and (Test-Path -LiteralPath $sess.StopFile)) {
+                    Remove-Item -LiteralPath $sess.StopFile -Force -ErrorAction SilentlyContinue
+                }
+            }
+        } catch { }
+    }
+    try { if ($sess.Process) { $sess.Process.Dispose() } } catch { }
+}
+
+function Start-PrivilegeHelperSession {
+    param([string]$HelperPath)
+    $baseDir = Get-PrivilegeHelperDirectory
+    if (-not (Test-Path -LiteralPath $baseDir)) { New-Item -ItemType Directory -Path $baseDir -Force | Out-Null }
+    $sid = [guid]::NewGuid().ToString("N")
+    $psExe = Join-Path $env:SystemRoot "System32\WindowsPowerShell\v1.0\powershell.exe"
+    if (-not (Test-Path -LiteralPath $psExe)) { $psExe = "powershell.exe" }
+    $argLine = '-NoProfile -NonInteractive -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}" -Persistent -SessionId "{1}" -ParentProcessId {2} -BaseDir "{3}"' -f $HelperPath, $sid, $PID, $baseDir
+    $proc = Start-PrivilegeHelperProcess -PowerShellExe $psExe -ArgumentLine $argLine
+    if ($null -eq $proc) { throw "Privileged helper process did not start." }
+    $sess = [PSCustomObject]@{
+        SessionId  = $sid
+        Process    = $proc
+        ProcessId  = [int]$proc.Id
+        HelperPath = $HelperPath
+        BaseDir    = $baseDir
+        StopFile   = (Join-Path $baseDir ("stop_" + $sid + ".flag"))
+    }
+    $script:PrivilegeHelperSession = $sess
+    return $sess
+}
+
+function Wait-PrivilegeHelperSessionResponse {
+    param($Session, [string]$ResponsePath, [int]$TimeoutSeconds = 180)
+    if ($null -eq $Session) {
+        return [PSCustomObject]@{ Success = $false; Error = "Privileged helper session is not running." }
+    }
+    $deadline = (Get-Date).AddSeconds([Math]::Max(1, $TimeoutSeconds))
+    while ((Get-Date) -lt $deadline) {
+        if (Test-Path -LiteralPath $ResponsePath -PathType Leaf) {
+            return [PSCustomObject]@{ Success = $true; Error = "" }
+        }
+        if (-not (Test-PrivilegeHelperProcessRunning -Session $Session)) {
+            if (Test-Path -LiteralPath $ResponsePath -PathType Leaf) {
+                return [PSCustomObject]@{ Success = $true; Error = "" }
+            }
+            return [PSCustomObject]@{ Success = $false; Error = "Privileged helper process exited before returning a response." }
+        }
+        Start-Sleep -Milliseconds 75
+    }
+    return [PSCustomObject]@{ Success = $false; Error = "Privileged helper did not return a response in time." }
+}
+
 function Invoke-HelperProcess {
     param(
         [string]$RequestPath,
@@ -970,14 +1077,13 @@ function Invoke-PrivilegedHelper {
     }
     if ($null -eq $Arguments) { $Arguments = @{} }
 
-    $baseDir = Join-Path $env:LOCALAPPDATA "SecureVaultTool\helper"
+    $baseDir = Get-PrivilegeHelperDirectory
     $reqPath = ""
     $respPath = ""
+    $tmpPath = ""
     try {
         if (-not (Test-Path -LiteralPath $baseDir)) { New-Item -ItemType Directory -Path $baseDir -Force | Out-Null }
         $id = [guid]::NewGuid().ToString("N")
-        $reqPath = Join-Path $baseDir ("req_" + $id + ".json")
-        $respPath = Join-Path $baseDir ("resp_" + $id + ".json")
         $request = [ordered]@{
             Format    = "SecureVaultHelper/1"
             Operation = $Operation
@@ -985,13 +1091,49 @@ function Invoke-PrivilegedHelper {
         }
         $json = $request | ConvertTo-Json -Depth 8 -Compress
         $utf8 = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($reqPath, $json, $utf8)
 
-        $exitCode = Invoke-HelperProcess -RequestPath $reqPath -ResponsePath $respPath -HelperPath $helper
-        if (-not (Test-Path -LiteralPath $respPath -PathType Leaf)) {
-            $res.Error = "Privileged helper did not return a response (exit code $exitCode)."
-            return [PSCustomObject]$res
+        if (Test-IsAdministrator) {
+            # Already elevated: keep the classic one-shot helper process (no UAC prompt).
+            $reqPath = Join-Path $baseDir ("req_" + $id + ".json")
+            $respPath = Join-Path $baseDir ("resp_" + $id + ".json")
+            [System.IO.File]::WriteAllText($reqPath, $json, $utf8)
+            $exitCode = Invoke-HelperProcess -RequestPath $reqPath -ResponsePath $respPath -HelperPath $helper
+            if (-not (Test-Path -LiteralPath $respPath -PathType Leaf)) {
+                $res.Error = "Privileged helper did not return a response (exit code $exitCode)."
+                return [PSCustomObject]$res
+            }
+        } else {
+            # Least-privilege GUI: reuse one elevated helper for the whole session so
+            # the user sees a single UAC prompt instead of one per privileged call.
+            $sess = $script:PrivilegeHelperSession
+            $reuse = ($null -ne $sess -and $sess.HelperPath -ieq $helper -and (Test-PrivilegeHelperProcessRunning -Session $sess))
+            if (-not $reuse) {
+                if ($null -ne $sess) {
+                    Stop-PrivilegeHelperSession -WaitMilliseconds 1500
+                }
+                if (Get-Command Write-Log -ErrorAction SilentlyContinue) {
+                    Write-Log "Requesting administrator confirmation once for privileged operations in this session..." "INFO"
+                }
+                $sess = Start-PrivilegeHelperSession -HelperPath $helper
+            }
+            $sid = $sess.SessionId
+            $reqPath = Join-Path $baseDir ("req_" + $sid + "_" + $id + ".json")
+            $respPath = Join-Path $baseDir ("resp_" + $sid + "_" + $id + ".json")
+            $tmpPath = $reqPath + ".tmp"
+            [System.IO.File]::WriteAllText($tmpPath, $json, $utf8)
+            [System.IO.File]::Move($tmpPath, $reqPath)
+            $tmpPath = ""
+            $timeoutSec = 180
+            $tv = Get-Variable -Name PrivilegeHelperTimeoutSeconds -Scope Script -ErrorAction SilentlyContinue
+            if ($tv -and $tv.Value) { $timeoutSec = [int]$tv.Value }
+            $wait = Wait-PrivilegeHelperSessionResponse -Session $sess -ResponsePath $respPath -TimeoutSeconds $timeoutSec
+            if (-not $wait.Success) {
+                Stop-PrivilegeHelperSession -WaitMilliseconds 250
+                $res.Error = [string]$wait.Error
+                return [PSCustomObject]$res
+            }
         }
+
         $raw = [System.IO.File]::ReadAllText($respPath, [System.Text.Encoding]::UTF8)
         if ([string]::IsNullOrWhiteSpace($raw)) {
             $res.Error = "Privileged helper returned an empty response."
@@ -1006,6 +1148,7 @@ function Invoke-PrivilegedHelper {
         $res.Data = $null
         $res.Error = "Privileged helper failed: $($_.Exception.Message)"
     } finally {
+        if ($tmpPath -and (Test-Path -LiteralPath $tmpPath)) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
         if ($reqPath -and (Test-Path -LiteralPath $reqPath)) { Remove-Item -LiteralPath $reqPath -Force -ErrorAction SilentlyContinue }
         if ($respPath -and (Test-Path -LiteralPath $respPath)) { Remove-Item -LiteralPath $respPath -Force -ErrorAction SilentlyContinue }
     }
@@ -2642,7 +2785,7 @@ function Start-VaultBackup {
             if ($script:lblProgress) { $script:lblProgress.Text = "Mirroring: $srcName"; [System.Windows.Forms.Application]::DoEvents() }
 
             $rcArgs = [System.Collections.Generic.List[string]]@(
-                $src, $dstSub, "/MIR", "/COPYALL", "/R:3", "/W:5", "/NP", "/NFL", "/NDL", "/MT:8"
+                $src, $dstSub, "/MIR", "/COPY:DAT", "/R:3", "/W:5", "/NP", "/NFL", "/NDL", "/MT:8"
             )
             $ipgMs = Get-RobocopyIpgMilliseconds -LimitKBps $BandwidthLimitKBps
             if ($ipgMs -gt 0) {
@@ -2657,6 +2800,10 @@ function Start-VaultBackup {
                 $rcArgs.Add("/XD"); $rcArgs.Add($rcRule)
             }
             $rcOut = & robocopy @rcArgs
+            $rcCode = $LASTEXITCODE
+            if ($rcCode -ge 8) {
+                Write-Log "Robocopy reported errors (exit $rcCode) while mirroring '$src' - review the log and source permissions." "WARN"
+            }
             $match = ($rcOut -join "`n") | Select-String 'Files\s*:\s*(\d+)'
             if ($match) { $fileCount += [int]$match.Matches[0].Groups[1].Value }
             if ($sourceRules.Count -gt 0) {
@@ -3966,6 +4113,10 @@ function Get-DefaultVaultSettings {
 
 function Get-VaultSettingsFromUI {
     Sync-SelectedSourceRules
+    $uiQuietStart = if ($script:txtQuietStart) { $script:txtQuietStart.Text.Trim() } else { '22:00' }
+    if (-not (Test-QuietTimeValue $uiQuietStart)) { $uiQuietStart = '22:00' }
+    $uiQuietEnd = if ($script:txtQuietEnd) { $script:txtQuietEnd.Text.Trim() } else { '07:00' }
+    if (-not (Test-QuietTimeValue $uiQuietEnd)) { $uiQuietEnd = '07:00' }
     $settings = @{
         VhdPath        = $script:txtVhdPath.Text.Trim()
         SizeMB         = $script:txtSize.Text.Trim()
@@ -4009,8 +4160,8 @@ function Get-VaultSettingsFromUI {
         # ADV-11: notifications, dead-man's-switch and reporting
         AlertMinSeverity = if ($script:cmbAlertSeverity -and $script:cmbAlertSeverity.SelectedItem) { [string]$script:cmbAlertSeverity.SelectedItem } else { 'Info' }
         QuietHoursEnabled = if ($script:chkQuietHours) { [bool]$script:chkQuietHours.Checked } else { $false }
-        QuietHoursStart = if ($script:txtQuietStart) { $script:txtQuietStart.Text.Trim() } else { '22:00' }
-        QuietHoursEnd = if ($script:txtQuietEnd) { $script:txtQuietEnd.Text.Trim() } else { '07:00' }
+        QuietHoursStart = $uiQuietStart
+        QuietHoursEnd = $uiQuietEnd
         EmailEnabled = if ($script:chkEmailAlerts) { [bool]$script:chkEmailAlerts.Checked } else { $false }
         EmailSmtpServer = if ($script:txtSmtpServer) { $script:txtSmtpServer.Text.Trim() } else { '' }
         EmailSmtpPort = if ($script:numSmtpPort) { [int]$script:numSmtpPort.Value } else { 587 }
@@ -6879,11 +7030,11 @@ function Add-BackupHistory {
 
 function Get-BackupHistory {
     try {
-        if (-not (Test-Path $script:HistoryPath)) { return ,@() }
+        if (-not (Test-Path $script:HistoryPath)) { return }
         $parsedHistory = Get-Content $script:HistoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        if ($null -eq $parsedHistory) { return ,@() }
-        return ,@($parsedHistory)
-    } catch { return ,@() }
+        if ($null -eq $parsedHistory) { return }
+        return @($parsedHistory)
+    } catch { return }
 }
 
 # ─── WINDOWS EVENT LOG NOTIFICATION (used in auto-backup mode) ────────────────
@@ -6976,22 +7127,25 @@ function Test-BackupAnomaly {
 
         $latestFiles = @($latest.PSObject.Properties.Name)
         $prevFiles   = @($prev.PSObject.Properties.Name)
-        $allFiles   =  $latestFiles + $prevFiles | Sort-Object -Unique
-        $total      = [Math]::Max($allFiles.Count, 1)
+        # Newly added files/folders (including a source folder added to the vault
+        # configuration) are normal additions. Ransomware is detected by changes to
+        # or deletions of files that existed in the previous backup, so the
+        # denominator is the previously backed-up file count only.
+        $total = [Math]::Max($prevFiles.Count, 1)
 
         $changed = 0
         foreach ($f in $prevFiles) {
             $lv = $latest.PSObject.Properties[$f]
             if (-not $lv -or $lv.Value -ne $prev.PSObject.Properties[$f].Value) { $changed++ }
         }
-        $newFiles = @($latestFiles | Where-Object { $prev.PSObject.Properties[$_] -eq $null })
-        $changed += $newFiles.Count
+        $newFiles = @($latestFiles | Where-Object { $null -eq $prev.PSObject.Properties[$_] })
+        $added = $newFiles.Count
 
         $pct = [Math]::Round(($changed / $total) * 100, 1)
         if ($pct -ge $ThresholdPct) {
-            return "⚠ $changed of $total files ($pct%) changed since last backup — possible ransomware activity!"
+            return "⚠ $changed of $total previously backed-up files ($pct%) changed since last backup - possible ransomware activity!"
         }
-        Write-Log "Anomaly check: $changed/$total files changed ($pct%) — normal." "OK"
+        Write-Log "Anomaly check: $changed/$total previously backed-up files changed ($pct%), $added new file(s) - normal." "OK"
         return $null
     } catch {
         Write-Log "Anomaly detection error: $_" "WARN"
@@ -8310,6 +8464,7 @@ function Test-SourceChangeAnomaly {
         }
 
         $keys = New-Object System.Collections.Generic.List[string]
+        $oldTracked = New-Object System.Collections.Generic.List[string]
         foreach ($k in @(@($old.Keys) + @($new.Keys) | Sort-Object -Unique)) {
             $slash = $k.IndexOf('\')
             if ($slash -ge 0) {
@@ -8319,19 +8474,30 @@ function Test-SourceChangeAnomaly {
                 $rootKey = $k
                 $rel     = if ($keyMeta.ContainsKey($rootKey) -and $keyMeta[$rootKey].Leaf) { $keyMeta[$rootKey].Leaf } else { $k }
             }
-            if ($keyMeta.ContainsKey($rootKey)) {
-                $kr = @($keyMeta[$rootKey].Rules)
-                if ($kr.Count -gt 0 -and (Test-PathExcluded -RelativePath $rel -ExcludeRules $kr)) { continue }
-            }
+            # A source root that is no longer configured is an intentional
+            # configuration change, not ransomware deleting files.
+            if (-not $keyMeta.ContainsKey($rootKey)) { continue }
+            $kr = @($keyMeta[$rootKey].Rules)
+            if ($kr.Count -gt 0 -and (Test-PathExcluded -RelativePath $rel -ExcludeRules $kr)) { continue }
             $keys.Add($k)
+            if ($old.ContainsKey($k)) { $oldTracked.Add($k) }
         }
 
-        $total = [Math]::Max($keys.Count, 1)
+        # Additions are not treated as tampering: adding a new folder to the vault
+        # (or new files inside an existing source) is normal. Modifications and
+        # deletions of previously baselined files are still measured against the
+        # previous baseline count, so in-place encryption and renames are caught.
+        $total = [Math]::Max($oldTracked.Count, 1)
         $changed = 0
+        $added = 0
         $samples = New-Object System.Collections.Generic.List[string]
         foreach ($k in $keys) {
             $ov = if ($old.ContainsKey($k)) { [string]$old[$k] } else { $null }
             $nv = if ($new.ContainsKey($k)) { [string]$new[$k] } else { $null }
+            if ($null -eq $ov) {
+                if ($null -ne $nv) { $added++ }
+                continue
+            }
             if ($ov -ne $nv) {
                 $changed++
                 if ($samples.Count -lt 5) { $samples.Add($k) }
@@ -8339,11 +8505,11 @@ function Test-SourceChangeAnomaly {
         }
         $pct = [Math]::Round(($changed / $total) * 100, 1)
         if ($pct -ge $ThresholdPct -and $changed -ge $MinChanged) {
-            $msg = "Source change alert: $changed of $total files ($pct%) changed since the last backup — possible ransomware activity!"
+            $msg = "Source change alert: $changed of $total previously backed-up files ($pct%) changed since the last backup - possible ransomware activity!"
             if ($samples.Count -gt 0) { $msg += "`nExamples: " + ($samples -join ', ') }
             return $msg
         }
-        Write-Log "Pre-open source change check: $changed/$total files changed ($pct%) — normal." "OK"
+        Write-Log "Pre-open source change check: $changed/$total previously backed-up files changed ($pct%), $added new file(s) - normal." "OK"
         return $null
     } catch {
         Write-Log "Source change check error: $_" "WARN"
@@ -11350,7 +11516,7 @@ function Send-SecureVaultAlert {
         $tpl = [string]$settings.SlackTemplate
         if ($channel -eq 'Teams') { $tpl = [string]$settings.TeamsTemplate }
         elseif ($channel -eq 'Discord') { $tpl = [string]$settings.DiscordTemplate }
-        elseif ($channel -eq 'Generic') { $tpl = [string]$settings.SlackTemplate }
+        elseif ($channel -eq 'Generic') { $tpl = '' }
         $result.WebhookSent = [bool](Send-WebhookAlert -Url ([string]$settings.WebhookUrl) -Message $Message -Title $Title -Severity $sev -Channel $channel -Template $tpl -Tokens $allTokens -Now $Now)
     }
     if (-not $NoEmail -and [bool]$settings.EmailEnabled -and -not [string]::IsNullOrWhiteSpace([string]$settings.EmailTo) -and -not [string]::IsNullOrWhiteSpace([string]$settings.EmailSmtpServer)) {
@@ -11781,7 +11947,8 @@ function New-BackupReport {
         [switch]$NoOpen,
         [string]$BaseName = ''
     )
-    $history = Get-BackupHistory
+    $history = @(Get-BackupHistory)
+    if ($history.Count -gt 25) { $history = @($history | Select-Object -First 25) }
     $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { "N/A" }
     if ($vhdPath -eq "N/A" -and $script:txtVhdPath) {
         $tv = $script:txtVhdPath.Text.Trim()
@@ -11849,17 +12016,24 @@ function New-BackupReport {
 "@
     }
     $rows = ($history | ForEach-Object {
+        $rowStatusRaw = & $enc ([string]$_.Status)
         $clr = if ("$($_.Status)" -match 'FAIL|ERR|ABORT|WARN|ALERT') { "#ff5064" } else { "#00d278" }
         $props = $_.PSObject.Properties
         $det = if ($props.Match('Details').Count -gt 0) { [string]$_.Details } else { "" }
-        "<tr><td>$($_.Date)</td><td style='color:$clr'>$($_.Status)</td><td>$($_.Files)</td><td>$($_.Duration)</td><td style='font-size:11px'>$($_.Dest)</td><td style='font-size:11px'>$det</td></tr>"
+        $rowDate = & $enc ([string]$_.Date)
+        $rowFiles = & $enc ([string]$_.Files)
+        $rowDur = & $enc ([string]$_.Duration)
+        $rowDest = & $enc ([string]$_.Dest)
+        $rowDet = & $enc $det
+        "<tr><td>$rowDate</td><td style='color:$clr'>$rowStatusRaw</td><td>$rowFiles</td><td>$rowDur</td><td style='font-size:11px'>$rowDest</td><td style='font-size:11px'>$rowDet</td></tr>"
     }) -join "`n"
     $lastVerify = @($history | Where-Object { "$($_.Status)" -like 'VERIFY*' } | Select-Object -First 1)
     $lastDrill  = @($history | Where-Object { "$($_.Status)" -like 'DRILL*' }  | Select-Object -First 1)
     $lastAlert  = @($history | Where-Object { "$($_.Status)" -eq 'ALERT' } | Select-Object -First 1)
-    $vSummary = if ($lastVerify.Count -gt 0) { "$($lastVerify[0].Status) — $($lastVerify[0].Date)" } else { "Not yet verified" }
-    $dSummary = if ($lastDrill.Count -gt 0)  { "$($lastDrill[0].Status) — $($lastDrill[0].Date)" } else { "No restore drill yet" }
-    $aSummary = if ($lastAlert.Count -gt 0)  { "$($lastAlert[0].Dest) — $($lastAlert[0].Date)" } else { "No ransomware monitor alerts" }
+    $vSummary = & $enc $(if ($lastVerify.Count -gt 0) { "$($lastVerify[0].Status) - $($lastVerify[0].Date)" } else { "Not yet verified" })
+    $dSummary = & $enc $(if ($lastDrill.Count -gt 0)  { "$($lastDrill[0].Status) - $($lastDrill[0].Date)" } else { "No restore drill yet" })
+    $aSummary = & $enc $(if ($lastAlert.Count -gt 0)  { "$($lastAlert[0].Dest) - $($lastAlert[0].Date)" } else { "No ransomware monitor alerts" })
+    $taskEnc = & $enc ([string]$task)
 
     $offSummary = $null
     try {
@@ -11945,7 +12119,7 @@ td{padding:7px 10px;border-bottom:1px solid #2d3450;font-size:12px}
 <span class='badge'>Vault: $encSelName ($encSelId)</span>
 <span class='badge'>Vault file: $encVhdPath</span>
 <span class='badge'>Profile: $encProfile</span>
-<span class='badge'>Schedule: $task</span>
+<span class='badge'>Schedule: $taskEnc</span>
 <span class='badge'>Complex To Easy — Aarif Rashid</span>
 $trendSectionHtml
 <h2>Backup History (last 25 runs)</h2>
@@ -14058,7 +14232,7 @@ if (Test-IsAdministrator) {
     $lblAdmin.Text      = "Running as Administrator"
     $lblAdmin.ForeColor = $clrGreen
 } elseif (Test-UsePrivilegeHelper) {
-    $lblAdmin.Text      = "Least privilege - helper on demand"
+    $lblAdmin.Text      = "Least privilege - helper session (one UAC prompt)"
     $lblAdmin.ForeColor = $clrAccent
 } else {
     $lblAdmin.Text      = "NOT Administrator - restart with Launch_SecureVault.bat"
@@ -16943,7 +17117,7 @@ if (-not $AutoBackup) {
     Restart-RansomwareMonitor
     Update-RansomwareMonitorOptions
 }
-Write-Log "SecureVault Backup Tool started. (Complex To Easy — developed by Aarif Rashid)"
+Write-Log "SecureVault Backup Tool started. (Complex To Easy — developed by Aarif Rashid)"
 Write-Log "Version v$($script:AppVersion) (build $($script:AppBuildDate)) | Privilege separation: $(if (Test-UsePrivilegeHelper) { 'ON (least privilege helper)' } else { 'off' })"
 Write-Log "Workflow: CREATE VAULT → OPEN+BACKUP → LOCK VAULT"
 Write-Log "Locked vault (.vhd file) is invisible to all running processes including ransomware."
@@ -17044,6 +17218,7 @@ if ($AutoBackup) {
         $script:LegacyVaultConfig = $isLegacyConfig
         Update-VaultStoragePaths -Legacy:$isLegacyConfig
         $cfg = Merge-VaultIntoConfig -Config $rootCfg -Entry $selVault
+        $script:ActiveNotificationConfig = $cfg
         Write-Log "AUTO-BACKUP vault: $selVaultName ($selVaultId)  |  Legacy storage: $isLegacyConfig"
 
         $vhdPath    = $cfg.VhdPath
@@ -17392,6 +17567,19 @@ $script:AutoLockTimer.Add_Tick({
     if ($elapsed -ge $mins) { $null = Invoke-VaultAutoLock }
 })
 
+# ADV-11: periodic dead-man's-switch check while the GUI stays open.
+$script:DeadManSwitchTimer = New-Object System.Windows.Forms.Timer
+$script:DeadManSwitchTimer.Interval = 900000
+$script:DeadManSwitchTimer.Add_Tick({
+    try {
+        $dmSettings = Get-NotificationSettings
+        if ($dmSettings -and [bool]$dmSettings.DeadManSwitchEnabled) {
+            $null = Invoke-DeadMansSwitchCheck -ThresholdDays ([int]$dmSettings.DeadManSwitchDays) -Enabled $true -Config $dmSettings
+        }
+    } catch { }
+})
+$script:DeadManSwitchTimer.Start()
+
 # ─── SYSTEM TRAY ─────────────────────────────────────────────────────────────
 $trayMenu = New-Object System.Windows.Forms.ContextMenuStrip
 $trayMenu.BackColor = $clrPanel
@@ -17505,9 +17693,11 @@ $form.Add_Resize({
 # Dispose tray on exit
 $form.Add_FormClosed({
     if ($script:AutoLockTimer) { try { $script:AutoLockTimer.Stop(); $script:AutoLockTimer.Dispose() } catch { } }
+    if ($script:DeadManSwitchTimer) { try { $script:DeadManSwitchTimer.Stop(); $script:DeadManSwitchTimer.Dispose() } catch { } }
     if ($script:trayIcon) { $script:trayIcon.Visible = $false; $script:trayIcon.Dispose() }
     Unregister-UsbWatcher
     Stop-RansomwareMonitor
+    try { Stop-PrivilegeHelperSession -WaitMilliseconds 800 } catch { }
 })
 
 # ─── AUTO-LOCK ON CLOSE ──────────────────────────────────────────────────────
@@ -17570,6 +17760,7 @@ $form.Add_FormClosing({
 
 $form.Add_Shown({ $form.ActiveControl = $null })
 [System.Windows.Forms.Application]::Run($form)
+try { Stop-PrivilegeHelperSession -WaitMilliseconds 500 } catch { }
 
 
 

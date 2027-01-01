@@ -8,14 +8,29 @@
     operations in the allowlist below. A request is read from a JSON file and a
     single JSON response is written back; arbitrary commands or scripts are never
     accepted. Passwords are read from the request and never echoed in responses.
+    With -Persistent the helper stays elevated for one GUI session (single UAC
+    prompt) and processes only req_<SessionId>_<id>.json messages until the parent
+    process exits or a stop sentinel is written.
 .PARAMETER RequestPath
-    Path to the JSON request file written by SecureVaultBackup.ps1.
+    Path to the JSON request file written by SecureVaultBackup.ps1 (one-shot mode).
 .PARAMETER ResponsePath
-    Path where the JSON response object is written.
+    Path where the JSON response object is written (one-shot mode).
+.PARAMETER Persistent
+    Run as a session helper, processing multiple requests without another UAC prompt.
+.PARAMETER SessionId
+    32-hex session id used to isolate persistent request/response files.
+.PARAMETER ParentProcessId
+    GUI process id; the persistent helper exits automatically when that process ends.
+.PARAMETER BaseDir
+    Helper message directory used in persistent mode (defaults to %LOCALAPPDATA%\SecureVaultTool\helper).
 #>
 param(
-    [Parameter(Mandatory = $true)][string]$RequestPath,
-    [Parameter(Mandatory = $true)][string]$ResponsePath
+    [string]$RequestPath = "",
+    [string]$ResponsePath = "",
+    [switch]$Persistent,
+    [string]$SessionId = "",
+    [int]$ParentProcessId = 0,
+    [string]$BaseDir = ""
 )
 
 Set-StrictMode -Version Latest
@@ -88,18 +103,34 @@ function Test-HelperIsAdministrator {
 }
 
 function Write-HelperResponse {
-    param([bool]$Success, $Data = $null, [string]$ErrorText = "")
+    param([bool]$Success, $Data = $null, [string]$ErrorText = "", [string]$Path = "")
+    $target = if (-not [string]::IsNullOrWhiteSpace($Path)) { $Path } else { $ResponsePath }
+    if ([string]::IsNullOrWhiteSpace($target)) { return }
     $payload = [ordered]@{
         Success = [bool]$Success
         Data    = $Data
         Error   = [string]$ErrorText
     }
+    $json = ""
+    $tmp = ""
     try {
         $json = $payload | ConvertTo-Json -Depth 10 -Compress
         $utf8 = New-Object System.Text.UTF8Encoding($false)
-        [System.IO.File]::WriteAllText($ResponsePath, $json, $utf8)
+        # Write atomically so a polling client never reads a partially-written response.
+        $tmp = $target + "." + [guid]::NewGuid().ToString("N") + ".tmp"
+        [System.IO.File]::WriteAllText($tmp, $json, $utf8)
+        if (Test-Path -LiteralPath $target) {
+            Remove-Item -LiteralPath $target -Force -ErrorAction SilentlyContinue
+        }
+        [System.IO.File]::Move($tmp, $target)
     } catch {
-        try { [System.IO.File]::WriteAllText($ResponsePath, '{"Success":false,"Data":null,"Error":"Could not write helper response."}', (New-Object System.Text.UTF8Encoding($false))) } catch { }
+        if ($tmp -and (Test-Path -LiteralPath $tmp)) {
+            try { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } catch { }
+        }
+        try {
+            $fallback = if ([string]::IsNullOrWhiteSpace($json)) { '{"Success":false,"Data":null,"Error":"Could not write helper response."}' } else { $json }
+            [System.IO.File]::WriteAllText($target, $fallback, (New-Object System.Text.UTF8Encoding($false)))
+        } catch { }
     }
 }
 
@@ -134,10 +165,11 @@ function Test-HelperPath {
 }
 
 function Test-HelperMessagePath {
-    param([string]$Path, [string]$Prefix)
+    param([string]$Path, [string]$Prefix, [string]$SessionId = "")
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
     if ($Path -match '["\r\n]') { return $false }
     if ($Prefix -ne "req" -and $Prefix -ne "resp") { return $false }
+    if (-not [string]::IsNullOrWhiteSpace($SessionId) -and $SessionId -notmatch '^[0-9a-fA-F]{32}$') { return $false }
     try {
         $full = [System.IO.Path]::GetFullPath($Path)
         if ([string]::IsNullOrWhiteSpace($full)) { return $false }
@@ -147,6 +179,9 @@ function Test-HelperMessagePath {
         $parentDir = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($dir))
         if ($leafDir -ine "helper" -or $parentDir -ine "SecureVaultTool") { return $false }
         $leaf = [System.IO.Path]::GetFileName($full)
+        if (-not [string]::IsNullOrWhiteSpace($SessionId)) {
+            return ($leaf -match ("^" + $Prefix + "_" + $SessionId + "_[0-9a-fA-F]{32}\.json$"))
+        }
         return ($leaf -match ("^" + $Prefix + "_[0-9a-fA-F]{32}\.json$"))
     } catch {
         return $false
@@ -1004,52 +1039,112 @@ function Invoke-HelperOperation {
     }
 }
 
+function Invoke-HelperValidatedRequest {
+    param([string]$RequestPath, [string]$ResponsePath)
+    try {
+        if (-not (Test-Path -LiteralPath $RequestPath -PathType Leaf)) {
+            Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText "Request file was not found."
+            return
+        }
+        $fileInfo = Get-Item -LiteralPath $RequestPath -Force
+        if ($fileInfo.Length -gt 65536) {
+            Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText "Request file is too large."
+            return
+        }
+        $request = [System.IO.File]::ReadAllText($RequestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
+        $operation = [string](Get-HelperProp $request "Operation" "")
+        $arguments = Get-HelperProp $request "Arguments" $null
+        $format = [string](Get-HelperProp $request "Format" "")
+        if ($format -ne "SecureVaultHelper/1") {
+            Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText "Unsupported helper request format."
+            return
+        }
+        if ([string]::IsNullOrWhiteSpace($operation) -or ($script:HelperOperations -notcontains $operation)) {
+            Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText "Operation is not allowed: $operation"
+            return
+        }
+        $result = Invoke-HelperOperation -Operation $operation -Arguments $arguments
+        Write-HelperResponse -Path $ResponsePath -Success ([bool]$result.Success) -Data $result.Data -ErrorText ([string]$result.Error)
+    } catch {
+        Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText ("Helper error: " + $_.Exception.Message)
+    }
+}
+
+if ($Persistent) {
+    if ($SessionId -notmatch '^[0-9a-fA-F]{32}$') { exit 1 }
+    if (-not [string]::IsNullOrWhiteSpace($BaseDir)) {
+        try { $baseDir = [System.IO.Path]::GetFullPath($BaseDir).TrimEnd('\') } catch { exit 1 }
+    } else {
+        $baseDir = Join-Path $env:LOCALAPPDATA "SecureVaultTool\helper"
+    }
+    if ([string]::IsNullOrWhiteSpace($baseDir)) { exit 1 }
+    $baseLeaf = [System.IO.Path]::GetFileName($baseDir)
+    $baseParent = [System.IO.Path]::GetFileName([System.IO.Path]::GetDirectoryName($baseDir))
+    if ($baseLeaf -ine "helper" -or $baseParent -ine "SecureVaultTool") { exit 1 }
+    if (-not (Test-Path -LiteralPath $baseDir -PathType Container)) { exit 1 }
+    $stopPath = Join-Path $baseDir ("stop_" + $SessionId + ".flag")
+    $sessionPrefix = "req_" + $SessionId + "_"
+    try {
+        while ($true) {
+            if ($ParentProcessId -gt 0) {
+                $parentProc = Get-Process -Id $ParentProcessId -ErrorAction SilentlyContinue
+                if ($null -eq $parentProc) { break }
+            }
+            if (Test-Path -LiteralPath $stopPath) { break }
+            $requests = @(Get-ChildItem -LiteralPath $baseDir -Filter ($sessionPrefix + "*.json") -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTime)
+            if ($requests.Count -eq 0) {
+                Start-Sleep -Milliseconds 75
+                continue
+            }
+            foreach ($rf in $requests) {
+                if (Test-Path -LiteralPath $stopPath) { break }
+                $leaf = [System.IO.Path]::GetFileName($rf.FullName)
+                $m = [regex]::Match($leaf, '^req_([0-9a-fA-F]{32})_([0-9a-fA-F]{32})\.json$')
+                if (-not $m.Success -or $m.Groups[1].Value -ine $SessionId) { continue }
+                $reqId = $m.Groups[2].Value
+                $respPath = Join-Path $baseDir ("resp_" + $SessionId + "_" + $reqId + ".json")
+                if (-not (Test-HelperMessagePath -Path $rf.FullName -Prefix "req" -SessionId $SessionId) -or
+                    -not (Test-HelperMessagePath -Path $respPath -Prefix "resp" -SessionId $SessionId)) {
+                    continue
+                }
+                Invoke-HelperValidatedRequest -RequestPath $rf.FullName -ResponsePath $respPath
+                Remove-Item -LiteralPath $rf.FullName -Force -ErrorAction SilentlyContinue
+            }
+        }
+    } finally {
+        try { Remove-Item -LiteralPath $stopPath -Force -ErrorAction SilentlyContinue } catch { }
+        try {
+            Get-ChildItem -LiteralPath $baseDir -Filter ("req_" + $SessionId + "_*") -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+            Get-ChildItem -LiteralPath $baseDir -Filter ("resp_" + $SessionId + "_*") -File -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
+        } catch { }
+    }
+    exit 0
+}
+
 try {
     $requestPathOk = Test-HelperMessagePath -Path $RequestPath -Prefix "req"
     $responsePathOk = Test-HelperMessagePath -Path $ResponsePath -Prefix "resp"
     if (-not $requestPathOk -or -not $responsePathOk) {
         if ($responsePathOk) {
-            Write-HelperResponse -Success $false -ErrorText "Invalid or unsafe request/response path."
+            Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText "Invalid or unsafe request/response path."
         }
         exit 1
     }
     $reqFull = [System.IO.Path]::GetFullPath($RequestPath)
     $respFull = [System.IO.Path]::GetFullPath($ResponsePath)
     if ([System.IO.Path]::GetDirectoryName($reqFull) -ine [System.IO.Path]::GetDirectoryName($respFull)) {
-        Write-HelperResponse -Success $false -ErrorText "Request and response files must be in the same helper folder."
+        Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText "Request and response files must be in the same helper folder."
         exit 1
     }
     $reqId = [System.IO.Path]::GetFileName($reqFull).Substring(4, 32)
     $respId = [System.IO.Path]::GetFileName($respFull).Substring(5, 32)
     if ($reqId -ine $respId) {
-        Write-HelperResponse -Success $false -ErrorText "Request and response file ids do not match."
+        Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText "Request and response file ids do not match."
         exit 1
     }
-    if (-not (Test-Path -LiteralPath $RequestPath -PathType Leaf)) {
-        Write-HelperResponse -Success $false -ErrorText "Request file was not found."
-        exit 0
-    }
-    $fileInfo = Get-Item -LiteralPath $RequestPath -Force
-    if ($fileInfo.Length -gt 65536) {
-        Write-HelperResponse -Success $false -ErrorText "Request file is too large."
-        exit 0
-    }
-    $request = [System.IO.File]::ReadAllText($RequestPath, [System.Text.Encoding]::UTF8) | ConvertFrom-Json
-    $operation = [string](Get-HelperProp $request "Operation" "")
-    $arguments = Get-HelperProp $request "Arguments" $null
-    $format = [string](Get-HelperProp $request "Format" "")
-    if ($format -ne "SecureVaultHelper/1") {
-        Write-HelperResponse -Success $false -ErrorText "Unsupported helper request format."
-        exit 0
-    }
-    if ([string]::IsNullOrWhiteSpace($operation) -or ($script:HelperOperations -notcontains $operation)) {
-        Write-HelperResponse -Success $false -ErrorText "Operation is not allowed: $operation"
-        exit 0
-    }
-    $result = Invoke-HelperOperation -Operation $operation -Arguments $arguments
-    Write-HelperResponse -Success ([bool]$result.Success) -Data $result.Data -ErrorText ([string]$result.Error)
+    Invoke-HelperValidatedRequest -RequestPath $RequestPath -ResponsePath $ResponsePath
     exit 0
 } catch {
-    Write-HelperResponse -Success $false -ErrorText ("Helper error: " + $_.Exception.Message)
+    Write-HelperResponse -Path $ResponsePath -Success $false -ErrorText ("Helper error: " + $_.Exception.Message)
     exit 0
 }

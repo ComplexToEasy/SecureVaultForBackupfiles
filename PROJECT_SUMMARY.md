@@ -3,7 +3,7 @@
 **Brand:** Complex To Easy  
 **Developer:** Aarif Rashid
 
-_Last updated: 2027-01-01 (advanced scheduling and retention: GFS snapshots, missed-backup catch-up, AC/network conditions, bandwidth throttling, schedule warnings; signed installer and update flow, least-privilege GUI with narrow privileged helper, offline Resize Vault feature, documentation sync for all completed ADV enhancements)_
+_Last updated: 2027-01-01 (advanced scheduling and retention: GFS snapshots, missed-backup catch-up, AC/network conditions, bandwidth throttling, schedule warnings; signed installer and update flow, least-privilege GUI with narrow privileged helper reused as one elevated session per GUI run, offline Resize Vault feature, documentation sync for all completed ADV enhancements; new-folder ransomware false-positive fix, least-privilege Robocopy /COPY:DAT mirroring and single-UAC helper session)_
 
 ## What it is
 
@@ -37,9 +37,10 @@ D:\Projects\SecureVaultForBackupfiles\
 
 - **Requirements:** Windows 10/11, PowerShell 5.1+, Robocopy, BitLocker (Pro/Enterprise
   for encryption; Home still works without encryption). The GUI runs with least
-  privilege by default and a narrow helper requests UAC elevation only for
-  privileged disk/BitLocker/VSS/CFA/WORM/schedule operations; an Administrator account
-  is still required for those operations and for `--elevated`/AutoBackup runs.
+  privilege by default; the first privileged disk/BitLocker/VSS/CFA/WORM/schedule
+  operation prompts for UAC once and reuses that elevated helper session for the rest
+  of the GUI run. An Administrator account is still required for those operations and
+  for `--elevated`/AutoBackup runs.
 - **Encoding:** UTF-8 with BOM; uses real Unicode (em-dashes, box drawing, arrows) in the UI.
 - **Entry point:** GUI by default; supports `-AutoBackup` switch for silent runs via
   Task Scheduler.
@@ -129,7 +130,8 @@ D:\Projects\SecureVaultForBackupfiles\
 14. **Signed installer, updates & privilege separation (ADV-09)** - `Launch_SecureVault.bat`
     and installed shortcuts start the GUI with `-PrivilegeSeparation`, routing privileged
     disk, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations through the
-    allowlisted `SecureVault.Helper.ps1` helper (UAC on demand). `Build-Installer.ps1`
+    allowlisted `SecureVault.Helper.ps1` helper (one elevated persistent helper session
+    per GUI run, so only the first privileged operation prompts for UAC). `Build-Installer.ps1`
     packages a self-extracting setup EXE with shortcuts, uninstall registry entry and
     SHA-256 sidecar; `Install-SecureVault.ps1`/`Uninstall_SecureVault.ps1` handle
     per-user/all-users install and clean removal. The header version label and About
@@ -299,11 +301,37 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
 - Pre-open source checks: GUI OPEN+BACKUP and AutoBackup run `Test-CanaryFiles` and
   `Test-SourceChangeAnomaly` before mounting/unlocking the vault. The source baseline
   stores file size and LastWriteTimeUtc for non-excluded files and ignores files excluded
-  by current global/per-source rules; an alert fires at >=40% changed with at least 5
-  changed files. GUI shows a Yes/No warning (Yes aborts; vault stays closed); AutoBackup
-  aborts with exit code 4 without mounting (and alerts via log/event/webhook). The
-  baseline is refreshed after each successful backup, and brand-new sources no longer
-  trigger a missing-canary false alarm.
+  by current global/per-source rules; an alert fires at >=40% of previously backed-up
+  files modified or deleted with at least 5 changed files. New files and newly added
+  source folders are normal additions and are excluded from the changed count, and a
+  source root removed from the configuration is ignored rather than counted as deleted.
+  GUI shows a Yes/No warning (Yes aborts; vault stays closed); AutoBackup aborts with exit
+  code 4 without mounting (and alerts via log/event/webhook). The baseline is refreshed
+  after each successful backup, and brand-new sources no longer trigger a missing-canary
+  false alarm.
+- New-folder false-positive fix (2027-01-01): adding folders/files to an existing vault
+  no longer triggers a ransomware Source Change Alert or post-backup anomaly warning.
+  `Test-SourceChangeAnomaly` and `Test-BackupAnomaly` now report changes only for
+  previously baselined files (modifications/deletions, including rename detection), while
+  additions are logged separately; genuine in-place encryption or mass deletion/rename
+  still raises the alert. Robocopy mirroring now uses `/COPY:DAT` instead of `/COPYALL`,
+  which requires the Manage Auditing privilege and failed with exit 16 (copying zero
+  files) when the GUI ran with least privilege; Robocopy exit codes >=8 are logged as
+  warnings. Regression harness covers the full pre-open check + backup copy flow with a
+  newly added source folder.
+- Single-UAC helper session fix (2027-01-01): opening/closing a vault and other
+  privileged actions no longer spawn a new elevated helper per call (which caused
+  repeated Windows UAC prompts). A least-privilege GUI now launches one elevated
+  `SecureVault.Helper.ps1` with `-Persistent`, `-SessionId <32hex>`,
+  `-ParentProcessId <pid>` and `-BaseDir <helper-dir>` on the first privileged
+  operation, reuses it for every later operation, and stops it with a stop sentinel on form close (and the helper exits
+  automatically if the parent GUI process dies). Session messages use
+  `req_<session>_<id>.json` / `resp_<session>_<id>.json` with strict path/id validation,
+  the unchanged 18-operation allowlist, and atomic response writes; the classic one-shot
+  `req_<32hex>.json` / `resp_<32hex>.json` protocol remains for an already-elevated GUI
+  and backward compatibility. UAC cancellation, helper death/restart, operation failure
+  without restart, stale message cleanup and invalid `-BaseDir` rejection are covered by
+  a dedicated 56/56 regression harness in PowerShell 5.1 and pwsh.
 - Restore Experience 2.0 (ADV-01): `Show-RestoreDialog` now supports file/folder search
   with match count, preview of common text/image types (with metadata and manifest hash),
   Compare Points tab (`Added`/`Removed`/`Changed`/`Unchanged`), conflicts
@@ -496,7 +524,7 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   disabled/failed/missed detection, flags, tray tooltip/menu/quick actions, HTML
   encoding, layout/card border and refresh/event wiring.
 - Signed Installer, Updates & Privilege Separation (ADV-09): version `2.0.0`
-  (build date 2026-12-30, publisher Complex To Easy, developer Aarif Rashid) is shown
+  (build date 2027-01-01, publisher Complex To Easy, developer Aarif Rashid) is shown
   in the window title, header version label, startup log and **About SecureVault
   Backup** dialog (`Show-AboutDialog`) with release notes, privilege mode and helper
   status. `Get-ReleaseNotes`/`Get-ReleaseNotesText` describe the 2.0.0 features;
@@ -515,16 +543,22 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   file after confirmation. `Launch_SecureVault.bat` and installed shortcuts run the GUI
   with `-PrivilegeSeparation` (or `SECUREVAULT_PRIVILEGE_SEPARATION=1`); privileged
   disk/BitLocker/VSS/read-only/WORM/CFA/schedule operations are sent through
-  `Invoke-PrivilegedHelper` to `SecureVault.Helper.ps1`, which elevates via UAC on demand
-  and accepts only 18 allowlisted operations (`Ping`, `Diskpart`, `ReadOnly`,
+  `Invoke-PrivilegedHelper` to `SecureVault.Helper.ps1`. The non-elevated GUI starts the
+  helper once via UAC in persistent session mode and `Start-PrivilegeHelperSession`/
+  `Wait-PrivilegeHelperSessionResponse`/`Stop-PrivilegeHelperSession` reuse that one
+  elevated process for every later call; it exits on a stop sentinel, parent-process exit
+  or GUI close. Already-elevated runs keep the classic one-shot helper process (no UAC).
+  The helper accepts only 18 allowlisted operations (`Ping`, `Diskpart`, `ReadOnly`,
   `BitLockerStatus`, `BitLockerEnable`, `BitLockerUnlock`, `BitLockerLock`,
   `BitLockerRecoveryKey`, `BitLockerChangePassword`, `BitLockerSmartcardAdd`,
   `BitLockerSmartcardRemove`, `ShadowCopy`, `CfaEnable`, `CfaAllowAttrib`, `WormSet`,
   `ScheduleRegister`, `ScheduleUnregister`, `ScheduleStart`). Protocol validation covers
-  64 KB limits, strict `req_/resp_<32hex>.json` paths under the helper folder, matching
-  message ids, drive-letter/path/diskpart-script/schedule field validation, refusal of
-  arbitrary commands and non-echoing of passwords. Smartcard removal/list and health
-  BitLocker queries use the helper when separation is active. `Build-Installer.ps1`
+  64 KB limits, strict one-shot `req_/resp_<32hex>.json` and session
+  `req_/resp_<session32hex>_<32hex>.json` paths under the helper folder, matching message
+  ids, drive-letter/path/diskpart-script/schedule field validation, refusal of arbitrary
+  commands and non-echoing of passwords. Responses are written atomically. Smartcard
+  removal/list and health BitLocker queries use the helper when separation is active.
+  `Build-Installer.ps1`
   builds `SecureVaultBackup-Setup-<version>.exe` + `.sha256.txt` from the app, helper,
   launcher, installer/uninstaller scripts, docs and compiled `InstallerStub.cs`
   bootstrapper (supports `-PfxPath`/`-PfxPassword`/`-CertificateThumbprint`/
@@ -537,7 +571,11 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   key/invalid fields/URL safety, update check/download stubs with size/hash/Authenticode
   (Valid/NotSigned/null)/thumbprint/version gating, helper bridge/protocol/allowlist/path
   validation/diskpart/read-only/WORM/schedule/password non-echo, wrapper request-response
-  mapping, installer/build static wiring and parse checks), plus unsigned
+  mapping, installer/build static wiring and parse checks), plus single-UAC persistent
+  helper session harness 56/56 in PowerShell 5.1 and pwsh (one launcher invocation across
+  repeated operations, one-shot backward compatibility, session path/operation/id
+  validation, stop sentinel/parent-exit cleanup, UAC cancel, helper crash recovery and
+  admin one-shot path), plus unsigned
   `Build-Installer.ps1 -SkipSign` build and silent per-user install/uninstall smoke test
   in a temporary directory with no leftovers and signed `latest.json` generation. Live
   signed-build validation still requires a real code-signing certificate/PFX and a
