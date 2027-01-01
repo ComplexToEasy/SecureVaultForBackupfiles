@@ -83,6 +83,7 @@ $script:ReleaseNotes = @(
         Version = "2.0.0"
         Date    = "2026-12-30"
         Highlights = @(
+            "ADV-10: Advanced Scheduling & Retention with Grandfather-Father-Son snapshot retention, missed-backup detection and catch-up, AC-power/network task conditions, bandwidth throttling, and schedule conflict/overlap warnings.",
             "Vault resize: offline Resize Vault... dialog with quick 5/6/8/10/12/15/20 GB preset buttons that fill the editable MB size box, grows an existing fixed-size VHD, unlocks BitLocker, extends the partition, re-locks and restores protection with audit logging.",
             "ADV-09: Signed installer and signed update check/download flow with RSA-signed manifests, SHA-256 and Authenticode verification.",
             "ADV-09: Least-privilege GUI with narrow allowlisted privileged helper for diskpart, BitLocker, VSS, read-only, WORM, CFA and Task Scheduler operations.",
@@ -159,6 +160,42 @@ $script:txtPreScript     = $null
 $script:txtPostScript    = $null
 $script:txtWebhook       = $null
 $script:txtVhdPath       = $null
+
+# ADV-10: advanced scheduling and retention controls
+$script:chkGfs            = $null
+$script:numGfsDaily       = $null
+$script:numGfsWeekly      = $null
+$script:numGfsMonthly     = $null
+$script:numGfsYearly      = $null
+$script:chkCatchUp        = $null
+$script:chkACPower        = $null
+$script:chkRequireNetwork = $null
+$script:chkBandwidth      = $null
+$script:numBandwidth      = $null
+$script:lblSchedWarnings  = $null
+
+# ADV-11: notifications, dead-man's-switch and reporting controls
+$script:cmbAlertSeverity     = $null
+$script:chkQuietHours        = $null
+$script:txtQuietStart        = $null
+$script:txtQuietEnd          = $null
+$script:chkEmailAlerts       = $null
+$script:txtSmtpServer        = $null
+$script:numSmtpPort          = $null
+$script:txtEmailFrom         = $null
+$script:txtEmailTo           = $null
+$script:txtSmtpPassword      = $null
+$script:txtSmtpUser          = $null
+$script:chkSmtpSsl           = $null
+$script:chkDeadMan           = $null
+$script:numDeadManDays       = $null
+$script:btnNotifyTemplates   = $null
+$script:btnEmailTest         = $null
+$script:chkReportTrend       = $null
+$script:cmbReportFormat      = $null
+$script:lblNotifyInfo        = $null
+$script:NotificationTemplates = @{}
+$script:ActiveNotificationConfig = $null
 
 # ─── IMMUTABLE OFFSITE COPIES (ADV-06) ───────────────────────────────────────
 $script:pnlOffsite             = $null
@@ -1774,6 +1811,681 @@ function Enable-VaultBitLocker {
 #
 $script:BackupInProgress = $false
 # ─────────────────────────────────────────────────────────────────────────────
+# ADV-10: GFS retention and bandwidth throttling helpers
+function Get-VersionSnapshotTimestamp {
+    param([string]$Name)
+    if ([string]::IsNullOrWhiteSpace($Name)) { return $null }
+    $m = [regex]::Match($Name, '^v(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})(\d{2})$')
+    if (-not $m.Success) { return $null }
+    try {
+        return [datetime]::new(
+            [int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value,
+            [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, [int]$m.Groups[6].Value,
+            [System.DateTimeKind]::Local)
+    } catch { return $null }
+}
+
+function Get-VersionSnapshotRetention {
+    param(
+        [string[]]$SnapshotNames = @(),
+        [int]$KeepCount = 5,
+        [bool]$GfsEnabled = $false,
+        [int]$DailyCount = 7,
+        [int]$WeeklyCount = 4,
+        [int]$MonthlyCount = 12,
+        [int]$YearlyCount = 3
+    )
+    if ($KeepCount -lt 1) { $KeepCount = 1 }
+    if ($KeepCount -gt 20) { $KeepCount = 20 }
+    if ($DailyCount -lt 0) { $DailyCount = 0 }
+    if ($WeeklyCount -lt 0) { $WeeklyCount = 0 }
+    if ($MonthlyCount -lt 0) { $MonthlyCount = 0 }
+    if ($YearlyCount -lt 0) { $YearlyCount = 0 }
+
+    $recognized = New-Object System.Collections.Generic.List[object]
+    $unknown = New-Object System.Collections.Generic.List[string]
+    $seen = @{}
+    foreach ($raw in @($SnapshotNames)) {
+        $name = [string]$raw
+        if ([string]::IsNullOrWhiteSpace($name)) { continue }
+        if ($seen.ContainsKey($name)) { continue }
+        $seen[$name] = $true
+        $ts = Get-VersionSnapshotTimestamp -Name $name
+        if ($null -eq $ts) { $unknown.Add($name) | Out-Null; continue }
+        $recognized.Add([PSCustomObject]@{ Name = $name; Timestamp = $ts }) | Out-Null
+    }
+    $sorted = @($recognized.ToArray() | Sort-Object -Property @{ Expression = { $_.Timestamp }; Descending = $true }, @{ Expression = { $_.Name }; Descending = $true })
+
+    $reasons = @{}
+    foreach ($k in @($seen.Keys)) { $reasons[$k] = New-Object System.Collections.Generic.List[string] }
+    $addReason = {
+        param([string]$Name, [string]$Reason)
+        if (-not $reasons.ContainsKey($Name)) { $reasons[$Name] = New-Object System.Collections.Generic.List[string] }
+        if (-not $reasons[$Name].Contains($Reason)) { $reasons[$Name].Add($Reason) | Out-Null }
+    }
+
+    for ($i = 0; $i -lt $sorted.Count -and $i -lt $KeepCount; $i++) {
+        & $addReason $sorted[$i].Name 'KeepLast'
+    }
+
+    if ($GfsEnabled) {
+        $bucketDefs = @(
+            @{ Count = $DailyCount;   Reason = 'Daily';   Selector = { param($d) $d.ToString('yyyy-MM-dd') } },
+            @{ Count = $WeeklyCount;  Reason = 'Weekly';  Selector = { param($d)
+                    $dow = [int]$d.DayOfWeek
+                    $offset = if ($dow -eq 0) { 6 } else { $dow - 1 }
+                    return $d.Date.AddDays(-$offset).ToString('yyyy-MM-dd') } },
+            @{ Count = $MonthlyCount; Reason = 'Monthly'; Selector = { param($d) $d.ToString('yyyy-MM') } },
+            @{ Count = $YearlyCount;  Reason = 'Yearly';  Selector = { param($d) $d.ToString('yyyy') } }
+        )
+        foreach ($def in $bucketDefs) {
+            if ([int]$def.Count -le 0 -or $sorted.Count -eq 0) { continue }
+            $picked = @{}
+            $bucketCount = 0
+            foreach ($item in $sorted) {
+                $key = & $def.Selector $item.Timestamp
+                if ($picked.ContainsKey($key)) { continue }
+                $picked[$key] = $true
+                & $addReason $item.Name $def.Reason
+                $bucketCount++
+                if ($bucketCount -ge [int]$def.Count) { break }
+            }
+        }
+    }
+
+    $keepNames = New-Object System.Collections.Generic.List[string]
+    $deleteNames = New-Object System.Collections.Generic.List[string]
+    $reasonMap = @{}
+    foreach ($item in $sorted) {
+        $r = @($reasons[$item.Name].ToArray())
+        if ($r.Count -gt 0) {
+            $keepNames.Add($item.Name) | Out-Null
+            $reasonMap[$item.Name] = @($r)
+        } else {
+            $deleteNames.Add($item.Name) | Out-Null
+        }
+    }
+    foreach ($u in @($unknown.ToArray())) {
+        $keepNames.Add($u) | Out-Null
+        $reasonMap[$u] = @('Unrecognized')
+    }
+    $keepArr = @($keepNames.ToArray() | Sort-Object)
+    $deleteArr = @($deleteNames.ToArray() | Sort-Object)
+    $summary = if ($GfsEnabled) {
+        "GFS Daily=$DailyCount Weekly=$WeeklyCount Monthly=$MonthlyCount Yearly=$YearlyCount + last $KeepCount"
+    } else { "Last $KeepCount copies" }
+    return [PSCustomObject]@{
+        Keep          = @($keepArr)
+        Delete        = @($deleteArr)
+        KeepReasons   = $reasonMap
+        Unknown       = @($unknown.ToArray())
+        GfsEnabled    = [bool]$GfsEnabled
+        Summary       = $summary
+        SnapshotCount = $sorted.Count
+    }
+}
+
+function Get-GfsRetentionSummary {
+    param(
+        [bool]$GfsEnabled = $false,
+        [int]$KeepCount = 5,
+        [int]$DailyCount = 7,
+        [int]$WeeklyCount = 4,
+        [int]$MonthlyCount = 12,
+        [int]$YearlyCount = 3
+    )
+    if (-not $GfsEnabled) { return "Keep last $KeepCount version snapshot(s)" }
+    return "Keep last $KeepCount + GFS daily $DailyCount / weekly $WeeklyCount / monthly $MonthlyCount / yearly $YearlyCount"
+}
+
+function Get-RobocopyIpgMilliseconds {
+    param([int]$LimitKBps = 0)
+    if ($LimitKBps -le 0) { return 0 }
+    $bytesPerSec = [double]$LimitKBps * 1024.0
+    if ($bytesPerSec -le 0) { return 0 }
+    # Robocopy /IPG is an inter-packet gap in milliseconds. A 64 KB packet is
+    # assumed so the derived gap approximates the requested KB/s ceiling.
+    $ms = [int][Math]::Ceiling((65536.0 / $bytesPerSec) * 1000.0)
+    if ($ms -lt 1) { $ms = 1 }
+    if ($ms -gt 60000) { $ms = 60000 }
+    return $ms
+}
+
+function Copy-StreamWithThrottle {
+    param(
+        [Parameter(Mandatory = $true)][System.IO.Stream]$Source,
+        [Parameter(Mandatory = $true)][System.IO.Stream]$Destination,
+        [int]$LimitKBps = 0,
+        [int]$BufferSize = 65536
+    )
+    if ($BufferSize -lt 1024) { $BufferSize = 1024 }
+    if ($LimitKBps -le 0) {
+        $Source.CopyTo($Destination, $BufferSize)
+        return
+    }
+    $buffer = New-Object byte[] $BufferSize
+    $bytesPerSec = [double]$LimitKBps * 1024.0
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    $total = [int64]0
+    while (($read = $Source.Read($buffer, 0, $buffer.Length)) -gt 0) {
+        $Destination.Write($buffer, 0, $read)
+        $total += $read
+        $expectedMs = ([double]$total / $bytesPerSec) * 1000.0
+        $waitMs = [int][Math]::Ceiling($expectedMs - $sw.Elapsed.TotalMilliseconds)
+        if ($waitMs -gt 0) {
+            if ($waitMs -gt 60000) { $waitMs = 60000 }
+            Start-Sleep -Milliseconds $waitMs
+        }
+    }
+}
+
+function Copy-FileWithThrottle {
+    param(
+        [Parameter(Mandatory = $true)][string]$SourcePath,
+        [Parameter(Mandatory = $true)][string]$DestinationPath,
+        [int]$LimitKBps = 0
+    )
+    if ($LimitKBps -le 0) {
+        Copy-Item -LiteralPath $SourcePath -Destination $DestinationPath -Force -ErrorAction Stop
+        return
+    }
+    $destDir = Split-Path -Parent $DestinationPath
+    if ($destDir -and -not (Test-Path -LiteralPath $destDir)) {
+        New-Item -ItemType Directory -Path $destDir -Force | Out-Null
+    }
+    $srcAttrs = $null
+    $srcLastWriteUtc = $null
+    $srcCreationUtc = $null
+    try { $srcAttrs = [System.IO.File]::GetAttributes($SourcePath) } catch { $srcAttrs = $null }
+    try {
+        $srcInfo = Get-Item -LiteralPath $SourcePath -Force -ErrorAction Stop
+        $srcLastWriteUtc = $srcInfo.LastWriteTimeUtc
+        $srcCreationUtc = $srcInfo.CreationTimeUtc
+    } catch { }
+    if (Test-Path -LiteralPath $DestinationPath -PathType Leaf) {
+        try {
+            $dstAttrs = [System.IO.File]::GetAttributes($DestinationPath)
+            if (($dstAttrs -band [System.IO.FileAttributes]::ReadOnly) -ne 0) {
+                [System.IO.File]::SetAttributes($DestinationPath, ($dstAttrs -band (-bnot [System.IO.FileAttributes]::ReadOnly)))
+            }
+        } catch { }
+    }
+    $src = $null; $dst = $null
+    try {
+        $src = [System.IO.File]::Open($SourcePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
+        $dst = [System.IO.File]::Open($DestinationPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+        Copy-StreamWithThrottle -Source $src -Destination $dst -LimitKBps $LimitKBps
+    } finally {
+        if ($dst) { $dst.Dispose() }
+        if ($src) { $src.Dispose() }
+    }
+    # Match Copy-Item metadata behavior (notably read-only vault copies and timestamps).
+    if ($null -ne $srcLastWriteUtc) {
+        try { [System.IO.File]::SetLastWriteTimeUtc($DestinationPath, [datetime]$srcLastWriteUtc) } catch { }
+    }
+    if ($null -ne $srcCreationUtc) {
+        try { [System.IO.File]::SetCreationTimeUtc($DestinationPath, [datetime]$srcCreationUtc) } catch { }
+    }
+    if ($null -ne $srcAttrs) {
+        try { [System.IO.File]::SetAttributes($DestinationPath, $srcAttrs) } catch { }
+    }
+}
+
+function Get-BandwidthLimitFromConfig {
+    param($Config)
+    if ($null -eq $Config) { return 0 }
+    $val = 0
+    if ($Config -is [System.Collections.IDictionary]) {
+        if ($Config.Contains('BandwidthLimitKBps') -and $null -ne $Config['BandwidthLimitKBps']) { $val = [int]$Config['BandwidthLimitKBps'] }
+    } elseif (($Config.PSObject.Properties.Match('BandwidthLimitKBps')).Count -gt 0) {
+        $val = [int]$Config.BandwidthLimitKBps
+    }
+    if ($val -lt 0) { $val = 0 }
+    if ($val -gt 1048576) { $val = 1048576 }
+    return $val
+}
+
+function Get-BandwidthLimitFromUI {
+    if ($script:chkBandwidth -and $script:chkBandwidth.Checked -and $script:numBandwidth) {
+        return [Math]::Min([Math]::Max([int]$script:numBandwidth.Value, 0), 1048576)
+    }
+    return 0
+}
+
+function Update-AdvancedScheduleOptionsUI {
+    $gfsOn = [bool]($script:chkGfs -and $script:chkGfs.Checked)
+    foreach ($n in @($script:numGfsDaily, $script:numGfsWeekly, $script:numGfsMonthly, $script:numGfsYearly)) {
+        if ($null -ne $n) { $n.Enabled = $gfsOn }
+    }
+    if ($script:numBandwidth) {
+        $script:numBandwidth.Enabled = [bool]($script:chkBandwidth -and $script:chkBandwidth.Checked)
+    }
+}
+
+function Update-NotifyPanelState {
+    $quietOn = [bool]($script:chkQuietHours -and $script:chkQuietHours.Checked)
+    if ($script:txtQuietStart) { $script:txtQuietStart.Enabled = $quietOn }
+    if ($script:txtQuietEnd) { $script:txtQuietEnd.Enabled = $quietOn }
+    $emailOn = [bool]($script:chkEmailAlerts -and $script:chkEmailAlerts.Checked)
+    foreach ($c in @($script:txtSmtpServer, $script:numSmtpPort, $script:txtEmailFrom, $script:txtEmailTo, $script:txtSmtpPassword, $script:txtSmtpUser, $script:chkSmtpSsl)) {
+        if ($null -ne $c) { $c.Enabled = $emailOn }
+    }
+    if ($script:numDeadManDays) {
+        $script:numDeadManDays.Enabled = [bool]($script:chkDeadMan -and $script:chkDeadMan.Checked)
+    }
+}
+
+function Test-RuntimeBackupConditions {
+    param(
+        [bool]$RequireACPower = $false,
+        [bool]$RequireNetwork = $false
+    )
+    $result = [PSCustomObject]@{ Met = $true; Reason = ""; OnBattery = $false; NetworkAvailable = $true }
+    if ($RequireACPower) {
+        $onBattery = $false
+        $checked = $false
+        try {
+            $ps = [System.Windows.Forms.SystemInformation]::PowerStatus
+            if ($null -ne $ps) {
+                $checked = $true
+                if ($ps.PowerLineStatus -eq [System.Windows.Forms.PowerLineStatus]::Offline) { $onBattery = $true }
+            }
+        } catch { }
+        if (-not $checked) {
+            try {
+                $batteries = @(Get-CimInstance -ClassName Win32_Battery -ErrorAction SilentlyContinue)
+                if ($batteries.Count -gt 0) {
+                    $acOnline = $false
+                    foreach ($b in $batteries) {
+                        if ([int]$b.BatteryStatus -eq 2) { $acOnline = $true; break }
+                    }
+                    if (-not $acOnline) { $onBattery = $true }
+                }
+            } catch { }
+        }
+        if ($onBattery) {
+            $result.OnBattery = $true
+            $result.Met = $false
+            $result.Reason = "on battery power (AC power required)"
+        }
+    }
+    if ($RequireNetwork) {
+        $networkUp = $true
+        try { $networkUp = [bool][System.Net.NetworkInformation.NetworkInterface]::GetIsNetworkAvailable() } catch { $networkUp = $true }
+        $result.NetworkAvailable = $networkUp
+        if (-not $networkUp) {
+            $result.Met = $false
+            if ($result.Reason) { $result.Reason += "; no network connection available" }
+            else { $result.Reason = "no network connection available" }
+        }
+    }
+    return $result
+}
+
+# ADV-10: schedule conflict, overlap and missed-run helpers
+function Get-ScheduleOverlapWarnings {
+    param(
+        $Schedules = @(),
+        [datetime]$ReferenceTime = (Get-Date),
+        [int]$HorizonDays = 14,
+        [int]$OverlapWindowMinutes = 30
+    )
+    $items = New-Object System.Collections.Generic.List[object]
+    foreach ($s in @($Schedules)) {
+        if ($null -eq $s) { continue }
+        $state = [string](Get-HealthProperty $s 'State' 'Ready')
+        if ($state -ieq 'Disabled') { continue }
+        $days = 1
+        $rawDays = Get-HealthProperty $s 'IntervalDays' 1
+        if ("$rawDays" -match '^\d+$' -and [int]$rawDays -ge 1) { $days = [int]$rawDays }
+        $timeText = [string](Get-HealthProperty $s 'RunTime' '')
+        $time = [TimeSpan]::Zero
+        if (-not [TimeSpan]::TryParse($timeText, [ref]$time)) {
+            $parsed = [datetime]::MinValue
+            if (-not [datetime]::TryParse($timeText, [ref]$parsed)) { continue }
+            $time = $parsed.TimeOfDay
+        }
+        $items.Add([PSCustomObject]@{
+            Name         = [string](Get-HealthProperty $s 'TaskName' 'Scheduled task')
+            Profile      = [string](Get-HealthProperty $s 'Profile' 'Default')
+            VaultId      = [string](Get-HealthProperty $s 'VaultId' 'primary')
+            Days         = $days
+            Time         = $time
+            IntervalDays = $days
+            NextRunTime  = (Get-HealthProperty $s 'NextRunTime' $null)
+            StartDate    = (Get-HealthProperty $s 'StartDate' $null)
+        }) | Out-Null
+    }
+    $warnings = New-Object System.Collections.Generic.List[string]
+    $occurrences = New-Object System.Collections.Generic.List[object]
+    $startDay = $ReferenceTime.Date
+    $horizon = [Math]::Max(1, [Math]::Min($HorizonDays, 60))
+    foreach ($it in $items) {
+        $anchor = $null
+        $nextRaw = $it.NextRunTime
+        if ($nextRaw -is [datetime]) { $anchor = $nextRaw } elseif ($nextRaw) { try { $anchor = [datetime]$nextRaw } catch { $anchor = $null } }
+        if ($anchor -and $anchor -lt $ReferenceTime.AddMinutes(-1)) { $anchor = $null }
+        if ($null -eq $anchor) {
+            $startRaw = $it.StartDate
+            $startDt = $null
+            if ($startRaw -is [datetime]) { $startDt = $startRaw } elseif ($startRaw) { try { $startDt = [datetime]$startRaw } catch { $startDt = $null } }
+            if ($startDt) {
+                $first = $startDt
+                if ($first -lt $ReferenceTime) {
+                    $steps = [Math]::Floor((($ReferenceTime - $first).TotalDays) / $it.Days)
+                    if ($steps -lt 0) { $steps = 0 }
+                    $first = $first.AddDays($steps * $it.Days)
+                    while ($first -lt $ReferenceTime) { $first = $first.AddDays($it.Days) }
+                }
+                $anchor = $first
+            }
+        }
+        if ($null -eq $anchor) {
+            $anchor = $startDay.Add($it.Time)
+            if ($anchor -lt $ReferenceTime) { $anchor = $anchor.AddDays($it.Days) }
+        }
+        $cur = $anchor
+        $limit = $ReferenceTime.Date.AddDays($horizon + $it.Days)
+        while ($cur -lt $limit) {
+            $occurrences.Add([PSCustomObject]@{ Name = $it.Name; Time = $cur; Profile = $it.Profile; VaultId = $it.VaultId; Days = $it.Days }) | Out-Null
+            $cur = $cur.AddDays($it.Days)
+        }
+    }
+    $sortedOcc = @($occurrences.ToArray() | Sort-Object Time)
+    $seenPairs = @{}
+    for ($i = 0; $i -lt $sortedOcc.Count; $i++) {
+        for ($j = $i + 1; $j -lt $sortedOcc.Count; $j++) {
+            $a = $sortedOcc[$i]; $b = $sortedOcc[$j]
+            if ($a.Name -eq $b.Name) { continue }
+            $delta = [Math]::Abs(($b.Time - $a.Time).TotalMinutes)
+            if ($delta -gt $OverlapWindowMinutes) { break }
+            if ($a.Time -gt $b.Time) { $tmp = $a; $a = $b; $b = $tmp }
+            $pairKey = (@($a.Name, $b.Name) | Sort-Object) -join '|'
+            if ($seenPairs.ContainsKey($pairKey)) { continue }
+            $seenPairs[$pairKey] = $true
+            $sameVault = ($a.Profile -ieq $b.Profile) -and ($a.VaultId -eq $b.VaultId)
+            $when = $a.Time.ToString('yyyy-MM-dd HH:mm')
+            if ($sameVault -and $a.Time -eq $b.Time) {
+                $warnings.Add("Conflict: '$($a.Name)' and '$($b.Name)' are both scheduled for $when on the same vault.") | Out-Null
+            } elseif ($sameVault) {
+                $warnings.Add("Overlap: '$($a.Name)' ($($a.Time.ToString('HH:mm'))) and '$($b.Name)' ($($b.Time.ToString('HH:mm'))) target the same vault within $OverlapWindowMinutes minutes (next: $when).") | Out-Null
+            } else {
+                $warnings.Add("Overlap: '$($a.Name)' and '$($b.Name)' run within $OverlapWindowMinutes minutes of each other (next: $when).") | Out-Null
+            }
+        }
+    }
+    return @($warnings.ToArray())
+}
+
+function Get-MissedBackupReport {
+    param(
+        $Tasks = @(),
+        [datetime]$Now = (Get-Date),
+        [datetime]$LastSuccessfulBackup = [datetime]::MinValue,
+        [int]$GraceMinutes = 15
+    )
+    if ($GraceMinutes -lt 0) { $GraceMinutes = 0 }
+    $results = New-Object System.Collections.Generic.List[object]
+    $any = $false
+    foreach ($t in @($Tasks)) {
+        if ($null -eq $t) { continue }
+        $name = [string](Get-HealthProperty $t 'TaskName' 'Scheduled task')
+        $state = [string](Get-HealthProperty $t 'State' 'Ready')
+        if ($state -ieq 'Disabled') { continue }
+        $days = 1
+        $rawDays = Get-HealthProperty $t 'IntervalDays' 1
+        if ("$rawDays" -match '^\d+$' -and [int]$rawDays -ge 1) { $days = [int]$rawDays }
+        $runTimeText = [string](Get-HealthProperty $t 'RunTime' '')
+        $time = [TimeSpan]::Zero
+        if (-not [TimeSpan]::TryParse($runTimeText, [ref]$time)) {
+            $parsed = [datetime]::MinValue
+            if ([datetime]::TryParse($runTimeText, [ref]$parsed)) { $time = $parsed.TimeOfDay }
+        }
+        $missedRuns = 0
+        $rawMissed = Get-HealthProperty $t 'MissedRuns' 0
+        if ("$rawMissed" -match '^\d+$') { $missedRuns = [int]$rawMissed }
+
+        $nextRaw = Get-HealthProperty $t 'NextRunTime' $null
+        $lastRaw = Get-HealthProperty $t 'LastRunTime' $null
+        $createdRaw = Get-HealthProperty $t 'CreatedAt' $null
+        $startRaw = Get-HealthProperty $t 'StartDate' $null
+        $nextRun = $null; $lastRun = $null; $createdAt = $null; $startDate = $null
+        if ($nextRaw -is [datetime]) { $nextRun = $nextRaw } elseif ($nextRaw) { try { $nextRun = [datetime]$nextRaw } catch { } }
+        if ($lastRaw -is [datetime]) { $lastRun = $lastRaw } elseif ($lastRaw) { try { $lastRun = [datetime]$lastRaw } catch { } }
+        if ($createdRaw -is [datetime]) { $createdAt = $createdRaw } elseif ($createdRaw) { try { $createdAt = [datetime]$createdRaw } catch { } }
+        if ($startRaw -is [datetime]) { $startDate = $startRaw } elseif ($startRaw) { try { $startDate = [datetime]$startRaw } catch { } }
+        if ($lastRun -and $lastRun -lt [datetime]::MinValue.AddYears(1)) { $lastRun = $null }
+        $cutoff = $Now.AddMinutes(1)
+        $minReal = [datetime]::MinValue.AddYears(1)
+
+        $expected = $null
+        if ($nextRun -and $nextRun -gt $minReal) {
+            $cand = $nextRun
+            $stepGuard = 0
+            while ($cand -gt $cutoff -and $stepGuard -lt 5000) {
+                $cand = $cand.AddDays(-$days)
+                $stepGuard++
+            }
+            if ($cand -le $cutoff -and $cand -gt $minReal) { $expected = $cand }
+        }
+        if ($null -eq $expected -and $startDate -and $startDate -le $cutoff) {
+            $cand = $startDate
+            $steps = [Math]::Floor((($cutoff - $cand).TotalDays) / $days)
+            if ($steps -gt 0) { $cand = $cand.AddDays($steps * $days) }
+            while ($cand -gt $cutoff) { $cand = $cand.AddDays(-$days) }
+            $expected = $cand
+        }
+        if ($null -eq $expected) {
+            $cand = $Now.Date.Add($time)
+            while ($cand -gt $cutoff) { $cand = $cand.AddDays(-$days) }
+            $expected = $cand
+        }
+        # A newly created schedule cannot have missed a run that predates its creation.
+        $expectedEligible = $true
+        if ($createdAt -and $expected -and $expected -lt $createdAt.AddMinutes(-1)) { $expectedEligible = $false }
+
+        $missed = $false
+        $reason = ""
+        if ($missedRuns -gt 0) {
+            $missed = $true
+            $reason = "Task Scheduler reports $missedRuns missed run(s)."
+        } elseif ($expectedEligible -and $null -ne $lastRun -and $expected -and $expected -le $Now.AddMinutes(-$GraceMinutes)) {
+            if ($lastRun -lt $expected.AddMinutes(-2)) {
+                $missed = $true
+                if ($lastRun.Year -le 2000) {
+                    $reason = "Scheduled run at $($expected.ToString('yyyy-MM-dd HH:mm')) was missed; no previous run was recorded."
+                } else {
+                    $reason = "Scheduled run at $($expected.ToString('yyyy-MM-dd HH:mm')) was missed; last run was $($lastRun.ToString('yyyy-MM-dd HH:mm'))."
+                }
+            }
+        } elseif ($expectedEligible -and $LastSuccessfulBackup -gt [datetime]::MinValue.AddYears(1) -and $expected -and $expected -le $Now.AddMinutes(-$GraceMinutes)) {
+            if ($LastSuccessfulBackup -lt $expected.AddMinutes(-2)) {
+                $missed = $true
+                $reason = "No successful backup since scheduled run at $($expected.ToString('yyyy-MM-dd HH:mm'))."
+            }
+        }
+        if ($missed) {
+            $any = $true
+            $results.Add([PSCustomObject]@{
+                TaskName = $name; Missed = $true; Reason = $reason
+                ExpectedRun = if ($expected) { $expected.ToString('o') } else { '' }
+                MissedRuns = $missedRuns; CatchUpRecommended = $true
+                Profile = [string](Get-HealthProperty $t 'Profile' '')
+                VaultId = [string](Get-HealthProperty $t 'VaultId' '')
+            }) | Out-Null
+        } else {
+            $results.Add([PSCustomObject]@{
+                TaskName = $name; Missed = $false; Reason = ''
+                ExpectedRun = if ($expected) { $expected.ToString('o') } else { '' }
+                MissedRuns = $missedRuns; CatchUpRecommended = $false
+                Profile = [string](Get-HealthProperty $t 'Profile' '')
+                VaultId = [string](Get-HealthProperty $t 'VaultId' '')
+            }) | Out-Null
+        }
+    }
+    $arr = @($results.ToArray())
+    $missedArr = @($arr | Where-Object { $_.Missed })
+    return [PSCustomObject]@{
+        CheckedAt = $Now.ToString('o')
+        AnyMissed = $any
+        MissedCount = $missedArr.Count
+        Results = $arr
+        Missed = $missedArr
+        Summary = if ($any) { "$($missedArr.Count) missed backup schedule(s) detected." } else { "No missed backups detected." }
+    }
+}
+
+function Invoke-MissedBackupCatchUp {
+    param(
+        $Tasks = $null,
+        [datetime]$Now = (Get-Date),
+        [string]$StatePath = "",
+        [bool]$CatchUpEnabled = $true,
+        [scriptblock]$TriggerAction = $null,
+        [switch]$WhatIf
+    )
+    if ([string]::IsNullOrWhiteSpace($StatePath)) { $StatePath = Join-Path $env:APPDATA "SecureVaultTool\schedule_catchup.json" }
+    $out = New-Object System.Collections.Generic.List[object]
+    $state = @{}
+    try {
+        if (Test-Path -LiteralPath $StatePath -PathType Leaf) {
+            $raw = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($raw) {
+                foreach ($p in $raw.PSObject.Properties) {
+                    if ($p.Value -is [datetime]) { $state[$p.Name] = $p.Value.ToString('o') }
+                    else { $state[$p.Name] = [string]$p.Value }
+                }
+            }
+        }
+    } catch { $state = @{} }
+    if ($null -eq $Tasks) {
+        try { $Tasks = @(Get-HealthTaskRecords) } catch { $Tasks = @() }
+    }
+    $lastSuccess = [datetime]::MinValue
+    try {
+        if (Get-Command Get-BackupHistory -ErrorAction SilentlyContinue) {
+            foreach ($h in @(Get-BackupHistory)) {
+                if ($null -eq $h) { continue }
+                $st = [string](Get-HealthProperty $h 'Status' '')
+                if ($st -ine 'OK') { continue }
+                $dt = ConvertTo-HealthDate ([string](Get-HealthProperty $h 'Date' ''))
+                if ($dt -and $dt -gt $lastSuccess) { $lastSuccess = $dt }
+            }
+        }
+    } catch { }
+    $report = Get-MissedBackupReport -Tasks $Tasks -Now $Now -LastSuccessfulBackup $lastSuccess
+    foreach ($m in @($report.Missed)) {
+        $entry = [PSCustomObject]@{ Triggered = $false; Skipped = $false; TaskName = $m.TaskName; Reason = $m.Reason; ExpectedRun = $m.ExpectedRun; Message = '' }
+        if (-not $CatchUpEnabled) {
+            $entry.Skipped = $true; $entry.Message = "Catch-up disabled for this vault."
+            $out.Add($entry) | Out-Null; continue
+        }
+        $alreadyCaughtUp = $false
+        if ($state.ContainsKey($m.TaskName)) {
+            if ($state[$m.TaskName] -eq $m.ExpectedRun) {
+                $alreadyCaughtUp = $true
+            } elseif (-not [string]::IsNullOrWhiteSpace($m.ExpectedRun)) {
+                try {
+                    $prevDt = [datetime]::Parse($state[$m.TaskName], [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                    $expDt = [datetime]::Parse([string]$m.ExpectedRun, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::RoundtripKind)
+                    if ($prevDt.ToUniversalTime() -eq $expDt.ToUniversalTime()) { $alreadyCaughtUp = $true }
+                } catch { }
+            }
+        }
+        if ($alreadyCaughtUp) {
+            $entry.Skipped = $true; $entry.Message = "Catch-up already triggered for this missed run."
+            $out.Add($entry) | Out-Null; continue
+        }
+        if ($WhatIf) {
+            $entry.Skipped = $true; $entry.Message = "WhatIf: would trigger catch-up for '$($m.TaskName)'."
+            $out.Add($entry) | Out-Null; continue
+        }
+        try {
+            if ($null -ne $TriggerAction) { & $TriggerAction $m.TaskName }
+            elseif (Get-Command Start-BackupTask -ErrorAction SilentlyContinue) { Start-BackupTask -TaskName $m.TaskName }
+            $entry.Triggered = $true
+            $entry.Message = "Catch-up triggered for '$($m.TaskName)'."
+            $state[$m.TaskName] = $m.ExpectedRun
+        } catch {
+            $entry.Message = "Catch-up trigger failed for '$($m.TaskName)': $($_.Exception.Message)"
+        }
+        $out.Add($entry) | Out-Null
+    }
+    try {
+        $dir = Split-Path -Parent $StatePath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $obj = [ordered]@{}
+        foreach ($k in @($state.Keys)) { $obj[[string]$k] = [string]$state[$k] }
+        ($obj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $StatePath -Encoding UTF8
+    } catch { }
+    return [PSCustomObject]@{
+        CheckedAt = $Now.ToString('o')
+        Report = $report
+        Actions = @($out.ToArray())
+        TriggeredCount = @($out.ToArray() | Where-Object { $_.Triggered }).Count
+    }
+}
+
+function Invoke-StartupMissedBackupCatchUp {
+    if ($script:SilentMode) { return $null }
+    $tasks = @()
+    try { $tasks = @(Get-HealthTaskRecords) } catch { $tasks = @() }
+    if ($tasks.Count -eq 0) { return $null }
+    $profileName = [string]$script:CurrentProfile
+    if ([string]::IsNullOrWhiteSpace($profileName)) { $profileName = 'Default' }
+    $condByVault = @{}
+    foreach ($v in @($script:ProfileVaults)) {
+        if ($null -eq $v) { continue }
+        $vid = [string](Get-HealthProperty $v 'Id' '')
+        if ([string]::IsNullOrWhiteSpace($vid)) { $vid = 'primary' }
+        $condByVault[$vid] = [PSCustomObject]@{
+            CatchUp        = [bool](Get-HealthProperty $v 'CatchUpMissedBackups' $true)
+            ACOnly         = [bool](Get-HealthProperty $v 'RunOnACPowerOnly' $false)
+            RequireNetwork = [bool](Get-HealthProperty $v 'RequireNetwork' $false)
+        }
+    }
+    $defaultCond = [PSCustomObject]@{ CatchUp = $true; ACOnly = $false; RequireNetwork = $false }
+    $selRaw = $null
+    try { $selRaw = Get-SelectedVaultEntry } catch { $selRaw = $null }
+    if ($null -ne $selRaw) {
+        $defaultCond = [PSCustomObject]@{
+            CatchUp        = [bool](Get-HealthProperty $selRaw 'CatchUpMissedBackups' $true)
+            ACOnly         = [bool](Get-HealthProperty $selRaw 'RunOnACPowerOnly' $false)
+            RequireNetwork = [bool](Get-HealthProperty $selRaw 'RequireNetwork' $false)
+        }
+    } elseif ($script:chkCatchUp) {
+        $defaultCond = [PSCustomObject]@{
+            CatchUp        = [bool]$script:chkCatchUp.Checked
+            ACOnly         = [bool]($script:chkACPower -and $script:chkACPower.Checked)
+            RequireNetwork = [bool]($script:chkRequireNetwork -and $script:chkRequireNetwork.Checked)
+        }
+    }
+    $conditionCache = @{}
+    $filtered = @($tasks | Where-Object {
+        $tp = [string](Get-HealthProperty $_ 'Profile' 'Default')
+        if ($tp -and $tp -ine $profileName) { return $false }
+        $tv = [string](Get-HealthProperty $_ 'VaultId' 'primary')
+        $cond = if ($condByVault.ContainsKey($tv)) { $condByVault[$tv] } else { $defaultCond }
+        if (-not $cond.CatchUp) { return $false }
+        if ($cond.ACOnly -or $cond.RequireNetwork) {
+            $ck = "$($cond.ACOnly)|$($cond.RequireNetwork)"
+            if (-not $conditionCache.ContainsKey($ck)) {
+                $conditionCache[$ck] = Test-RuntimeBackupConditions -RequireACPower ([bool]$cond.ACOnly) -RequireNetwork ([bool]$cond.RequireNetwork)
+            }
+            if (-not $conditionCache[$ck].Met) { return $false }
+        }
+        return $true
+    })
+    if ($filtered.Count -eq 0) { return $null }
+    $res = Invoke-MissedBackupCatchUp -Tasks $filtered -CatchUpEnabled $true
+    if ($res.TriggeredCount -gt 0) {
+        Write-Log "Missed-backup catch-up triggered for $($res.TriggeredCount) schedule(s)." "OK"
+    } elseif ($res.Report.AnyMissed) {
+        Write-Log ("Missed backup detected but not triggered: " + $res.Report.Summary) "WARN"
+    }
+    return $res
+}
+
 function Start-VaultBackup {
     param(
         [string[]]$SourcePaths,
@@ -1781,7 +2493,13 @@ function Start-VaultBackup {
         [int]     $KeepCount    = 5,
         [bool]    $Incremental  = $true,   # $true = keep version history (recommended)
         [string[]]$ExcludePatterns = @(),
-        [hashtable]$SourceExcludePatterns = @{}
+        [hashtable]$SourceExcludePatterns = @{},
+        [bool]    $GfsEnabled   = $false,
+        [int]     $GfsDaily     = 7,
+        [int]     $GfsWeekly    = 4,
+        [int]     $GfsMonthly   = 12,
+        [int]     $GfsYearly    = 3,
+        [int]     $BandwidthLimitKBps = 0
     )
 
     $startTime   = Get-Date
@@ -1870,7 +2588,12 @@ function Start-VaultBackup {
                     $vDest = Join-Path $snapDir "$srcName\$rel"
                     $vDir  = Split-Path $vDest
                     if (-not (Test-Path $vDir)) { New-Item -Path $vDir -ItemType Directory -Force | Out-Null }
-                    Copy-Item -Path $_.FullName -Destination $vDest -Force -ErrorAction SilentlyContinue
+                    if ($BandwidthLimitKBps -gt 0) {
+                        try { Copy-FileWithThrottle -SourcePath $_.FullName -DestinationPath $vDest -LimitKBps $BandwidthLimitKBps }
+                        catch { }
+                    } else {
+                        Copy-Item -Path $_.FullName -Destination $vDest -Force -ErrorAction SilentlyContinue
+                    }
                     $snapCount++
                 }
             }
@@ -1921,6 +2644,10 @@ function Start-VaultBackup {
             $rcArgs = [System.Collections.Generic.List[string]]@(
                 $src, $dstSub, "/MIR", "/COPYALL", "/R:3", "/W:5", "/NP", "/NFL", "/NDL", "/MT:8"
             )
+            $ipgMs = Get-RobocopyIpgMilliseconds -LimitKBps $BandwidthLimitKBps
+            if ($ipgMs -gt 0) {
+                $rcArgs.Add("/IPG:$ipgMs")
+            }
             foreach ($rule in $sourceRules) {
                 # Bare names/patterns match at any depth; paths with a backslash are
                 # relative to this source root, so Robocopy needs the absolute path.
@@ -1945,7 +2672,12 @@ function Start-VaultBackup {
                 }
             } else {
                 Write-Log "Copying file: $src"
-                Copy-Item -Path $src -Destination (Join-Path $currentDir $srcName) -Force
+                $singleDest = Join-Path $currentDir $srcName
+                if ($BandwidthLimitKBps -gt 0) {
+                    Copy-FileWithThrottle -SourcePath $src -DestinationPath $singleDest -LimitKBps $BandwidthLimitKBps
+                } else {
+                    Copy-Item -Path $src -Destination $singleDest -Force
+                }
                 $fileCount++
             }
         }
@@ -2023,14 +2755,20 @@ function Start-VaultBackup {
     }
 
     # ── Step 5: Prune old version snapshots — keep last $KeepCount ───────────
+    # Step 5: prune version snapshots using last-N or GFS retention (ADV-10)
     if (Test-Path $versionsDir) {
         try {
             $allVer = @(Get-ChildItem $versionsDir -Directory | Sort-Object Name)
-            $toDel  = $allVer.Count - $KeepCount
-            if ($toDel -gt 0) {
-                $allVer[0..($toDel - 1)] | ForEach-Object {
-                    Remove-Item $_.FullName -Recurse -Force -ErrorAction SilentlyContinue
-                    Write-Log "Pruned old version snapshot: $($_.Name)"
+            $retention = Get-VersionSnapshotRetention -SnapshotNames @($allVer | ForEach-Object { $_.Name }) `
+                            -KeepCount $KeepCount -GfsEnabled $GfsEnabled `
+                            -DailyCount $GfsDaily -WeeklyCount $GfsWeekly `
+                            -MonthlyCount $GfsMonthly -YearlyCount $GfsYearly
+            Write-Log "Retention policy: $($retention.Summary) - keeping $($retention.Keep.Count), pruning $($retention.Delete.Count)." "INFO"
+            foreach ($delName in @($retention.Delete)) {
+                $dir = Join-Path $versionsDir $delName
+                if (Test-Path -LiteralPath $dir) {
+                    Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+                    Write-Log "Pruned old version snapshot: $delName"
                 }
             }
         } catch { Write-Log "Pruning error: $_" "WARN" }
@@ -2046,7 +2784,17 @@ function Start-VaultBackup {
     Write-Log "Backup complete — $fileCount file(s) synced in ${duration}s$snapInfo" "OK"
     Write-Log "Live copy: $currentDir" "OK"
 
-    Add-BackupHistory -Status "OK" -Dest $currentDir -FileCount $fileCount -Duration "${duration}s"
+    # ADV-11: capture backup size for trend summaries.
+    $backupSizeBytes = 0
+    try { $backupSizeBytes = [long](Get-SourceSizeBytes -SourcePaths $SourcePaths -ExcludeRules $ExcludePatterns -SourceExcludePatterns $SourceExcludePatterns) } catch { $backupSizeBytes = 0 }
+    if ($backupSizeBytes -le 0) {
+        try {
+            $sizeMeasured = Get-ChildItem -LiteralPath $currentDir -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object -Property Length -Sum
+            if ($null -ne $sizeMeasured -and $null -ne $sizeMeasured.Sum) { $backupSizeBytes = [long]$sizeMeasured.Sum }
+        } catch { $backupSizeBytes = 0 }
+    }
+    $backupSizeMB = [Math]::Round(($backupSizeBytes / 1MB), 2)
+    Add-BackupHistory -Status "OK" -Dest $currentDir -FileCount $fileCount -Duration "${duration}s" -SizeMB $backupSizeMB
     if ($script:lvHistory) { Update-HistoryList }
 
     if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
@@ -2759,12 +3507,14 @@ function Invoke-VaultAutoLock {
         $secPath = if ($script:txtSecondary) { $script:txtSecondary.Text.Trim() } else { "" }
         $offsiteOpts = $null
         try { $offsiteOpts = Get-OffsiteOptionsFromCurrentContext } catch { $offsiteOpts = $null }
+        $bandwidthLimitAutoLock = if (Get-Command Get-BandwidthLimitFromUI -ErrorAction SilentlyContinue) { [int](Get-BandwidthLimitFromUI) } else { 0 }
         $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter `
                     -ApplyReadOnly ([bool]($script:chkReadOnly -and $script:chkReadOnly.Checked)) `
                     -ApplyVSS ([bool]($script:chkVSS -and $script:chkVSS.Checked)) `
                     -SecondaryPath $secPath `
                     -ApplyWorm ([bool]($script:chkWorm -and $script:chkWorm.Checked)) `
-                    -OffsiteOptions $offsiteOpts
+                    -OffsiteOptions $offsiteOpts `
+                    -BandwidthLimitKBps $bandwidthLimitAutoLock
         $lockWarnings = @($lockRes.Warnings)
         foreach ($w in $lockWarnings) { Write-Log "Auto-lock warning: $w" "WARN" }
         try { if (Get-Command Update-OffsiteUiFromEvent -ErrorAction SilentlyContinue) { Update-OffsiteUiFromEvent } } catch { }
@@ -3151,6 +3901,16 @@ function Get-DefaultVaultSettings {
         PostScript     = ""
         WebhookUrl     = ""
         ChkWorm        = $false
+        # ADV-10: advanced retention, scheduling conditions and throttling
+        GfsEnabled              = $false
+        GfsDaily                = 7
+        GfsWeekly               = 4
+        GfsMonthly              = 12
+        GfsYearly               = 3
+        CatchUpMissedBackups    = $true
+        RunOnACPowerOnly        = $false
+        RequireNetwork          = $false
+        BandwidthLimitKBps      = 0
         MonitorEnabled = $true
         MonitorDefenderScan = $false
         MonitorProcessPolicy = $false
@@ -3179,6 +3939,28 @@ function Get-DefaultVaultSettings {
         OffsiteS3ObjectLockMode = "COMPLIANCE"
         OffsiteAzureContainerUrl = ""
         OffsiteAzurePrefix = "securevault/"
+        # ADV-11: notifications, dead-man's-switch and reporting
+        AlertMinSeverity = "Info"
+        QuietHoursEnabled = $false
+        QuietHoursStart = "22:00"
+        QuietHoursEnd = "07:00"
+        EmailEnabled = $false
+        EmailSmtpServer = ""
+        EmailSmtpPort = 587
+        EmailUseSsl = $true
+        EmailFrom = ""
+        EmailTo = ""
+        EmailUsername = ""
+        EmailPassword = ""
+        EmailSubjectTemplate = '[SecureVault] {Severity}: {Title}'
+        EmailBodyTemplate = "SecureVault Backup Tool notification`n`nSeverity: {Severity}`nEvent: {Title}`nProfile: {Profile}`nVault: {Vault}`nTime: {Timestamp}`n`n{Message}`n`n--`nComplex To Easy - SecureVault Backup Tool"
+        SlackTemplate = "*{Severity}* {Title}`n{Message}"
+        TeamsTemplate = "**{Severity}** {Title}`n`n{Message}"
+        DiscordTemplate = "**{Severity}** {Title}`n{Message}"
+        DeadManSwitchEnabled = $false
+        DeadManSwitchDays = 3
+        ReportFormat = "HTML"
+        ReportIncludeTrendSummary = $true
     }
 }
 
@@ -3204,6 +3986,16 @@ function Get-VaultSettingsFromUI {
         PostScript     = $script:txtPostScript.Text.Trim()
         WebhookUrl     = $script:txtWebhook.Text.Trim()
         ChkWorm        = $script:chkWorm.Checked
+        # ADV-10: advanced retention, scheduling conditions and throttling
+        GfsEnabled              = if ($script:chkGfs) { [bool]$script:chkGfs.Checked } else { $false }
+        GfsDaily                = if ($script:numGfsDaily) { [int]$script:numGfsDaily.Value } else { 7 }
+        GfsWeekly               = if ($script:numGfsWeekly) { [int]$script:numGfsWeekly.Value } else { 4 }
+        GfsMonthly              = if ($script:numGfsMonthly) { [int]$script:numGfsMonthly.Value } else { 12 }
+        GfsYearly               = if ($script:numGfsYearly) { [int]$script:numGfsYearly.Value } else { 3 }
+        CatchUpMissedBackups    = if ($script:chkCatchUp) { [bool]$script:chkCatchUp.Checked } else { $true }
+        RunOnACPowerOnly        = if ($script:chkACPower) { [bool]$script:chkACPower.Checked } else { $false }
+        RequireNetwork          = if ($script:chkRequireNetwork) { [bool]$script:chkRequireNetwork.Checked } else { $false }
+        BandwidthLimitKBps      = if (Get-Command Get-BandwidthLimitFromUI -ErrorAction SilentlyContinue) { [int](Get-BandwidthLimitFromUI) } else { 0 }
         MonitorEnabled        = if ($script:chkMonitor) { [bool]$script:chkMonitor.Checked } else { $true }
         MonitorDefenderScan   = if ($script:chkMonitorDefender) { [bool]$script:chkMonitorDefender.Checked } else { $false }
         MonitorProcessPolicy  = if ($script:chkMonitorProcessPolicy) { [bool]$script:chkMonitorProcessPolicy.Checked } else { $false }
@@ -3214,6 +4006,28 @@ function Get-VaultSettingsFromUI {
         PasswordRotationDays = if ($script:numPasswordDays) { [int]$script:numPasswordDays.Value } else { 90 }
         UseWindowsHelloUnlock = if ($script:chkWindowsHello) { [bool]$script:chkWindowsHello.Checked } else { $false }
         AutoLockMinutes = if ($script:numAutoLock) { [int]$script:numAutoLock.Value } else { 0 }
+        # ADV-11: notifications, dead-man's-switch and reporting
+        AlertMinSeverity = if ($script:cmbAlertSeverity -and $script:cmbAlertSeverity.SelectedItem) { [string]$script:cmbAlertSeverity.SelectedItem } else { 'Info' }
+        QuietHoursEnabled = if ($script:chkQuietHours) { [bool]$script:chkQuietHours.Checked } else { $false }
+        QuietHoursStart = if ($script:txtQuietStart) { $script:txtQuietStart.Text.Trim() } else { '22:00' }
+        QuietHoursEnd = if ($script:txtQuietEnd) { $script:txtQuietEnd.Text.Trim() } else { '07:00' }
+        EmailEnabled = if ($script:chkEmailAlerts) { [bool]$script:chkEmailAlerts.Checked } else { $false }
+        EmailSmtpServer = if ($script:txtSmtpServer) { $script:txtSmtpServer.Text.Trim() } else { '' }
+        EmailSmtpPort = if ($script:numSmtpPort) { [int]$script:numSmtpPort.Value } else { 587 }
+        EmailUseSsl = if ($script:chkSmtpSsl) { [bool]$script:chkSmtpSsl.Checked } else { $true }
+        EmailFrom = if ($script:txtEmailFrom) { $script:txtEmailFrom.Text.Trim() } else { '' }
+        EmailTo = if ($script:txtEmailTo) { $script:txtEmailTo.Text.Trim() } else { '' }
+        EmailUsername = if ($script:txtSmtpUser) { $script:txtSmtpUser.Text.Trim() } else { '' }
+        EmailPassword = if ($script:txtSmtpPassword) { [string]$script:txtSmtpPassword.Text } else { '' }
+        EmailSubjectTemplate = if ($script:NotificationTemplates -and $script:NotificationTemplates.ContainsKey('EmailSubject')) { [string]$script:NotificationTemplates['EmailSubject'] } else { (Get-DefaultNotificationTemplates).EmailSubject }
+        EmailBodyTemplate = if ($script:NotificationTemplates -and $script:NotificationTemplates.ContainsKey('EmailBody')) { [string]$script:NotificationTemplates['EmailBody'] } else { (Get-DefaultNotificationTemplates).EmailBody }
+        SlackTemplate = if ($script:NotificationTemplates -and $script:NotificationTemplates.ContainsKey('Slack')) { [string]$script:NotificationTemplates['Slack'] } else { (Get-DefaultNotificationTemplates).Slack }
+        TeamsTemplate = if ($script:NotificationTemplates -and $script:NotificationTemplates.ContainsKey('Teams')) { [string]$script:NotificationTemplates['Teams'] } else { (Get-DefaultNotificationTemplates).Teams }
+        DiscordTemplate = if ($script:NotificationTemplates -and $script:NotificationTemplates.ContainsKey('Discord')) { [string]$script:NotificationTemplates['Discord'] } else { (Get-DefaultNotificationTemplates).Discord }
+        DeadManSwitchEnabled = if ($script:chkDeadMan) { [bool]$script:chkDeadMan.Checked } else { $false }
+        DeadManSwitchDays = if ($script:numDeadManDays) { [int]$script:numDeadManDays.Value } else { 3 }
+        ReportFormat = if ($script:cmbReportFormat -and $script:cmbReportFormat.SelectedIndex -eq 1) { 'PDF' } elseif ($script:cmbReportFormat -and $script:cmbReportFormat.SelectedIndex -eq 2) { 'Both' } else { 'HTML' }
+        ReportIncludeTrendSummary = if ($script:chkReportTrend) { [bool]$script:chkReportTrend.Checked } else { $true }
     }
     $offsiteFields = @{}
     if (Get-Command Get-OffsiteConfigFieldsFromUI -ErrorAction SilentlyContinue) {
@@ -3759,6 +4573,101 @@ function Apply-VaultSettingsToUI {
     $script:txtWebhook.Text        = [string](& $getVal 'WebhookUrl' '')
     $script:chkWorm.Checked        = [bool](& $getVal 'ChkWorm' $false)
 
+    # Advanced retention, scheduling conditions and throttling (ADV-10)
+    if ($script:chkGfs) {
+        $script:chkGfs.Checked = [bool](& $getVal 'GfsEnabled' $false)
+        $gfsDaily = 7; $gfsWeekly = 4; $gfsMonthly = 12; $gfsYearly = 3
+        $rawGfs = & $getVal 'GfsDaily' 7
+        if ("$rawGfs" -match '^\d+$') { $gfsDaily = [Math]::Min([Math]::Max([int]$rawGfs, 0), 365) }
+        $rawGfs = & $getVal 'GfsWeekly' 4
+        if ("$rawGfs" -match '^\d+$') { $gfsWeekly = [Math]::Min([Math]::Max([int]$rawGfs, 0), 104) }
+        $rawGfs = & $getVal 'GfsMonthly' 12
+        if ("$rawGfs" -match '^\d+$') { $gfsMonthly = [Math]::Min([Math]::Max([int]$rawGfs, 0), 120) }
+        $rawGfs = & $getVal 'GfsYearly' 3
+        if ("$rawGfs" -match '^\d+$') { $gfsYearly = [Math]::Min([Math]::Max([int]$rawGfs, 0), 50) }
+        if ($script:numGfsDaily)   { $script:numGfsDaily.Value   = $gfsDaily }
+        if ($script:numGfsWeekly)  { $script:numGfsWeekly.Value  = $gfsWeekly }
+        if ($script:numGfsMonthly) { $script:numGfsMonthly.Value = $gfsMonthly }
+        if ($script:numGfsYearly)  { $script:numGfsYearly.Value  = $gfsYearly }
+    }
+    if ($script:chkCatchUp) {
+        $script:chkCatchUp.Checked = [bool](& $getVal 'CatchUpMissedBackups' $true)
+    }
+    if ($script:chkACPower) {
+        $script:chkACPower.Checked = [bool](& $getVal 'RunOnACPowerOnly' $false)
+    }
+    if ($script:chkRequireNetwork) {
+        $script:chkRequireNetwork.Checked = [bool](& $getVal 'RequireNetwork' $false)
+    }
+    if ($script:chkBandwidth) {
+        $bw = 0
+        $rawBw = & $getVal 'BandwidthLimitKBps' 0
+        if ("$rawBw" -match '^\d+$') { $bw = [Math]::Min([Math]::Max([int]$rawBw, 0), 1048576) }
+        $script:chkBandwidth.Checked = ($bw -gt 0)
+        if ($script:numBandwidth -and $bw -gt 0) { $script:numBandwidth.Value = $bw }
+    }
+    Update-AdvancedScheduleOptionsUI
+
+    # Notifications, dead-man's-switch and reporting (ADV-11)
+    if ($script:cmbAlertSeverity) {
+        $sevVal = Normalize-AlertSeverity ([string](& $getVal 'AlertMinSeverity' 'Info'))
+        $sevIdx = 0
+        if ($sevVal -eq 'Warning') { $sevIdx = 1 } elseif ($sevVal -eq 'Critical') { $sevIdx = 2 }
+        if ($sevIdx -lt $script:cmbAlertSeverity.Items.Count) { $script:cmbAlertSeverity.SelectedIndex = $sevIdx }
+    }
+    if ($script:chkQuietHours) { $script:chkQuietHours.Checked = ConvertTo-AlertBool (& $getVal 'QuietHoursEnabled' $false) $false }
+    if ($script:txtQuietStart) {
+        $qStart = [string](& $getVal 'QuietHoursStart' '22:00')
+        if (-not (Test-QuietTimeValue $qStart)) { $qStart = '22:00' }
+        $script:txtQuietStart.Text = $qStart
+    }
+    if ($script:txtQuietEnd) {
+        $qEnd = [string](& $getVal 'QuietHoursEnd' '07:00')
+        if (-not (Test-QuietTimeValue $qEnd)) { $qEnd = '07:00' }
+        $script:txtQuietEnd.Text = $qEnd
+    }
+    if ($script:chkEmailAlerts) { $script:chkEmailAlerts.Checked = ConvertTo-AlertBool (& $getVal 'EmailEnabled' $false) $false }
+    if ($script:txtSmtpServer) { $script:txtSmtpServer.Text = [string](& $getVal 'EmailSmtpServer' '') }
+    if ($script:numSmtpPort) {
+        $spPort = 587
+        $rawSpPort = & $getVal 'EmailSmtpPort' 587
+        if ("$rawSpPort" -match '^\d+$' -and [int]$rawSpPort -ge 1 -and [int]$rawSpPort -le 65535) { $spPort = [int]$rawSpPort }
+        $script:numSmtpPort.Value = $spPort
+    }
+    if ($script:chkSmtpSsl) { $script:chkSmtpSsl.Checked = ConvertTo-AlertBool (& $getVal 'EmailUseSsl' $true) $true }
+    if ($script:txtEmailFrom) { $script:txtEmailFrom.Text = [string](& $getVal 'EmailFrom' '') }
+    if ($script:txtEmailTo) { $script:txtEmailTo.Text = [string](& $getVal 'EmailTo' '') }
+    if ($script:txtSmtpUser) { $script:txtSmtpUser.Text = [string](& $getVal 'EmailUsername' '') }
+    if ($script:txtSmtpPassword) { $script:txtSmtpPassword.Text = [string](& $getVal 'EmailPassword' '') }
+    $defTpl = Get-DefaultNotificationTemplates
+    $tplES = [string](& $getVal 'EmailSubjectTemplate' $defTpl.EmailSubject); if ([string]::IsNullOrWhiteSpace($tplES)) { $tplES = $defTpl.EmailSubject }
+    $tplEB = [string](& $getVal 'EmailBodyTemplate' $defTpl.EmailBody); if ([string]::IsNullOrWhiteSpace($tplEB)) { $tplEB = $defTpl.EmailBody }
+    $tplSL = [string](& $getVal 'SlackTemplate' $defTpl.Slack); if ([string]::IsNullOrWhiteSpace($tplSL)) { $tplSL = $defTpl.Slack }
+    $tplTE = [string](& $getVal 'TeamsTemplate' $defTpl.Teams); if ([string]::IsNullOrWhiteSpace($tplTE)) { $tplTE = $defTpl.Teams }
+    $tplDI = [string](& $getVal 'DiscordTemplate' $defTpl.Discord); if ([string]::IsNullOrWhiteSpace($tplDI)) { $tplDI = $defTpl.Discord }
+    $script:NotificationTemplates = @{
+        EmailSubject = $tplES
+        EmailBody    = $tplEB
+        Slack        = $tplSL
+        Teams        = $tplTE
+        Discord      = $tplDI
+    }
+    if ($script:chkDeadMan) { $script:chkDeadMan.Checked = ConvertTo-AlertBool (& $getVal 'DeadManSwitchEnabled' $false) $false }
+    if ($script:numDeadManDays) {
+        $dmDays = 3
+        $rawDmDays = & $getVal 'DeadManSwitchDays' 3
+        if ("$rawDmDays" -match '^\d+$') { $dmDays = [Math]::Min([Math]::Max([int]$rawDmDays, 1), 365) }
+        $script:numDeadManDays.Value = $dmDays
+    }
+    if ($script:cmbReportFormat) {
+        $rfVal = [string](& $getVal 'ReportFormat' 'HTML')
+        $rfIdx = 0
+        if ($rfVal -ieq 'PDF') { $rfIdx = 1 } elseif ($rfVal -ieq 'Both' -or $rfVal -ieq 'HTML + PDF' -or $rfVal -ieq 'HTML+PDF') { $rfIdx = 2 }
+        if ($rfIdx -lt $script:cmbReportFormat.Items.Count) { $script:cmbReportFormat.SelectedIndex = $rfIdx }
+    }
+    if ($script:chkReportTrend) { $script:chkReportTrend.Checked = ConvertTo-AlertBool (& $getVal 'ReportIncludeTrendSummary' $true) $true }
+    Update-NotifyPanelState
+
     # Continuous ransomware monitoring settings (ADV-03)
     $script:SuppressMonitorEvents = $true
     try {
@@ -3945,6 +4854,7 @@ function Save-Config {
                      $bytes, $null,
                      [System.Security.Cryptography.DataProtectionScope]::CurrentUser)
         [System.IO.File]::WriteAllBytes($script:ConfigPath, $enc)
+        $script:ActiveNotificationConfig = $cfg
         Write-Log "Settings saved (DPAPI-encrypted)." "OK"
     } catch {
         Write-Log "Could not save config: $_" "WARN"
@@ -4021,6 +4931,7 @@ function Load-Config {
 
         $rootCfg = $cfg
         if ($null -ne $sel) { $cfg = Merge-VaultIntoConfig -Config $rootCfg -Entry $sel }
+        $script:ActiveNotificationConfig = $cfg
         Apply-VaultSettingsToUI -Config $cfg
         Update-VaultSelector
         Write-Log "Last session settings restored from config." "OK"
@@ -4215,15 +5126,20 @@ function Enable-CFA {
 
 # ─── PROTECTION LAYER 5: Secondary copy ──────────────────────────────────────
 function Copy-VaultToSecondary {
-    param([string]$VhdPath, [string]$Destination)
+    param([string]$VhdPath, [string]$Destination, [int]$LimitKBps = 0)
     try {
         if (-not (Test-Path $Destination)) {
             New-Item -ItemType Directory -Path $Destination -Force | Out-Null
         }
         $fileName = Split-Path $VhdPath -Leaf
         $destFile = Join-Path $Destination $fileName
-        Write-Log "Copying vault to secondary location: $destFile"
-        Copy-Item -Path $VhdPath -Destination $destFile -Force -ErrorAction Stop
+        $throttleNote = if ($LimitKBps -gt 0) { " (throttled to $LimitKBps KB/s)" } else { "" }
+        Write-Log "Copying vault to secondary location: $destFile$throttleNote"
+        if ($LimitKBps -gt 0) {
+            Copy-FileWithThrottle -SourcePath $VhdPath -DestinationPath $destFile -LimitKBps $LimitKBps
+        } else {
+            Copy-Item -Path $VhdPath -Destination $destFile -Force -ErrorAction Stop
+        }
         Write-Log "Secondary copy complete — $destFile" "OK"
         return $true
     } catch {
@@ -4695,7 +5611,7 @@ function Get-OffsiteBaseName {
 }
 
 function Copy-VaultToOffsiteFolder {
-    param([string]$VhdPath, $Options, [int]$CopyNumber = 1, [string]$ObjectName = "")
+    param([string]$VhdPath, $Options, [int]$CopyNumber = 1, [string]$ObjectName = "", [int]$LimitKBps = 0)
     $provider = 'Folder'
     $localPath = ([string](Get-OffsiteProp $Options 'LocalPath' '')).Trim()
     $days = [int](Get-OffsiteProp $Options 'RetentionDays' 0)
@@ -4727,7 +5643,11 @@ function Copy-VaultToOffsiteFolder {
         $result.ObjectName = $fileName
         $result.Target = $destFile
         $srcLen = [long](Get-Item -LiteralPath $VhdPath -ErrorAction Stop).Length
-        Copy-Item -LiteralPath $VhdPath -Destination $destFile -Force -ErrorAction Stop
+        if ($LimitKBps -gt 0) {
+            Copy-FileWithThrottle -SourcePath $VhdPath -DestinationPath $destFile -LimitKBps $LimitKBps
+        } else {
+            Copy-Item -LiteralPath $VhdPath -Destination $destFile -Force -ErrorAction Stop
+        }
         $result.Created = $true
         $dstLen = [long](Get-Item -LiteralPath $destFile -ErrorAction Stop).Length
         if ($dstLen -ne $srcLen) {
@@ -5012,7 +5932,8 @@ function Invoke-OffsiteHttpPut {
         [hashtable]$Headers,
         [string]$FilePath,
         [long]$ContentLength = -1,
-        [int]$TimeoutMs = 3600000
+        [int]$TimeoutMs = 3600000,
+        [int]$LimitKBps = 0
     )
     $result = [PSCustomObject]@{ Success = $false; StatusCode = 0; ResponseBody = ''; ErrorMessage = '' }
     if ($ContentLength -lt 0) {
@@ -5044,7 +5965,11 @@ function Invoke-OffsiteHttpPut {
         $fs = $null
         try {
             $fs = [System.IO.File]::Open($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::Read)
-            $fs.CopyTo($reqStream, 65536)
+            if ($LimitKBps -gt 0) {
+                Copy-StreamWithThrottle -Source $fs -Destination $reqStream -LimitKBps $LimitKBps -BufferSize 65536
+            } else {
+                $fs.CopyTo($reqStream, 65536)
+            }
         } finally {
             if ($fs) { $fs.Dispose() }
             $reqStream.Dispose()
@@ -5117,7 +6042,8 @@ function Invoke-OffsiteS3Upload {
         [string]$VhdPath,
         $Options,
         [string]$ObjectName = "",
-        [int]$CopyNumber = 1
+        [int]$CopyNumber = 1,
+        [int]$LimitKBps = 0
     )
     $opts = Resolve-OffsiteOptions $Options
     $res = [PSCustomObject]@{
@@ -5167,7 +6093,7 @@ function Invoke-OffsiteS3Upload {
         }
         $sig = Get-OffsiteS3SignatureHeaders -Method 'PUT' -Uri $uri -Headers $headers -AccessKey $accessKey -SecretKey $secretKey -Region $region -Service 's3' -Now $now
         $headers['Authorization'] = $sig.Authorization
-        $http = Invoke-OffsiteHttpPut -Uri $uri.AbsoluteUri -Headers $headers -FilePath $VhdPath -ContentLength $size
+        $http = Invoke-OffsiteHttpPut -Uri $uri.AbsoluteUri -Headers $headers -FilePath $VhdPath -ContentLength $size -LimitKBps $LimitKBps
         if (-not $http.Success) {
             $detail = Get-OffsiteHttpErrorText $http
             throw "S3 Object Lock upload failed: $detail"
@@ -5189,7 +6115,8 @@ function Invoke-OffsiteAzureUpload {
         [string]$VhdPath,
         $Options,
         [string]$ObjectName = "",
-        [int]$CopyNumber = 1
+        [int]$CopyNumber = 1,
+        [int]$LimitKBps = 0
     )
     $opts = Resolve-OffsiteOptions $Options
     $res = [PSCustomObject]@{
@@ -5230,7 +6157,7 @@ function Invoke-OffsiteAzureUpload {
             'x-ms-immutability-policy-until-date' = $retainUtc.ToString('R', [System.Globalization.CultureInfo]::InvariantCulture)
             'x-ms-immutability-policy-mode' = 'locked'
         }
-        $http = Invoke-OffsiteHttpPut -Uri $uri.AbsoluteUri -Headers $headers -FilePath $VhdPath -ContentLength $size
+        $http = Invoke-OffsiteHttpPut -Uri $uri.AbsoluteUri -Headers $headers -FilePath $VhdPath -ContentLength $size -LimitKBps $LimitKBps
         if (-not $http.Success) {
             $detail = Get-OffsiteHttpErrorText $http
             throw "Azure immutable blob upload failed: $detail"
@@ -5252,7 +6179,8 @@ function Invoke-OffsiteCopy {
         [string]$VhdPath,
         $Options = $null,
         [string]$StatusPath = "",
-        [int]$CopyNumber = 0
+        [int]$CopyNumber = 0,
+        [int]$LimitKBps = 0
     )
     if ([string]::IsNullOrWhiteSpace($StatusPath)) { $StatusPath = Get-OffsiteStatusPath }
     $opts = Resolve-OffsiteOptions $Options
@@ -5291,15 +6219,15 @@ function Invoke-OffsiteCopy {
     try {
         switch ($provider) {
             'Folder' {
-                $upload = Copy-VaultToOffsiteFolder -VhdPath $VhdPath -Options $opts -CopyNumber $next
+                $upload = Copy-VaultToOffsiteFolder -VhdPath $VhdPath -Options $opts -CopyNumber $next -LimitKBps $LimitKBps
             }
             'S3' {
                 $name = New-OffsiteCopyObjectName -VhdPath $VhdPath -CopyNumber $next
-                $upload = Invoke-OffsiteS3Upload -VhdPath $VhdPath -Options $opts -ObjectName $name -CopyNumber $next
+                $upload = Invoke-OffsiteS3Upload -VhdPath $VhdPath -Options $opts -ObjectName $name -CopyNumber $next -LimitKBps $LimitKBps
             }
             'Azure' {
                 $name = New-OffsiteCopyObjectName -VhdPath $VhdPath -CopyNumber $next
-                $upload = Invoke-OffsiteAzureUpload -VhdPath $VhdPath -Options $opts -ObjectName $name -CopyNumber $next
+                $upload = Invoke-OffsiteAzureUpload -VhdPath $VhdPath -Options $opts -ObjectName $name -CopyNumber $next -LimitKBps $LimitKBps
             }
             default {
                 $upload = [PSCustomObject]@{
@@ -5918,9 +6846,9 @@ function Test-VaultSpace {
 
 # ─── BACKUP HISTORY ───────────────────────────────────────────────────────────
 function Add-BackupHistory {
-    param([string]$Status, [string]$Dest, [int]$FileCount, [string]$Duration, [string]$Details = "")
+    param([string]$Status, [string]$Dest, [int]$FileCount, [string]$Duration, [string]$Details = "", [double]$SizeMB = 0)
     try {
-        $entry = [PSCustomObject]@{
+        $entryProps = [ordered]@{
             Date     = (Get-Date -Format 'yyyy-MM-dd HH:mm:ss')
             Status   = $Status
             Files    = $FileCount
@@ -5928,6 +6856,10 @@ function Add-BackupHistory {
             Dest     = $Dest
             Details  = $Details
         }
+        if ($PSBoundParameters.ContainsKey('SizeMB')) {
+            $entryProps['SizeMB'] = [Math]::Round([double]$SizeMB, 2)
+        }
+        $entry = [PSCustomObject]$entryProps
         $history = @()
         if (Test-Path $script:HistoryPath) {
             # Assign before wrapping: in Windows PowerShell 5.1, ConvertFrom-Json
@@ -7796,11 +8728,17 @@ function Invoke-RansomwareAlert {
     if (Get-Command Write-EventNotification -ErrorAction SilentlyContinue) {
         try { Write-EventNotification "SecureVault ransomware monitor alert [$Kind]: $Message" "Warning" } catch { }
     }
-    $url = ''
-    $webVar = Get-Variable -Name txtWebhook -Scope Script -ErrorAction SilentlyContinue
-    if ($webVar -and $webVar.Value) { $url = [string]$webVar.Value.Text.Trim() }
-    if ($url -and (Get-Command Send-WebhookAlert -ErrorAction SilentlyContinue)) {
-        try { Send-WebhookAlert -Url $url -Message "SecureVault ALERT [$Kind]: $Message" } catch { }
+    if (Get-Command Send-SecureVaultAlert -ErrorAction SilentlyContinue) {
+        try {
+            $null = Send-SecureVaultAlert -Severity "Critical" -Title "Ransomware monitor alert [$Kind]" -Message $Message -Config $null
+        } catch { }
+    } else {
+        $url = ''
+        $webVar = Get-Variable -Name txtWebhook -Scope Script -ErrorAction SilentlyContinue
+        if ($webVar -and $webVar.Value) { $url = [string]$webVar.Value.Text.Trim() }
+        if ($url -and (Get-Command Send-WebhookAlert -ErrorAction SilentlyContinue)) {
+            try { Send-WebhookAlert -Url $url -Message "SecureVault ALERT [$Kind]: $Message" } catch { }
+        }
     }
     if (Get-Command Show-BalloonTip -ErrorAction SilentlyContinue) {
         try { Show-BalloonTip "Ransomware Monitor Alert" $Message "Error" } catch { }
@@ -9955,7 +10893,8 @@ function Lock-VaultVHD {
         [string]$SecondaryPath = "",
         [bool]$ApplyWorm = $false,
         [object]$OffsiteOptions = $null,
-        [string]$OffsiteStatusPath = ""
+        [string]$OffsiteStatusPath = "",
+        [int]$BandwidthLimitKBps = 0
     )
 
     $warnings = New-Object System.Collections.Generic.List[string]
@@ -9992,14 +10931,14 @@ function Lock-VaultVHD {
         }
     }
     if (-not [string]::IsNullOrWhiteSpace($SecondaryPath)) {
-        if (-not (Copy-VaultToSecondary -VhdPath $VhdPath -Destination $SecondaryPath)) {
+        if (-not (Copy-VaultToSecondary -VhdPath $VhdPath -Destination $SecondaryPath -LimitKBps $BandwidthLimitKBps)) {
             $warnings.Add("Secondary vault copy failed: $SecondaryPath")
         }
     }
     $offsiteResult = $null
     if ($null -ne $OffsiteOptions) {
         try {
-            $offsiteResult = Invoke-OffsiteCopy -VhdPath $VhdPath -Options $OffsiteOptions -StatusPath $OffsiteStatusPath
+            $offsiteResult = Invoke-OffsiteCopy -VhdPath $VhdPath -Options $OffsiteOptions -StatusPath $OffsiteStatusPath -LimitKBps $BandwidthLimitKBps
             if ($null -ne $offsiteResult -and -not [bool]$offsiteResult.Skipped) {
                 if ([bool]$offsiteResult.Success -and [bool]$offsiteResult.Created) {
                     Write-Log ("Offsite copy #" + $offsiteResult.CopyNumber + " complete: " + $offsiteResult.Message) "OK"
@@ -10031,36 +10970,817 @@ function Lock-VaultVHD {
 }
 
 # ─── WEBHOOK / EMAIL ALERT ─────────────────────────────────────────────────────
+# ── ADV-11: notification templates, severity policy, quiet hours ─────────────
+function Get-DefaultNotificationTemplates {
+    return @{
+        EmailSubject = '[SecureVault] {Severity}: {Title}'
+        EmailBody    = "SecureVault Backup Tool notification`n`nSeverity: {Severity}`nEvent: {Title}`nProfile: {Profile}`nVault: {Vault}`nTime: {Timestamp}`n`n{Message}`n`n--`nComplex To Easy - SecureVault Backup Tool"
+        Slack        = "*{Severity}* {Title}`n{Message}"
+        Teams        = "**{Severity}** {Title}`n`n{Message}"
+        Discord      = "**{Severity}** {Title}`n{Message}"
+    }
+}
+
+function Normalize-AlertSeverity {
+    param([string]$Severity)
+    $s = if ($null -eq $Severity) { "" } else { $Severity.Trim().ToLowerInvariant() }
+    if ($s -match '^(critical|crit|error|err|alert|high|fatal)$') { return 'Critical' }
+    if ($s -match '^(warn|warning|medium)$') { return 'Warning' }
+    return 'Info'
+}
+
+function Get-AlertSeverityRank {
+    param([string]$Severity)
+    $s = Normalize-AlertSeverity $Severity
+    if ($s -eq 'Critical') { return 3 }
+    if ($s -eq 'Warning') { return 2 }
+    return 1
+}
+
+function Test-QuietTimeValue {
+    param([string]$Value)
+    if ($null -eq $Value) { return $false }
+    return ($Value.Trim() -match '^([01]?\d|2[0-3]):[0-5]\d$')
+}
+
+function ConvertTo-MinutesOfDay {
+    param([string]$Value)
+    if (-not (Test-QuietTimeValue $Value)) { return $null }
+    $parts = $Value.Trim().Split(':')
+    return ([int]$parts[0] * 60 + [int]$parts[1])
+}
+
+function Test-QuietHours {
+    param(
+        [datetime]$Now = (Get-Date),
+        [string]$Start = '22:00',
+        [string]$End = '07:00',
+        [bool]$Enabled = $true
+    )
+    if (-not $Enabled) { return $false }
+    $s = ConvertTo-MinutesOfDay $Start
+    $e = ConvertTo-MinutesOfDay $End
+    if ($null -eq $s -or $null -eq $e -or $s -eq $e) { return $false }
+    $m = ([int]$Now.Hour * 60 + [int]$Now.Minute)
+    if ($s -lt $e) { return ($m -ge $s -and $m -lt $e) }
+    return ($m -ge $s -or $m -lt $e)
+}
+
+function Get-AlertConfigValue {
+    param($Config, [string]$Name, $Default = $null)
+    if ($null -eq $Config) { return $Default }
+    if ($Config -is [System.Collections.IDictionary]) {
+        if ($Config.Contains($Name)) {
+            $v = $Config[$Name]
+            if ($null -ne $v) { return $v }
+        }
+        return $Default
+    }
+    $m = @($Config.PSObject.Properties.Match($Name))
+    if ($m.Count -gt 0) {
+        $v = $m[0].Value
+        if ($null -ne $v) { return $v }
+    }
+    return $Default
+}
+
+function ConvertTo-AlertBool {
+    param($Value, [bool]$Default = $false)
+    if ($null -eq $Value) { return $Default }
+    if ($Value -is [bool]) { return $Value }
+    $s = ([string]$Value).Trim().ToLowerInvariant()
+    if ($s -in @('true', '1', 'yes', 'on')) { return $true }
+    if ($s -in @('false', '0', 'no', 'off', '')) { return $false }
+    return [bool]$Value
+}
+
+function Get-NotificationSettings {
+    param($Config = $null)
+    $def = Get-DefaultNotificationTemplates
+    $src = $Config
+    if ($null -eq $src) {
+        $activeVar = Get-Variable -Name ActiveNotificationConfig -Scope Script -ErrorAction SilentlyContinue
+        if ($activeVar -and $null -ne $activeVar.Value) {
+            $src = $activeVar.Value
+        } elseif (-not $script:SilentMode) {
+            try {
+                $webVar = Get-Variable -Name txtWebhook -Scope Script -ErrorAction SilentlyContinue
+                if ($webVar -and $webVar.Value -and (Get-Command Get-VaultSettingsFromUI -ErrorAction SilentlyContinue)) {
+                    $src = Get-VaultSettingsFromUI
+                }
+            } catch { $src = $null }
+        }
+    }
+    $sev = Normalize-AlertSeverity ([string](Get-AlertConfigValue $src 'AlertMinSeverity' 'Info'))
+    $qStart = [string](Get-AlertConfigValue $src 'QuietHoursStart' '22:00')
+    if (-not (Test-QuietTimeValue $qStart)) { $qStart = '22:00' }
+    $qEnd = [string](Get-AlertConfigValue $src 'QuietHoursEnd' '07:00')
+    if (-not (Test-QuietTimeValue $qEnd)) { $qEnd = '07:00' }
+    $smtpPort = 587
+    $rawPort = Get-AlertConfigValue $src 'EmailSmtpPort' 587
+    if ("$rawPort" -match '^\d+$' -and [int]$rawPort -ge 1 -and [int]$rawPort -le 65535) { $smtpPort = [int]$rawPort }
+    $dmDays = 3
+    $rawDays = Get-AlertConfigValue $src 'DeadManSwitchDays' 3
+    if ("$rawDays" -match '^\d+$') { $dmDays = [Math]::Min([Math]::Max([int]$rawDays, 1), 365) }
+    $rf = ([string](Get-AlertConfigValue $src 'ReportFormat' 'HTML')).Trim()
+    if ($rf -ieq 'PDF') { $rf = 'PDF' }
+    elseif ($rf -ieq 'Both' -or $rf -ieq 'HTML + PDF' -or $rf -ieq 'HTML+PDF' -or $rf -ieq 'HTML/PDF') { $rf = 'Both' }
+    else { $rf = 'HTML' }
+    $tplES = [string](Get-AlertConfigValue $src 'EmailSubjectTemplate' $def.EmailSubject); if ([string]::IsNullOrWhiteSpace($tplES)) { $tplES = $def.EmailSubject }
+    $tplEB = [string](Get-AlertConfigValue $src 'EmailBodyTemplate' $def.EmailBody); if ([string]::IsNullOrWhiteSpace($tplEB)) { $tplEB = $def.EmailBody }
+    $tplSL = [string](Get-AlertConfigValue $src 'SlackTemplate' $def.Slack); if ([string]::IsNullOrWhiteSpace($tplSL)) { $tplSL = $def.Slack }
+    $tplTE = [string](Get-AlertConfigValue $src 'TeamsTemplate' $def.Teams); if ([string]::IsNullOrWhiteSpace($tplTE)) { $tplTE = $def.Teams }
+    $tplDI = [string](Get-AlertConfigValue $src 'DiscordTemplate' $def.Discord); if ([string]::IsNullOrWhiteSpace($tplDI)) { $tplDI = $def.Discord }
+    return @{
+        WebhookUrl                = ([string](Get-AlertConfigValue $src 'WebhookUrl' '')).Trim()
+        AlertMinSeverity          = $sev
+        QuietHoursEnabled         = ConvertTo-AlertBool (Get-AlertConfigValue $src 'QuietHoursEnabled' $false) $false
+        QuietHoursStart           = $qStart
+        QuietHoursEnd             = $qEnd
+        EmailEnabled              = ConvertTo-AlertBool (Get-AlertConfigValue $src 'EmailEnabled' $false) $false
+        EmailSmtpServer           = ([string](Get-AlertConfigValue $src 'EmailSmtpServer' '')).Trim()
+        EmailSmtpPort             = $smtpPort
+        EmailUseSsl               = ConvertTo-AlertBool (Get-AlertConfigValue $src 'EmailUseSsl' $true) $true
+        EmailFrom                 = ([string](Get-AlertConfigValue $src 'EmailFrom' '')).Trim()
+        EmailTo                   = ([string](Get-AlertConfigValue $src 'EmailTo' '')).Trim()
+        EmailUsername             = ([string](Get-AlertConfigValue $src 'EmailUsername' '')).Trim()
+        EmailPassword             = [string](Get-AlertConfigValue $src 'EmailPassword' '')
+        EmailSubjectTemplate      = $tplES
+        EmailBodyTemplate         = $tplEB
+        SlackTemplate             = $tplSL
+        TeamsTemplate             = $tplTE
+        DiscordTemplate           = $tplDI
+        DeadManSwitchEnabled      = ConvertTo-AlertBool (Get-AlertConfigValue $src 'DeadManSwitchEnabled' $false) $false
+        DeadManSwitchDays         = $dmDays
+        ReportFormat              = $rf
+        ReportIncludeTrendSummary = ConvertTo-AlertBool (Get-AlertConfigValue $src 'ReportIncludeTrendSummary' $true) $true
+    }
+}
+
+function Expand-NotificationTemplate {
+    param([string]$Template, [hashtable]$Tokens = $null)
+    if ($null -eq $Template) { return '' }
+    $out = [string]$Template
+    if ($null -eq $Tokens) { return $out }
+    foreach ($k in @($Tokens.Keys)) {
+        $out = $out.Replace(('{' + [string]$k + '}'), [string]$Tokens[$k])
+    }
+    return $out
+}
+
+function New-NotificationTokens {
+    param(
+        [string]$Title = '',
+        [string]$Message = '',
+        [string]$Severity = 'Info',
+        [datetime]$Now = (Get-Date),
+        [string]$Profile = '',
+        [string]$Vault = '',
+        [hashtable]$Extra = $null
+    )
+    $sev = Normalize-AlertSeverity $Severity
+    if ([string]::IsNullOrWhiteSpace($Profile)) {
+        $pv = Get-Variable -Name CurrentProfile -Scope Script -ErrorAction SilentlyContinue
+        if ($pv -and $pv.Value) { $Profile = [string]$pv.Value } else { $Profile = 'Default' }
+    }
+    if ([string]::IsNullOrWhiteSpace($Vault)) {
+        $vv = Get-Variable -Name SelectedVaultName -Scope Script -ErrorAction SilentlyContinue
+        if ($vv -and $vv.Value) { $Vault = [string]$vv.Value } else { $Vault = 'Main Vault' }
+    }
+    $tokens = @{
+        Severity  = $sev
+        Title     = [string]$Title
+        Message   = [string]$Message
+        Timestamp = $Now.ToString('yyyy-MM-dd HH:mm:ss')
+        Date      = $Now.ToString('yyyy-MM-dd')
+        Time      = $Now.ToString('HH:mm:ss')
+        Profile   = $Profile
+        Vault     = $Vault
+        Tool      = 'SecureVault Backup Tool'
+    }
+    if ($null -ne $Extra) {
+        foreach ($k in @($Extra.Keys)) { $tokens[[string]$k] = [string]$Extra[$k] }
+    }
+    return $tokens
+}
+
+function Get-WebhookChannel {
+    param([string]$Url)
+    if ([string]::IsNullOrWhiteSpace($Url)) { return 'Generic' }
+    $u = $Url.ToLowerInvariant()
+    if ($u -match 'hooks\.slack\.com') { return 'Slack' }
+    if ($u -match '(discord|discordapp)\.com') { return 'Discord' }
+    if ($u -match 'webhook\.office\.com|outlook\.office\.com|office\.com/webhook|teams\.microsoft\.com|logic\.azure\.com') { return 'Teams' }
+    return 'Generic'
+}
+
+function New-WebhookPayload {
+    param(
+        [string]$Channel = 'Generic',
+        [string]$Title = 'SecureVault Alert',
+        [string]$Message = '',
+        [string]$Severity = 'Info',
+        [string]$Template = '',
+        [hashtable]$Tokens = $null,
+        [datetime]$Now = (Get-Date)
+    )
+    $ch = ([string]$Channel).Trim()
+    if ($ch -ine 'Slack' -and $ch -ine 'Teams' -and $ch -ine 'Discord') { $ch = 'Generic' }
+    $sev = Normalize-AlertSeverity $Severity
+    $def = Get-DefaultNotificationTemplates
+    $baseTokens = New-NotificationTokens -Title $Title -Message $Message -Severity $sev -Now $Now
+    if ($null -ne $Tokens) {
+        foreach ($k in @($Tokens.Keys)) { $baseTokens[[string]$k] = [string]$Tokens[$k] }
+    }
+    $tpl = $Template
+    if ([string]::IsNullOrWhiteSpace($tpl)) {
+        if ($ch -eq 'Slack') { $tpl = $def.Slack }
+        elseif ($ch -eq 'Teams') { $tpl = $def.Teams }
+        elseif ($ch -eq 'Discord') { $tpl = $def.Discord }
+        else { $tpl = "{Severity}: {Title}`n{Message}" }
+    }
+    $rendered = Expand-NotificationTemplate -Template $tpl -Tokens $baseTokens
+    if ($ch -eq 'Slack') {
+        return @{ text = $rendered }
+    }
+    if ($ch -eq 'Discord') {
+        return @{ content = $rendered; username = 'SecureVault' }
+    }
+    if ($ch -eq 'Teams') {
+        $color = '00C8A0'
+        if ($sev -eq 'Warning') { $color = 'FFB020' }
+        elseif ($sev -eq 'Critical') { $color = 'FF5064' }
+        return @{
+            '@type'      = 'MessageCard'
+            '@context'   = 'https://schema.org/extensions'
+            summary      = [string]$Title
+            themeColor   = $color
+            title        = [string]$Title
+            text         = $rendered
+        }
+    }
+    return @{
+        text     = $rendered
+        content  = $rendered
+        title    = [string]$Title
+        severity = $sev
+    }
+}
+
 function Send-WebhookAlert {
-    param([string]$Url, [string]$Message)
-    if ([string]::IsNullOrWhiteSpace($Url)) { return }
+    param(
+        [string]$Url,
+        [string]$Message,
+        [string]$Title = 'SecureVault Alert',
+        [string]$Severity = 'Info',
+        [string]$Channel = '',
+        [string]$Template = '',
+        [hashtable]$Tokens = $null,
+        [datetime]$Now = (Get-Date)
+    )
+    if ([string]::IsNullOrWhiteSpace($Url)) { return $false }
+    $ch = $Channel
+    if ([string]::IsNullOrWhiteSpace($ch)) { $ch = Get-WebhookChannel $Url }
     try {
-        $body = @{ text = $Message; content = $Message } | ConvertTo-Json
+        $payload = New-WebhookPayload -Channel $ch -Title $Title -Message $Message -Severity $Severity -Template $Template -Tokens $Tokens -Now $Now
+        $body = $payload | ConvertTo-Json -Depth 6
         Invoke-RestMethod -Uri $Url -Method Post -Body $body -ContentType "application/json" -TimeoutSec 15 -ErrorAction Stop
-        Write-Log "Webhook alert sent." "OK"
+        Write-Log "Webhook alert sent ($ch)." "OK"
+        return $true
     } catch {
         Write-Log "Webhook alert failed: $_" "WARN"
+        return $false
     }
 }
 
 function Send-EmailAlert {
-    param([string]$To, [string]$SmtpServer, [string]$From, [string]$SmtpPwd, [string]$Subject, [string]$Body)
-    if ([string]::IsNullOrWhiteSpace($To) -or [string]::IsNullOrWhiteSpace($SmtpServer)) { return }
+    param(
+        [string]$To,
+        [string]$SmtpServer,
+        [string]$From,
+        [string]$SmtpPwd,
+        [string]$Subject,
+        [string]$Body,
+        [int]$Port = 587,
+        [string]$Username = "",
+        [bool]$UseSsl = $true,
+        [int]$TimeoutMs = 15000
+    )
+    if ([string]::IsNullOrWhiteSpace($To) -or [string]::IsNullOrWhiteSpace($SmtpServer)) { return $false }
+    $fromAddr = $From
+    if ([string]::IsNullOrWhiteSpace($fromAddr)) { $fromAddr = $Username }
+    if ([string]::IsNullOrWhiteSpace($fromAddr)) {
+        Write-Log "Email alert skipped: no From address configured." "WARN"
+        return $false
+    }
+    $msg = $null
+    $cli = $null
     try {
-        $msg = New-Object System.Net.Mail.MailMessage($From, $To, $Subject, $Body)
-        $cli = New-Object System.Net.Mail.SmtpClient($SmtpServer, 587)
-        $cli.EnableSsl = $true
-        $cli.Credentials = New-Object System.Net.NetworkCredential($From, $SmtpPwd)
+        $msg = New-Object System.Net.Mail.MailMessage
+        $msg.From = New-Object System.Net.Mail.MailAddress($fromAddr)
+        $recipients = @(([string]$To -split '[,;]') | ForEach-Object { $_.Trim() } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+        foreach ($r in $recipients) { $msg.To.Add((New-Object System.Net.Mail.MailAddress($r))) }
+        if (@($msg.To).Count -eq 0) { throw "No valid recipients." }
+        $msg.Subject = $Subject
+        $msg.Body = $Body
+        $msg.SubjectEncoding = [System.Text.Encoding]::UTF8
+        $msg.BodyEncoding = [System.Text.Encoding]::UTF8
+        $cli = New-Object System.Net.Mail.SmtpClient($SmtpServer, $Port)
+        $cli.EnableSsl = $UseSsl
+        if ($TimeoutMs -gt 0) { $cli.Timeout = $TimeoutMs }
+        if (-not [string]::IsNullOrWhiteSpace($Username) -or -not [string]::IsNullOrWhiteSpace($SmtpPwd)) {
+            $userName = if ([string]::IsNullOrWhiteSpace($Username)) { $fromAddr } else { $Username }
+            $cli.Credentials = New-Object System.Net.NetworkCredential($userName, $SmtpPwd)
+        }
         $cli.Send($msg)
         Write-Log "Email alert sent to $To." "OK"
+        return $true
     } catch {
         Write-Log "Email alert failed: $_" "WARN"
+        return $false
+    } finally {
+        if ($null -ne $msg) { try { $msg.Dispose() } catch { } }
+        if ($null -ne $cli) { try { $cli.Dispose() } catch { } }
     }
+}
+
+function Send-SecureVaultAlert {
+    param(
+        [string]$Severity = 'Info',
+        [string]$Title = 'SecureVault Alert',
+        [string]$Message = '',
+        $Config = $null,
+        [datetime]$Now = (Get-Date),
+        [switch]$Force,
+        [switch]$NoWebhook,
+        [switch]$NoEmail,
+        [hashtable]$Tokens = $null
+    )
+    $sev = Normalize-AlertSeverity $Severity
+    $settings = Get-NotificationSettings -Config $Config
+    $rank = Get-AlertSeverityRank $sev
+    $minRank = Get-AlertSeverityRank ([string]$settings.AlertMinSeverity)
+    $result = [PSCustomObject]@{
+        Sent = $false; Suppressed = $false; Reason = ''; Severity = $sev
+        Channel = ''; WebhookSent = $false; EmailSent = $false; QuietHours = $false
+    }
+    if (-not $Force -and $rank -lt $minRank) {
+        $result.Suppressed = $true
+        $result.Reason = "Below configured minimum severity ($($settings.AlertMinSeverity))."
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { try { Write-Log ("Alert suppressed by severity policy: $Title ($($result.Reason))") "INFO" } catch { } }
+        return $result
+    }
+    $quiet = Test-QuietHours -Now $Now -Start ([string]$settings.QuietHoursStart) -End ([string]$settings.QuietHoursEnd) -Enabled ([bool]$settings.QuietHoursEnabled)
+    if ($quiet -and $rank -lt 3 -and -not $Force) {
+        $result.Suppressed = $true
+        $result.QuietHours = $true
+        $result.Reason = "Quiet hours ($($settings.QuietHoursStart)-$($settings.QuietHoursEnd))."
+        if (Get-Command Write-Log -ErrorAction SilentlyContinue) { try { Write-Log ("Alert suppressed by quiet hours: $Title ($($result.Reason))") "INFO" } catch { } }
+        return $result
+    }
+    $allTokens = New-NotificationTokens -Title $Title -Message $Message -Severity $sev -Now $Now
+    if ($null -ne $Tokens) {
+        foreach ($k in @($Tokens.Keys)) { $allTokens[[string]$k] = [string]$Tokens[$k] }
+    }
+    $attempted = $false
+    if (-not $NoWebhook -and -not [string]::IsNullOrWhiteSpace([string]$settings.WebhookUrl)) {
+        $attempted = $true
+        $channel = Get-WebhookChannel ([string]$settings.WebhookUrl)
+        $result.Channel = $channel
+        $tpl = [string]$settings.SlackTemplate
+        if ($channel -eq 'Teams') { $tpl = [string]$settings.TeamsTemplate }
+        elseif ($channel -eq 'Discord') { $tpl = [string]$settings.DiscordTemplate }
+        elseif ($channel -eq 'Generic') { $tpl = [string]$settings.SlackTemplate }
+        $result.WebhookSent = [bool](Send-WebhookAlert -Url ([string]$settings.WebhookUrl) -Message $Message -Title $Title -Severity $sev -Channel $channel -Template $tpl -Tokens $allTokens -Now $Now)
+    }
+    if (-not $NoEmail -and [bool]$settings.EmailEnabled -and -not [string]::IsNullOrWhiteSpace([string]$settings.EmailTo) -and -not [string]::IsNullOrWhiteSpace([string]$settings.EmailSmtpServer)) {
+        $attempted = $true
+        $subject = Expand-NotificationTemplate -Template ([string]$settings.EmailSubjectTemplate) -Tokens $allTokens
+        $body = Expand-NotificationTemplate -Template ([string]$settings.EmailBodyTemplate) -Tokens $allTokens
+        $result.EmailSent = [bool](Send-EmailAlert -To ([string]$settings.EmailTo) -SmtpServer ([string]$settings.EmailSmtpServer) -From ([string]$settings.EmailFrom) -SmtpPwd ([string]$settings.EmailPassword) -Subject $subject -Body $body -Port ([int]$settings.EmailSmtpPort) -Username ([string]$settings.EmailUsername) -UseSsl ([bool]$settings.EmailUseSsl))
+    }
+    $result.Sent = ([bool]$result.WebhookSent -or [bool]$result.EmailSent)
+    if ($result.Sent) { $result.Reason = 'Delivered.' }
+    elseif (-not $attempted) { $result.Reason = 'No notification channel configured.' }
+    else { $result.Reason = 'Notification delivery failed.' }
+    return $result
+}
+
+# ── ADV-11: backup trend summaries ───────────────────────────────────────────
+function Get-TrendEntryProperty {
+    param($Entry, [string]$Name, $Default = $null)
+    if ($null -eq $Entry) { return $Default }
+    if ($Entry -is [System.Collections.IDictionary]) {
+        if ($Entry.Contains($Name)) {
+            $v = $Entry[$Name]
+            if ($null -ne $v) { return $v }
+        }
+        return $Default
+    }
+    $m = @($Entry.PSObject.Properties.Match($Name))
+    if ($m.Count -gt 0) {
+        $v = $m[0].Value
+        if ($null -ne $v) { return $v }
+    }
+    return $Default
+}
+
+function ConvertTo-TrendDate {
+    param([string]$Value)
+    if ([string]::IsNullOrWhiteSpace($Value)) { return $null }
+    $dt = [datetime]::MinValue
+    if ([datetime]::TryParse($Value, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::None, [ref]$dt)) { return $dt }
+    return $null
+}
+
+function ConvertTo-DurationSeconds {
+    param($Value)
+    if ($null -eq $Value) { return 0.0 }
+    if ($Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]) { return [double]$Value }
+    $s = ([string]$Value).Trim()
+    if ([string]::IsNullOrWhiteSpace($s)) { return 0.0 }
+    if ($s -match '^\d+(\.\d+)?$') { return [double]$s }
+    if ($s -match '^(\d+):(\d{1,2}):(\d{1,2})$') { return ([double]$Matches[1] * 3600 + [double]$Matches[2] * 60 + [double]$Matches[3]) }
+    if ($s -match '^(\d+):(\d{1,2})$') { return ([double]$Matches[1] * 60 + [double]$Matches[2]) }
+    $total = 0.0
+    $matched = $false
+    if ($s -match '(?i)(\d+(?:\.\d+)?)\s*h') { $total += [double]$Matches[1] * 3600; $matched = $true }
+    if ($s -match '(?i)(\d+(?:\.\d+)?)\s*m(?!s)') { $total += [double]$Matches[1] * 60; $matched = $true }
+    if ($s -match '(?i)(\d+(?:\.\d+)?)\s*s') { $total += [double]$Matches[1]; $matched = $true }
+    if ($matched) { return $total }
+    return 0.0
+}
+
+function Get-BackupTrendSummary {
+    param($History = $null, [int]$MaxEntries = 25)
+    $entries = @()
+    if ($null -eq $History) {
+        if (Get-Command Get-BackupHistory -ErrorAction SilentlyContinue) { $entries = @(Get-BackupHistory) }
+    } else { $entries = @($History) }
+    $clean = New-Object System.Collections.Generic.List[object]
+    foreach ($e in $entries) { if ($null -ne $e) { $clean.Add($e) | Out-Null } }
+    if ($MaxEntries -gt 0 -and $clean.Count -gt $MaxEntries) {
+        $trimmed = New-Object System.Collections.Generic.List[object]
+        for ($i = 0; $i -lt $MaxEntries; $i++) { $trimmed.Add($clean[$i]) | Out-Null }
+        $clean = $trimmed
+    }
+    $totalRuns = $clean.Count
+    $okEntries = New-Object System.Collections.Generic.List[object]
+    $warnings = 0
+    $lastSuccessDate = $null
+    $oldestDate = $null
+    foreach ($e in $clean) {
+        $status = ([string](Get-TrendEntryProperty $e 'Status' '')).Trim()
+        $dt = ConvertTo-TrendDate ([string](Get-TrendEntryProperty $e 'Date' ''))
+        if ($null -ne $dt) {
+            if ($null -eq $oldestDate -or $dt -lt $oldestDate) { $oldestDate = $dt }
+        }
+        if ($status -ieq 'OK') {
+            $okEntries.Add($e) | Out-Null
+            if ($null -ne $dt -and ($null -eq $lastSuccessDate -or $dt -gt $lastSuccessDate)) { $lastSuccessDate = $dt }
+        } elseif ($status -match '(?i)WARN|ERR|FAIL|ABORT|ALERT') {
+            $warnings++
+        }
+    }
+    $okCount = $okEntries.Count
+    $durSum = 0.0
+    $fileSum = 0.0
+    $sizeSum = 0.0
+    $sizeCount = 0
+    $latestDur = $null
+    $latestFiles = $null
+    $latestSize = $null
+    foreach ($e in $okEntries) {
+        $dur = ConvertTo-DurationSeconds (Get-TrendEntryProperty $e 'Duration' '')
+        $durSum += $dur
+        if ($null -eq $latestDur) { $latestDur = $dur }
+        $filesRaw = Get-TrendEntryProperty $e 'Files' 0
+        $files = 0
+        if ("$filesRaw" -match '^\d+$') { $files = [int]$filesRaw }
+        $fileSum += $files
+        if ($null -eq $latestFiles) { $latestFiles = $files }
+        $size = $null
+        $sizeRaw = Get-TrendEntryProperty $e 'SizeMB' $null
+        if ($null -ne $sizeRaw -and "$sizeRaw" -match '^\d+(\.\d+)?$') {
+            $size = [double]$sizeRaw
+        } else {
+            $sizeBytesRaw = Get-TrendEntryProperty $e 'SizeBytes' $null
+            if ($null -ne $sizeBytesRaw -and "$sizeBytesRaw" -match '^\d+$') { $size = [Math]::Round(([double]$sizeBytesRaw / 1MB), 2) }
+        }
+        if ($null -ne $size) {
+            $sizeSum += $size
+            $sizeCount++
+            if ($null -eq $latestSize) { $latestSize = $size }
+        }
+    }
+    $avgDur = if ($okCount -gt 0) { [Math]::Round(($durSum / $okCount), 2) } else { 0 }
+    $avgFiles = if ($okCount -gt 0) { [Math]::Round(($fileSum / $okCount), 2) } else { 0 }
+    $avgSize = if ($sizeCount -gt 0) { [Math]::Round(($sizeSum / $sizeCount), 2) } else { 0 }
+    $latestDurVal = if ($null -eq $latestDur) { 0 } else { [Math]::Round([double]$latestDur, 2) }
+    $latestFilesVal = if ($null -eq $latestFiles) { 0 } else { [int]$latestFiles }
+    $latestSizeVal = if ($null -eq $latestSize) { 0 } else { [Math]::Round([double]$latestSize, 2) }
+    $summary = 'No backup history available.'
+    if ($totalRuns -gt 0) {
+        $parts = New-Object System.Collections.Generic.List[string]
+        $parts.Add("$okCount successful backup(s)") | Out-Null
+        if ($warnings -gt 0) { $parts.Add("$warnings warning/error event(s)") | Out-Null }
+        if ($okCount -gt 0) {
+            $parts.Add("avg ${avgDur}s / latest ${latestDurVal}s") | Out-Null
+            $parts.Add("avg $avgFiles / latest $latestFilesVal changed files") | Out-Null
+            if ($sizeCount -gt 0) { $parts.Add("avg $avgSize MB / latest $latestSizeVal MB") | Out-Null }
+            else { $parts.Add("size data not recorded yet") | Out-Null }
+        }
+        $summary = @($parts.ToArray()) -join ' | '
+    }
+    return [PSCustomObject]@{
+        TotalRuns             = $totalRuns
+        SuccessfulBackups     = $okCount
+        FailedOrWarningCount  = $warnings
+        WarningCount          = $warnings
+        AvgDurationSeconds    = $avgDur
+        LatestDurationSeconds = $latestDurVal
+        AvgChangedFiles       = $avgFiles
+        LatestChangedFiles    = $latestFilesVal
+        AvgFiles              = $avgFiles
+        LatestFiles           = $latestFilesVal
+        AvgSizeMB             = $avgSize
+        LatestSizeMB          = $latestSizeVal
+        SizeDataPoints        = $sizeCount
+        LastSuccessDate       = if ($null -ne $lastSuccessDate) { $lastSuccessDate.ToString('yyyy-MM-dd HH:mm:ss') } else { '' }
+        OldestDate            = if ($null -ne $oldestDate) { $oldestDate.ToString('yyyy-MM-dd HH:mm:ss') } else { '' }
+        Summary               = $summary
+    }
+}
+
+# ── ADV-11: dead-man's-switch ────────────────────────────────────────────────
+function Get-DeadManSwitchStatePath {
+    param([string]$HistoryPath = '')
+    if ([string]::IsNullOrWhiteSpace($HistoryPath)) {
+        $hv = Get-Variable -Name HistoryPath -Scope Script -ErrorAction SilentlyContinue
+        if ($hv -and $hv.Value) { $HistoryPath = [string]$hv.Value }
+        else { $HistoryPath = Join-Path $env:APPDATA "SecureVaultTool\backup_history.json" }
+    }
+    $dir = Split-Path -Parent $HistoryPath
+    $leaf = Split-Path -Leaf $HistoryPath
+    if ($leaf -match '^backup_history(.*)\.json$') { $leaf = 'deadman_alert' + $Matches[1] + '.json' }
+    else { $leaf = 'deadman_alert.json' }
+    return (Join-Path $dir $leaf)
+}
+
+function Test-DeadMansSwitch {
+    param([int]$ThresholdDays = 3, [datetime]$Now = (Get-Date), $History = $null)
+    if ($ThresholdDays -lt 1) { $ThresholdDays = 1 }
+    $entries = @()
+    if ($null -eq $History) {
+        if (Get-Command Get-BackupHistory -ErrorAction SilentlyContinue) { $entries = @(Get-BackupHistory) }
+    } else { $entries = @($History) }
+    $last = $null
+    foreach ($h in $entries) {
+        if ($null -eq $h) { continue }
+        $status = ([string](Get-TrendEntryProperty $h 'Status' '')).Trim()
+        if ($status -ine 'OK') { continue }
+        $dt = ConvertTo-TrendDate ([string](Get-TrendEntryProperty $h 'Date' ''))
+        if ($null -ne $dt -and ($null -eq $last -or $dt -gt $last)) { $last = $dt }
+    }
+    if ($null -eq $last) {
+        return [PSCustomObject]@{
+            Overdue        = $true
+            ThresholdDays  = $ThresholdDays
+            LastBackup     = $null
+            LastBackupText = 'Never'
+            AgeDays        = $null
+            Message        = "No successful backup has been recorded yet (dead-man's-switch threshold: $ThresholdDays day(s))."
+        }
+    }
+    $age = ($Now - $last).TotalDays
+    if ($age -lt 0) { $age = 0 }
+    $ageRounded = [Math]::Round($age, 2)
+    $overdue = ($age -ge $ThresholdDays)
+    $lastText = $last.ToString('yyyy-MM-dd HH:mm:ss')
+    $msg = if ($overdue) {
+        "No successful backup for $([Math]::Round($age, 1)) day(s) (threshold: $ThresholdDays day(s)). Last successful backup: $lastText."
+    } else {
+        "Last successful backup was $([Math]::Round($age, 1)) day(s) ago (threshold: $ThresholdDays day(s))."
+    }
+    return [PSCustomObject]@{
+        Overdue        = $overdue
+        ThresholdDays  = $ThresholdDays
+        LastBackup     = $last
+        LastBackupText = $lastText
+        AgeDays        = $ageRounded
+        Message        = $msg
+    }
+}
+
+function Invoke-DeadMansSwitchCheck {
+    param(
+        [int]$ThresholdDays = 3,
+        [datetime]$Now = (Get-Date),
+        [string]$StatePath = '',
+        $History = $null,
+        [bool]$Enabled = $true,
+        $Config = $null,
+        [switch]$WhatIf
+    )
+    if ($ThresholdDays -lt 1) { $ThresholdDays = 1 }
+    if ([string]::IsNullOrWhiteSpace($StatePath)) { $StatePath = Get-DeadManSwitchStatePath }
+    $check = Test-DeadMansSwitch -ThresholdDays $ThresholdDays -Now $Now -History $History
+    $result = [PSCustomObject]@{
+        Overdue = $check.Overdue; Alerted = $false; Duplicate = $false; Skipped = $false
+        Reason = ''; ThresholdDays = $ThresholdDays; AgeDays = $check.AgeDays
+        LastBackup = $check.LastBackup; LastBackupText = $check.LastBackupText
+        Message = $check.Message; Dispatch = $null; StatePath = $StatePath
+    }
+    if (-not $Enabled) {
+        $result.Skipped = $true
+        $result.Reason = 'Dead-man''s-switch is disabled.'
+        return $result
+    }
+    if (-not $check.Overdue) {
+        try {
+            if (Test-Path -LiteralPath $StatePath) { Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue }
+        } catch { }
+        $result.Reason = 'Backups are arriving within the threshold.'
+        return $result
+    }
+    $alertKey = if ($null -ne $check.LastBackup) { $check.LastBackup.ToString('yyyyMMddHHmmss') } else { 'never' }
+    if ($WhatIf) {
+        $result.Skipped = $true
+        $result.Reason = 'WhatIf: would raise dead-man''s-switch alert.'
+        return $result
+    }
+    $state = @{}
+    try {
+        if (Test-Path -LiteralPath $StatePath) {
+            $rawState = Get-Content -LiteralPath $StatePath -Raw -Encoding UTF8 | ConvertFrom-Json
+            if ($null -ne $rawState) {
+                foreach ($p in $rawState.PSObject.Properties) { $state[[string]$p.Name] = [string]$p.Value }
+            }
+        }
+    } catch { $state = @{} }
+    if ($state.ContainsKey('LastAlertFor') -and [string]$state['LastAlertFor'] -eq $alertKey) {
+        $result.Duplicate = $true
+        $result.Reason = 'Dead-man''s-switch already alerted for this last-successful-backup state.'
+        return $result
+    }
+    $title = "Dead-man's-switch triggered"
+    $msg = "SecureVault DEAD-MAN'S-SWITCH: $($check.Message)"
+    if (Get-Command Write-Log -ErrorAction SilentlyContinue) { try { Write-Log $msg "WARN" } catch { } }
+    if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+        try { Write-AuditEvent -Event "Alert" -Result "ALERT" -Details $msg | Out-Null } catch { }
+    }
+    if (Get-Command Add-BackupHistory -ErrorAction SilentlyContinue) {
+        try { Add-BackupHistory -Status "ALERT" -Dest "Dead-man's-switch" -FileCount 0 -Duration "0s" -Details $check.Message } catch { }
+    }
+    if (Get-Command Write-EventNotification -ErrorAction SilentlyContinue) {
+        try { Write-EventNotification $msg "Error" } catch { }
+    }
+    if (Get-Command Show-BalloonTip -ErrorAction SilentlyContinue) {
+        try { Show-BalloonTip "Dead-man's-switch triggered" $check.Message "Error" } catch { }
+    }
+    $dispatch = $null
+    if (Get-Command Send-SecureVaultAlert -ErrorAction SilentlyContinue) {
+        try { $dispatch = Send-SecureVaultAlert -Severity "Critical" -Title $title -Message $msg -Config $Config -Now $Now } catch { $dispatch = $null }
+    }
+    $result.Dispatch = $dispatch
+    $result.Alerted = $true
+    $result.Reason = 'Dead-man''s-switch alert raised.'
+    try {
+        $dir = Split-Path -Parent $StatePath
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $stateObj = [ordered]@{ LastAlertAt = $Now.ToString('o'); LastAlertFor = $alertKey }
+        ($stateObj | ConvertTo-Json -Depth 3) | Set-Content -LiteralPath $StatePath -Encoding UTF8
+    } catch { }
+    return $result
+}
+
+function Invoke-StartupDeadManSwitchCheck {
+    if ($script:SilentMode) { return $null }
+    $settings = Get-NotificationSettings
+    if (-not [bool]$settings.DeadManSwitchEnabled) { return $null }
+    return Invoke-DeadMansSwitchCheck -ThresholdDays ([int]$settings.DeadManSwitchDays) -Enabled $true -Config $settings
+}
+
+# ── ADV-11: minimal dependency-free PDF report writer ────────────────────────
+function ConvertTo-PdfSafeText {
+    param([string]$Text)
+    if ($null -eq $Text) { return '' }
+    $sb = New-Object System.Text.StringBuilder
+    foreach ($ch in ([string]$Text).ToCharArray()) {
+        $code = [int]$ch
+        if ($ch -eq "`r") { continue }
+        if ($ch -eq "`n") { $sb.Append(' ') | Out-Null; continue }
+        if ($ch -eq '\') { $sb.Append('\\') | Out-Null }
+        elseif ($ch -eq '(') { $sb.Append('\(') | Out-Null }
+        elseif ($ch -eq ')') { $sb.Append('\)') | Out-Null }
+        elseif ($code -lt 32 -or $code -gt 126) { $sb.Append('?') | Out-Null }
+        else { $sb.Append($ch) | Out-Null }
+    }
+    return $sb.ToString()
+}
+
+function New-SimplePdf {
+    param(
+        [string]$Path,
+        [string[]]$Lines = @(),
+        [string]$Title = 'SecureVault Report',
+        [string]$Subtitle = '',
+        [int]$LinesPerPage = 54
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) { throw 'PDF path is required.' }
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+    $allLines = New-Object System.Collections.Generic.List[object]
+    if (-not [string]::IsNullOrWhiteSpace($Title)) {
+        $allLines.Add([PSCustomObject]@{ Text = (ConvertTo-PdfSafeText $Title); Bold = $true; Size = 15 }) | Out-Null
+        $allLines.Add([PSCustomObject]@{ Text = ''; Bold = $false; Size = 9 }) | Out-Null
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Subtitle)) {
+        $allLines.Add([PSCustomObject]@{ Text = (ConvertTo-PdfSafeText $Subtitle); Bold = $false; Size = 9 }) | Out-Null
+        $allLines.Add([PSCustomObject]@{ Text = ''; Bold = $false; Size = 9 }) | Out-Null
+    }
+    if ($null -ne $Lines) {
+        foreach ($ln in @($Lines)) {
+            $raw = if ($null -eq $ln) { '' } else { [string]$ln }
+            if ($raw.Length -eq 0) {
+                $allLines.Add([PSCustomObject]@{ Text = ''; Bold = $false; Size = 9 }) | Out-Null
+                continue
+            }
+            $remaining = $raw
+            while ($remaining.Length -gt 96) {
+                $chunk = $remaining.Substring(0, 96)
+                $remaining = $remaining.Substring(96)
+                $allLines.Add([PSCustomObject]@{ Text = (ConvertTo-PdfSafeText $chunk); Bold = $false; Size = 9 }) | Out-Null
+            }
+            $allLines.Add([PSCustomObject]@{ Text = (ConvertTo-PdfSafeText $remaining); Bold = $false; Size = 9 }) | Out-Null
+        }
+    }
+    if ($allLines.Count -eq 0) {
+        $allLines.Add([PSCustomObject]@{ Text = 'SecureVault report'; Bold = $false; Size = 9 }) | Out-Null
+    }
+    $perPage = [Math]::Max(20, $LinesPerPage)
+    $pageCount = [int][Math]::Ceiling($allLines.Count / [double]$perPage)
+    if ($pageCount -lt 1) { $pageCount = 1 }
+    $pageNums = @()
+    for ($p = 0; $p -lt $pageCount; $p++) { $pageNums += (5 + ($p * 2)) }
+    $kids = (@($pageNums) | ForEach-Object { "$_ 0 R" }) -join ' '
+    $objects = New-Object System.Collections.Generic.List[string]
+    $objects.Add('<< /Type /Catalog /Pages 2 0 R >>') | Out-Null
+    $objects.Add("<< /Type /Pages /Kids [$kids] /Count $pageCount >>") | Out-Null
+    $objects.Add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>') | Out-Null
+    $objects.Add('<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica-Bold >>') | Out-Null
+    for ($p = 0; $p -lt $pageCount; $p++) {
+        $pageNum = 5 + ($p * 2)
+        $contentNum = $pageNum + 1
+        $objects.Add("<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 3 0 R /F2 4 0 R >> >> /Contents $contentNum 0 R >>") | Out-Null
+        $csb = New-Object System.Text.StringBuilder
+        $csb.Append("BT`n") | Out-Null
+        $y = 756
+        $startIdx = $p * $perPage
+        $endIdx = [Math]::Min($startIdx + $perPage - 1, $allLines.Count - 1)
+        for ($i = $startIdx; $i -le $endIdx; $i++) {
+            $line = $allLines[$i]
+            $font = if ([bool]$line.Bold) { '/F2' } else { '/F1' }
+            $sz = [int]$line.Size
+            $csb.Append("$font $sz Tf`n") | Out-Null
+            $csb.Append("1 0 0 1 36 $y Tm`n") | Out-Null
+            $csb.Append('(' + [string]$line.Text + ') Tj' + "`n") | Out-Null
+            $y -= [int][Math]::Round($sz * 1.45)
+        }
+        $csb.Append('ET') | Out-Null
+        $stream = $csb.ToString()
+        $streamLen = [System.Text.Encoding]::ASCII.GetByteCount($stream)
+        $objects.Add("<< /Length $streamLen >>`nstream`n$stream`nendstream") | Out-Null
+    }
+    $pdf = New-Object System.Text.StringBuilder
+    $pdf.Append("%PDF-1.4`n") | Out-Null
+    $offsets = @()
+    $objIndex = 1
+    foreach ($obj in $objects) {
+        $offsets += [System.Text.Encoding]::ASCII.GetByteCount($pdf.ToString())
+        $pdf.Append("$objIndex 0 obj`n") | Out-Null
+        $pdf.Append($obj) | Out-Null
+        $pdf.Append("`nendobj`n") | Out-Null
+        $objIndex++
+    }
+    $xrefOffset = [System.Text.Encoding]::ASCII.GetByteCount($pdf.ToString())
+    $pdf.Append("xref`n0 " + ($objects.Count + 1) + "`n") | Out-Null
+    $pdf.Append("0000000000 65535 f `n") | Out-Null
+    foreach ($off in $offsets) { $pdf.Append(('{0:D10} 00000 n ' -f [int]$off) + "`n") | Out-Null }
+    $pdf.Append("trailer`n<< /Size " + ($objects.Count + 1) + " /Root 1 0 R >>`nstartxref`n$xrefOffset`n%%EOF`n") | Out-Null
+    [System.IO.File]::WriteAllBytes($Path, [System.Text.Encoding]::ASCII.GetBytes($pdf.ToString()))
+    return $Path
 }
 
 # ─── BACKUP REPORT (HTML) ─────────────────────────────────────────────────────
 function New-BackupReport {
-    param([string]$SaveTo)
+    param(
+        [string]$SaveTo,
+        [string]$Format = 'HTML',
+        [bool]$IncludeTrend = $true,
+        [switch]$NoOpen,
+        [string]$BaseName = ''
+    )
     $history = Get-BackupHistory
     $vhdPath = if ($script:VaultVhdPath) { $script:VaultVhdPath } else { "N/A" }
     if ($vhdPath -eq "N/A" -and $script:txtVhdPath) {
@@ -10076,6 +11796,7 @@ function New-BackupReport {
     $encVhdPath = & $enc $vhdPath
     $encProfile = & $enc $script:CurrentProfile
     $vaultRowsHtml = ''
+    $vaultPlainLines = New-Object System.Collections.Generic.List[string]
     try {
         $vaultStatuses = @(Get-ProfileVaultStatuses)
         if ($vaultStatuses.Count -gt 0) {
@@ -10087,14 +11808,45 @@ function New-BackupReport {
                 $sStatus = & $enc $st.Status
                 $sLast = & $enc $st.LastBackup
                 $sSize = & $enc ("{0} GB" -f $st.SizeGB)
+                $vaultPlainLines.Add(("{0}{1} | {2} | letter {3} | {4} | last backup {5} | {6} GB" -f [string]$st.Name, $mark, [string]$st.VhdPath, [string]$st.MountLetter, [string]$st.Status, [string]$st.LastBackup, $st.SizeGB)) | Out-Null
                 "<tr><td>$sName</td><td style='font-size:11px'>$sPath</td><td>$sMount</td><td>$sStatus</td><td>$sLast</td><td>$sSize</td></tr>"
             }
             $vaultRowsHtml = ($rowParts -join "`n")
         } else {
             $vaultRowsHtml = "<tr><td colspan='6'>No vaults configured</td></tr>"
+            $vaultPlainLines.Add('No vaults configured.') | Out-Null
         }
     } catch {
         $vaultRowsHtml = "<tr><td colspan='6'>Vault status unavailable</td></tr>"
+        $vaultPlainLines.Add('Vault status unavailable.') | Out-Null
+    }
+    $trend = Get-BackupTrendSummary -History $history
+    $trendSectionHtml = ''
+    if ($IncludeTrend) {
+        $tEnc = { param($v) [System.Net.WebUtility]::HtmlEncode([string]$v) }
+        $tSummary = & $tEnc $trend.Summary
+        $tSuccess = & $tEnc ("{0} of {1} run(s)" -f $trend.SuccessfulBackups, $trend.TotalRuns)
+        $tWarnings = & $tEnc $trend.WarningCount
+        $tAvgDur = & $tEnc ("{0}s (latest {1}s)" -f $trend.AvgDurationSeconds, $trend.LatestDurationSeconds)
+        $tAvgFiles = & $tEnc ("{0} (latest {1})" -f $trend.AvgChangedFiles, $trend.LatestChangedFiles)
+        if ($trend.SizeDataPoints -gt 0) {
+            $tSize = & $tEnc ("{0} MB (latest {1} MB, {2} sample(s))" -f $trend.AvgSizeMB, $trend.LatestSizeMB, $trend.SizeDataPoints)
+        } else {
+            $tSize = 'No size data recorded yet'
+        }
+        $tRange = & $tEnc $(if ($trend.OldestDate -or $trend.LastSuccessDate) { "$($trend.OldestDate) -> $($trend.LastSuccessDate)" } else { 'N/A' })
+        $trendSectionHtml = @"
+<h2>Backup Trend Summary (ADV-11)</h2>
+<table><tr><th>Metric</th><th>Value</th></tr>
+<tr><td>Summary</td><td>$tSummary</td></tr>
+<tr><td>Successful backups</td><td>$tSuccess</td></tr>
+<tr><td>Warnings / errors</td><td class='$(if ($trend.WarningCount -gt 0) { 'warn' } else { 'ok' })'>$tWarnings</td></tr>
+<tr><td>Duration (avg / latest)</td><td>$tAvgDur</td></tr>
+<tr><td>Changed files (avg / latest)</td><td>$tAvgFiles</td></tr>
+<tr><td>Backup size (avg / latest)</td><td>$tSize</td></tr>
+<tr><td>History window</td><td>$tRange</td></tr>
+</table>
+"@
     }
     $rows = ($history | ForEach-Object {
         $clr = if ("$($_.Status)" -match 'FAIL|ERR|ABORT|WARN|ALERT') { "#ff5064" } else { "#00d278" }
@@ -10195,6 +11947,7 @@ td{padding:7px 10px;border-bottom:1px solid #2d3450;font-size:12px}
 <span class='badge'>Profile: $encProfile</span>
 <span class='badge'>Schedule: $task</span>
 <span class='badge'>Complex To Easy — Aarif Rashid</span>
+$trendSectionHtml
 <h2>Backup History (last 25 runs)</h2>
 <table><tr><th>Date/Time</th><th>Status</th><th>Files</th><th>Duration</th><th>Destination</th><th>Details</th></tr>
 $rows
@@ -10246,10 +11999,84 @@ $vaultRowsHtml
 </table>
 </body></html>
 "@
-    $reportFile = Join-Path $SaveTo "SecureVault_Report_$(Get-Date -Format 'yyyyMMdd_HHmm').html"
-    $html | Set-Content $reportFile -Encoding UTF8
-    Write-Log "HTML report saved: $reportFile" "OK"
-    Start-Process $reportFile
+    if ([string]::IsNullOrWhiteSpace($SaveTo)) { $SaveTo = Join-Path $env:APPDATA "SecureVaultTool\Reports" }
+    if (-not (Test-Path -LiteralPath $SaveTo)) { New-Item -ItemType Directory -Path $SaveTo -Force | Out-Null }
+    $fmt = ([string]$Format).Trim()
+    if ($fmt -ieq 'PDF') { $fmt = 'PDF' }
+    elseif ($fmt -ieq 'Both' -or $fmt -ieq 'HTML + PDF' -or $fmt -ieq 'HTML+PDF') { $fmt = 'Both' }
+    else { $fmt = 'HTML' }
+    $stamp = if (-not [string]::IsNullOrWhiteSpace($BaseName)) { $BaseName } else { "SecureVault_Report_$(Get-Date -Format 'yyyyMMdd_HHmm')" }
+    $htmlFile = Join-Path $SaveTo "$stamp.html"
+    $pdfFile = Join-Path $SaveTo "$stamp.pdf"
+    $reportFiles = New-Object System.Collections.Generic.List[string]
+    if ($fmt -eq 'HTML' -or $fmt -eq 'Both') {
+        $html | Set-Content -LiteralPath $htmlFile -Encoding UTF8
+        $reportFiles.Add($htmlFile) | Out-Null
+        Write-Log "HTML report saved: $htmlFile" "OK"
+    }
+    if ($fmt -eq 'PDF' -or $fmt -eq 'Both') {
+        $pdfLines = New-Object System.Collections.Generic.List[string]
+        $pdfLines.Add("Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm')") | Out-Null
+        $pdfLines.Add("Profile: $($script:CurrentProfile) | Vault: $selVaultName ($selVaultId) | File: $vhdPath") | Out-Null
+        $pdfLines.Add("Schedule: $task") | Out-Null
+        $pdfLines.Add('') | Out-Null
+        if ($IncludeTrend) {
+            $pdfLines.Add('BACKUP TREND SUMMARY (ADV-11)') | Out-Null
+            $pdfLines.Add("Summary: $($trend.Summary)") | Out-Null
+            $pdfLines.Add(("Successful backups: {0} of {1} | Warnings/errors: {2}" -f $trend.SuccessfulBackups, $trend.TotalRuns, $trend.WarningCount)) | Out-Null
+            $pdfLines.Add(("Duration: avg {0}s / latest {1}s" -f $trend.AvgDurationSeconds, $trend.LatestDurationSeconds)) | Out-Null
+            $pdfLines.Add(("Changed files: avg {0} / latest {1}" -f $trend.AvgChangedFiles, $trend.LatestChangedFiles)) | Out-Null
+            if ($trend.SizeDataPoints -gt 0) {
+                $pdfLines.Add(("Size: avg {0} MB / latest {1} MB ({2} sample(s))" -f $trend.AvgSizeMB, $trend.LatestSizeMB, $trend.SizeDataPoints)) | Out-Null
+            } else {
+                $pdfLines.Add('Size: no size data recorded yet') | Out-Null
+            }
+            $pdfLines.Add('') | Out-Null
+        }
+        $pdfLines.Add('BACKUP HISTORY (last 25 runs)') | Out-Null
+        foreach ($he in @($history)) {
+            if ($null -eq $he) { continue }
+            $hDate = [string](Get-TrendEntryProperty $he 'Date' '')
+            $hStatus = [string](Get-TrendEntryProperty $he 'Status' '')
+            $hFiles = [string](Get-TrendEntryProperty $he 'Files' '')
+            $hDur = [string](Get-TrendEntryProperty $he 'Duration' '')
+            $hDest = [string](Get-TrendEntryProperty $he 'Dest' '')
+            $hDet = [string](Get-TrendEntryProperty $he 'Details' '')
+            $pdfLines.Add(("{0} | {1} | files {2} | {3} | {4} | {5}" -f $hDate, $hStatus, $hFiles, $hDur, $hDest, $hDet)) | Out-Null
+        }
+        $pdfLines.Add('') | Out-Null
+        $pdfLines.Add('PROTECTION HEALTH (ADV-08)') | Out-Null
+        if ($null -ne $healthReport) {
+            $pdfLines.Add("Overall: $($healthReport.OverallText)") | Out-Null
+            $pdfLines.Add("Live: $($healthReport.LiveLine)") | Out-Null
+            $pdfLines.Add("Timeline: $($healthReport.TimelineLine)") | Out-Null
+            $pdfLines.Add("Flags: $($healthReport.FlagsLine)") | Out-Null
+            foreach ($ly in @($healthReport.Layers)) {
+                $pdfLines.Add(("  {0} | {1} | {2}" -f [string]$ly.Name, [string]$ly.Status, [string]$ly.Detail)) | Out-Null
+            }
+        } else {
+            $pdfLines.Add('Health report unavailable.') | Out-Null
+        }
+        $pdfLines.Add('') | Out-Null
+        $pdfLines.Add('TAMPER-EVIDENT AUDIT LOG (ADV-07)') | Out-Null
+        if ($null -ne $auditSummary) {
+            $pdfLines.Add("Verification: $($auditSummary.StatusText) | $($auditSummary.Message)") | Out-Null
+            $pdfLines.Add("Events: $($auditSummary.EventsText) | Failed/warnings: $($auditSummary.FailedCount)") | Out-Null
+            $pdfLines.Add("Last event: $($auditSummary.LastText)") | Out-Null
+            $pdfLines.Add("Log: $($auditSummary.LogPath)") | Out-Null
+        } else { $pdfLines.Add('Audit summary unavailable.') | Out-Null }
+        $pdfLines.Add('') | Out-Null
+        $pdfLines.Add("PROFILE VAULTS ($($script:CurrentProfile))") | Out-Null
+        foreach ($vp in @($vaultPlainLines.ToArray())) { $pdfLines.Add([string]$vp) | Out-Null }
+        $subtitle = "Generated: $(Get-Date -Format 'yyyy-MM-dd HH:mm') | Profile: $($script:CurrentProfile) | Vault: $selVaultName"
+        $null = New-SimplePdf -Path $pdfFile -Lines @($pdfLines.ToArray()) -Title 'SecureVault Backup Report' -Subtitle $subtitle
+        $reportFiles.Add($pdfFile) | Out-Null
+        Write-Log "PDF report saved: $pdfFile" "OK"
+    }
+    if (-not $NoOpen -and ($fmt -eq 'HTML' -or $fmt -eq 'Both')) {
+        try { Start-Process $htmlFile } catch { }
+    }
+    return @($reportFiles.ToArray())
 }
 
 # ─── VAULT PROFILES ───────────────────────────────────────────────────────────
@@ -10358,6 +12185,37 @@ function Reset-ProfileFields {
     $script:txtExclude.Text        = '*.tmp  *.log  ~$*  Thumbs.db'
     $script:txtWebhook.Text        = ""
     $script:chkWorm.Checked        = $false
+    if ($script:chkGfs) { $script:chkGfs.Checked = $false }
+    if ($script:numGfsDaily) { $script:numGfsDaily.Value = 7 }
+    if ($script:numGfsWeekly) { $script:numGfsWeekly.Value = 4 }
+    if ($script:numGfsMonthly) { $script:numGfsMonthly.Value = 12 }
+    if ($script:numGfsYearly) { $script:numGfsYearly.Value = 3 }
+    if ($script:chkCatchUp) { $script:chkCatchUp.Checked = $true }
+    if ($script:chkACPower) { $script:chkACPower.Checked = $false }
+    if ($script:chkRequireNetwork) { $script:chkRequireNetwork.Checked = $false }
+    if ($script:chkBandwidth) { $script:chkBandwidth.Checked = $false }
+    if ($script:numBandwidth) { $script:numBandwidth.Value = 1024 }
+    Update-AdvancedScheduleOptionsUI
+    # ADV-11: notifications, dead-man's-switch and reporting defaults
+    if ($script:cmbAlertSeverity -and $script:cmbAlertSeverity.Items.Count -gt 0) { $script:cmbAlertSeverity.SelectedIndex = 0 }
+    if ($script:chkQuietHours) { $script:chkQuietHours.Checked = $false }
+    if ($script:txtQuietStart) { $script:txtQuietStart.Text = '22:00' }
+    if ($script:txtQuietEnd) { $script:txtQuietEnd.Text = '07:00' }
+    if ($script:chkEmailAlerts) { $script:chkEmailAlerts.Checked = $false }
+    if ($script:txtSmtpServer) { $script:txtSmtpServer.Text = '' }
+    if ($script:numSmtpPort) { $script:numSmtpPort.Value = 587 }
+    if ($script:chkSmtpSsl) { $script:chkSmtpSsl.Checked = $true }
+    if ($script:txtEmailFrom) { $script:txtEmailFrom.Text = '' }
+    if ($script:txtEmailTo) { $script:txtEmailTo.Text = '' }
+    if ($script:txtSmtpUser) { $script:txtSmtpUser.Text = '' }
+    if ($script:txtSmtpPassword) { $script:txtSmtpPassword.Text = '' }
+    $script:NotificationTemplates = Get-DefaultNotificationTemplates
+    if ($script:chkDeadMan) { $script:chkDeadMan.Checked = $false }
+    if ($script:numDeadManDays) { $script:numDeadManDays.Value = 3 }
+    if ($script:cmbReportFormat -and $script:cmbReportFormat.Items.Count -gt 0) { $script:cmbReportFormat.SelectedIndex = 0 }
+    if ($script:chkReportTrend) { $script:chkReportTrend.Checked = $true }
+    $script:ActiveNotificationConfig = $null
+    Update-NotifyPanelState
     $script:SuppressMonitorEvents  = $true
     try {
         if ($script:chkMonitor) { $script:chkMonitor.Checked = $true }
@@ -10570,6 +12428,30 @@ function Get-HealthTaskRecords {
             $lastRun = $null
             $nextRun = $null
             $missed = 0
+            $intervalDays = 1
+            $runTime = ''
+            $startDate = $null
+            $createdAt = $null
+            try {
+                $trig = @($t.Triggers) | Select-Object -First 1
+                if ($null -ne $trig) {
+                    $rawDays = Get-HealthProperty $trig 'DaysInterval' $null
+                    if ($null -ne $rawDays -and "$rawDays" -match '^\d+$' -and [int]$rawDays -ge 1) {
+                        $intervalDays = [int]$rawDays
+                    }
+                    $boundary = Get-HealthProperty $trig 'StartBoundary' $null
+                    if ($boundary) {
+                        try {
+                            $startDate = [datetime]::Parse([string]$boundary)
+                            $runTime = $startDate.ToString('HH:mm')
+                        } catch { $runTime = [string]$boundary }
+                    }
+                }
+                $taskDate = Get-HealthProperty $t 'Date' $null
+                if ($taskDate) {
+                    try { $createdAt = [datetime]::Parse([string]$taskDate) } catch { $createdAt = $null }
+                }
+            } catch { }
             if ($null -ne $info) {
                 $lastResult = Get-HealthProperty $info 'LastTaskResult' $null
                 $lastRun = Get-HealthProperty $info 'LastRunTime' $null
@@ -10578,15 +12460,19 @@ function Get-HealthTaskRecords {
                 if ("$rawMissed" -match '^\d+$') { $missed = [int]$rawMissed }
             }
             $records.Add([PSCustomObject]@{
-                TaskName    = [string]$t.TaskName
-                Profile     = [string]$meta.Profile
-                VaultId     = [string]$meta.VaultId
-                VaultName   = [string]$meta.VaultName
-                State       = [string]$t.State
-                LastResult  = $lastResult
-                LastRunTime = $lastRun
-                NextRunTime = $nextRun
-                MissedRuns  = $missed
+                TaskName     = [string]$t.TaskName
+                Profile      = [string]$meta.Profile
+                VaultId      = [string]$meta.VaultId
+                VaultName    = [string]$meta.VaultName
+                State        = [string]$t.State
+                LastResult   = $lastResult
+                LastRunTime  = $lastRun
+                NextRunTime  = $nextRun
+                MissedRuns   = $missed
+                IntervalDays = $intervalDays
+                RunTime      = $runTime
+                StartDate    = $startDate
+                CreatedAt    = $createdAt
             }) | Out-Null
         }
     } catch { }
@@ -11288,6 +13174,22 @@ function Get-ProtectionHealthReport {
                 $nextTimes.Add($nextRaw) | Out-Null
             }
         }
+        # ADV-10: surface missed runs and overlapping/conflicting schedules in the health layer
+        try {
+            $lastOkBackup = if ($backupDate) { $backupDate } else { [datetime]::MinValue }
+            $missedReport = Get-MissedBackupReport -Tasks $myTasks -LastSuccessfulBackup $lastOkBackup
+            foreach ($mm in @($missedReport.Missed)) {
+                if ($mm.Reason -match '^Task Scheduler reports') { continue }
+                $msg = "Scheduled task '$($mm.TaskName)' missed a run: $($mm.Reason)"
+                if (-not $scheduleWarnings.Contains($msg)) { $scheduleWarnings.Add($msg) | Out-Null }
+            }
+            foreach ($ow in @(Get-ScheduleOverlapWarnings -Schedules $myTasks)) {
+                $ows = [string]$ow
+                if (-not [string]::IsNullOrWhiteSpace($ows) -and -not $scheduleWarnings.Contains($ows)) {
+                    $scheduleWarnings.Add($ows) | Out-Null
+                }
+            }
+        } catch { }
         if ($scheduleProblems.Count -gt 0) {
             $sDetail = @($scheduleProblems.ToArray()) -join ' '
             if ($scheduleWarnings.Count -gt 0) { $sDetail += ' ' + (@($scheduleWarnings.ToArray()) -join ' ') }
@@ -11595,8 +13497,33 @@ function Get-AllBackupTasks {
     return @(Get-ScheduledTask -TaskName "$($script:TaskName)_*" -ErrorAction SilentlyContinue)
 }
 
+function New-ScheduledTaskConditionSettings {
+    param(
+        [bool]$CatchUp = $true,
+        [bool]$ACOnly = $false,
+        [bool]$RequireNetwork = $false
+    )
+    $params = @{
+        ExecutionTimeLimit  = (New-TimeSpan -Hours 2)
+        MultipleInstances   = 'IgnoreNew'
+    }
+    if ($CatchUp) { $params['StartWhenAvailable'] = $true }
+    if (-not $ACOnly) {
+        $params['AllowStartIfOnBatteries'] = $true
+        $params['DontStopIfGoingOnBatteries'] = $true
+    }
+    if ($RequireNetwork) { $params['RunOnlyIfNetworkAvailable'] = $true }
+    return New-ScheduledTaskSettingsSet @params
+}
+
 function Register-BackupTask {
-    param([int]$IntervalDays, [string]$RunTime)
+    param(
+        [int]$IntervalDays,
+        [string]$RunTime,
+        [bool]$CatchUp = $true,
+        [bool]$ACOnly = $false,
+        [bool]$RequireNetwork = $false
+    )
     $scriptPath = $MyInvocation.ScriptName
     if (-not $scriptPath) { $scriptPath = $PSCommandPath }
 
@@ -11656,6 +13583,9 @@ function Register-BackupTask {
             IntervalDays = [int]$IntervalDays
             RunTime = $RunTime
             Description = $descArg
+            CatchUp = [bool]$CatchUp
+            ACOnly = [bool]$ACOnly
+            RequireNetwork = [bool]$RequireNetwork
         }
         if (-not $hr.Success) { throw [string]$hr.Error }
         Write-Log "Schedule '$taskName' created for profile '$profileArg' - every $IntervalDays day(s) at $RunTime." "OK"
@@ -11665,10 +13595,7 @@ function Register-BackupTask {
     # The scheduled task remembers which profile/vault it belongs to
     $action   = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argText
     $trigger  = New-ScheduledTaskTrigger -Daily -DaysInterval $IntervalDays -At $RunTime
-    $settings = New-ScheduledTaskSettingsSet `
-                    -StartWhenAvailable `
-                    -ExecutionTimeLimit (New-TimeSpan -Hours 2) `
-                    -MultipleInstances IgnoreNew
+    $settings = New-ScheduledTaskConditionSettings -CatchUp $CatchUp -ACOnly $ACOnly -RequireNetwork $RequireNetwork
     $principal = New-ScheduledTaskPrincipal `
                     -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) `
                     -LogonType Interactive -RunLevel Highest
@@ -11679,6 +13606,28 @@ function Register-BackupTask {
         -Principal $principal | Out-Null
 
     Write-Log "Schedule '$taskName' created for profile '$profileArg' — every $IntervalDays day(s) at $RunTime." "OK"
+}
+
+function Update-BackupTaskConditions {
+    param(
+        [string]$TaskName,
+        [bool]$CatchUp = $true,
+        [bool]$ACOnly = $false,
+        [bool]$RequireNetwork = $false
+    )
+    if (Test-UsePrivilegeHelper) {
+        $hr = Invoke-PrivilegedHelper -Operation "ScheduleRegister" -Arguments @{
+            TaskName = $TaskName
+            UpdateExisting = $true
+            CatchUp = [bool]$CatchUp
+            ACOnly = [bool]$ACOnly
+            RequireNetwork = [bool]$RequireNetwork
+        }
+        if (-not $hr.Success) { throw [string]$hr.Error }
+        return
+    }
+    $settings = New-ScheduledTaskConditionSettings -CatchUp $CatchUp -ACOnly $ACOnly -RequireNetwork $RequireNetwork
+    Set-ScheduledTask -TaskName $TaskName -Settings $settings -ErrorAction Stop | Out-Null
 }
 
 function Remove-BackupTask {
@@ -11730,14 +13679,19 @@ function Update-ScheduleList {
     if (-not $script:lvSchedules) { return }
     try {
         $script:lvSchedules.Items.Clear()
+        $scheduleRecords = New-Object System.Collections.Generic.List[object]
         foreach ($task in @(Get-AllBackupTasks)) {
             $info  = Get-ScheduledTaskInfo -TaskName $task.TaskName -ErrorAction SilentlyContinue
             $trig  = @($task.Triggers) | Select-Object -First 1
 
             # Safe time parse — StartBoundary is ISO 8601, e.g. "2026-04-07T22:00:00"
             $time  = '—'
+            $startDate = $null
             if ($trig -and ($trig.PSObject.Properties.Match('StartBoundary')).Count -gt 0 -and $trig.StartBoundary) {
-                try { $time = [DateTime]::Parse($trig.StartBoundary).ToString('HH:mm') } catch { }
+                try {
+                    $startDate = [DateTime]::Parse($trig.StartBoundary)
+                    $time = $startDate.ToString('HH:mm')
+                } catch { }
             }
 
             # Safe days interval — DaysInterval may not exist on non-daily triggers
@@ -11809,6 +13763,35 @@ function Update-ScheduleList {
             $last  = if ($info -and $info.LastRunTime -gt [DateTime]::MinValue) {
                          $info.LastRunTime.ToString('MM/dd HH:mm') } else { 'Never' }
 
+            $missedRuns = 0
+            if ($info) {
+                try {
+                    if (($info.PSObject.Properties.Match('NumberOfMissedRuns')).Count -gt 0) {
+                        $rawMissed = $info.NumberOfMissedRuns
+                        if ($null -ne $rawMissed -and "$rawMissed" -match '^\d+$') { $missedRuns = [int]$rawMissed }
+                    }
+                } catch { }
+            }
+            $createdAt = $null
+            try {
+                if (($task.PSObject.Properties.Match('Date')).Count -gt 0 -and $task.Date) {
+                    $createdAt = [datetime]::Parse([string]$task.Date)
+                }
+            } catch { $createdAt = $null }
+            $scheduleRecords.Add([PSCustomObject]@{
+                TaskName     = [string]$task.TaskName
+                Profile      = [string]$profileLabel
+                VaultId      = [string]$vaultId
+                State        = [string]$task.State
+                IntervalDays = $days
+                RunTime      = if ($time -match '^\d{2}:\d{2}$') { $time } else { '' }
+                LastRunTime  = if ($info) { $info.LastRunTime } else { $null }
+                NextRunTime  = if ($info) { $info.NextRunTime } else { $null }
+                MissedRuns   = $missedRuns
+                StartDate    = $startDate
+                CreatedAt    = $createdAt
+            }) | Out-Null
+
             $item  = New-Object System.Windows.Forms.ListViewItem($intStr)
             $item.SubItems.Add($profileLabel)    | Out-Null
             if ($hasVaultCol) { $item.SubItems.Add($vaultLabel) | Out-Null }
@@ -11819,6 +13802,32 @@ function Update-ScheduleList {
             $item.Tag      = $task.TaskName
             $item.ForeColor = if ($task.State -eq 'Ready') { $clrGreen } else { $clrMuted }
             $script:lvSchedules.Items.Add($item) | Out-Null
+        }
+
+        # ADV-10: show overlap/conflict warnings and missed-backup status in the UI
+        if ($script:lblSchedWarnings) {
+            $lines = New-Object System.Collections.Generic.List[string]
+            try {
+                $records = @($scheduleRecords.ToArray())
+                $missedReport = Get-MissedBackupReport -Tasks $records
+                if ($missedReport -and $missedReport.AnyMissed) {
+                    foreach ($missed in @($missedReport.Missed)) {
+                        $lines.Add("Missed backup: '$($missed.TaskName)' - $($missed.Reason)") | Out-Null
+                    }
+                }
+                foreach ($warn in @(Get-ScheduleOverlapWarnings -Schedules $records)) {
+                    if (-not [string]::IsNullOrWhiteSpace([string]$warn)) {
+                        $lines.Add([string]$warn) | Out-Null
+                    }
+                }
+            } catch { }
+            if ($lines.Count -gt 0) {
+                $script:lblSchedWarnings.Text = ($lines.ToArray() -join "  |  ")
+                $script:lblSchedWarnings.ForeColor = $clrOrange
+            } else {
+                $script:lblSchedWarnings.Text = "No schedule conflicts or missed backups detected."
+                $script:lblSchedWarnings.ForeColor = $clrGreen
+            }
         }
     } catch { }
 }
@@ -13050,7 +15059,8 @@ $btnOffsiteCopyNow.Add_Click({
     try {
         $script:lblStatus.Text = "Copying locked vault offsite..."
         [System.Windows.Forms.Application]::DoEvents()
-        $res = Invoke-OffsiteCopy -VhdPath $vhdPath -Options $opts
+        $bandwidthLimitOffsite = if (Get-Command Get-BandwidthLimitFromUI -ErrorAction SilentlyContinue) { [int](Get-BandwidthLimitFromUI) } else { 0 }
+        $res = Invoke-OffsiteCopy -VhdPath $vhdPath -Options $opts -LimitKBps $bandwidthLimitOffsite
         try { Update-OffsiteUIState; Update-321Status } catch { }
         if ($res.Skipped) {
             Write-Log $res.Message "INFO"
@@ -13091,7 +15101,7 @@ Update-OffsiteUIState
 # ─── Section 5: Scheduled Auto-Backup (multi-schedule) ───────────────────────
 $pnlSched = New-Object System.Windows.Forms.Panel
 $pnlSched.Location  = New-Object System.Drawing.Point(10, 1468)
-$pnlSched.Size      = New-Object System.Drawing.Size(790, 220)
+$pnlSched.Size      = New-Object System.Drawing.Size(790, 436)
 $pnlSched.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlSched)
 
@@ -13122,10 +15132,12 @@ $btnAddSched    = New-Btn "+ Add Schedule"    12  132 148 26 $clrAccent  $clrBg
 $btnRemoveSched = New-Btn "Remove Selected"   168 132 148 26 $clrBorder  $clrAccent2
 $btnRunNow      = New-Btn "Run Now"           324 132 110 26 $clrBorder  $clrText
 $btnRefreshSched= New-Btn "Refresh"           442 132  90 26 $clrBorder  $clrText
+$btnApplySched  = New-Btn "Apply Conditions"  540 132 140 26 $clrBorder  $clrText
 $pnlSched.Controls.Add($btnAddSched)
 $pnlSched.Controls.Add($btnRemoveSched)
 $pnlSched.Controls.Add($btnRunNow)
 $pnlSched.Controls.Add($btnRefreshSched)
+$pnlSched.Controls.Add($btnApplySched)
 
 # Keep N copies row
 $pnlSched.Controls.Add((New-Label "Keep last:" 12 166 70 20))
@@ -13147,6 +15159,302 @@ $pnlSched.Controls.Add((New-Label "Alert webhook URL  (Slack/Teams/Discord — o
 $script:txtWebhook = New-Input "" 350 189 350 22
 $script:txtWebhook.Font = New-Object System.Drawing.Font("Consolas", 7.5)
 $pnlSched.Controls.Add($script:txtWebhook)
+
+# ADV-10: advanced retention and scheduling options
+$pnlSched.Controls.Add((New-Label "ADVANCED RETENTION & SCHEDULING  (ADV-10)" 12 220 680 20 $clrAccent 9 Bold))
+
+$script:chkGfs = New-Check "Enable Grandfather-Father-Son (GFS) snapshot retention (keep last N + daily/weekly/monthly/yearly)" 12 244 760 $false
+$pnlSched.Controls.Add($script:chkGfs)
+
+$pnlSched.Controls.Add((New-Label "Daily:" 12 271 36 18))
+$script:numGfsDaily = New-Object System.Windows.Forms.NumericUpDown
+$script:numGfsDaily.Location    = New-Object System.Drawing.Point(50, 267)
+$script:numGfsDaily.Size        = New-Object System.Drawing.Size(48, 24)
+$script:numGfsDaily.Minimum     = 0
+$script:numGfsDaily.Maximum     = 365
+$script:numGfsDaily.Value       = 7
+$script:numGfsDaily.BackColor   = $clrInput
+$script:numGfsDaily.ForeColor   = $clrText
+$script:numGfsDaily.BorderStyle = "FixedSingle"
+$pnlSched.Controls.Add($script:numGfsDaily)
+
+$pnlSched.Controls.Add((New-Label "Weekly:" 108 271 48 18))
+$script:numGfsWeekly = New-Object System.Windows.Forms.NumericUpDown
+$script:numGfsWeekly.Location    = New-Object System.Drawing.Point(158, 267)
+$script:numGfsWeekly.Size        = New-Object System.Drawing.Size(48, 24)
+$script:numGfsWeekly.Minimum     = 0
+$script:numGfsWeekly.Maximum     = 104
+$script:numGfsWeekly.Value       = 4
+$script:numGfsWeekly.BackColor   = $clrInput
+$script:numGfsWeekly.ForeColor   = $clrText
+$script:numGfsWeekly.BorderStyle = "FixedSingle"
+$pnlSched.Controls.Add($script:numGfsWeekly)
+
+$pnlSched.Controls.Add((New-Label "Monthly:" 216 271 52 18))
+$script:numGfsMonthly = New-Object System.Windows.Forms.NumericUpDown
+$script:numGfsMonthly.Location    = New-Object System.Drawing.Point(270, 267)
+$script:numGfsMonthly.Size        = New-Object System.Drawing.Size(48, 24)
+$script:numGfsMonthly.Minimum     = 0
+$script:numGfsMonthly.Maximum     = 120
+$script:numGfsMonthly.Value       = 12
+$script:numGfsMonthly.BackColor   = $clrInput
+$script:numGfsMonthly.ForeColor   = $clrText
+$script:numGfsMonthly.BorderStyle = "FixedSingle"
+$pnlSched.Controls.Add($script:numGfsMonthly)
+
+$pnlSched.Controls.Add((New-Label "Yearly:" 328 271 44 18))
+$script:numGfsYearly = New-Object System.Windows.Forms.NumericUpDown
+$script:numGfsYearly.Location    = New-Object System.Drawing.Point(374, 267)
+$script:numGfsYearly.Size        = New-Object System.Drawing.Size(48, 24)
+$script:numGfsYearly.Minimum     = 0
+$script:numGfsYearly.Maximum     = 50
+$script:numGfsYearly.Value       = 3
+$script:numGfsYearly.BackColor   = $clrInput
+$script:numGfsYearly.ForeColor   = $clrText
+$script:numGfsYearly.BorderStyle = "FixedSingle"
+$pnlSched.Controls.Add($script:numGfsYearly)
+$pnlSched.Controls.Add((New-Label "Keep last N is always preserved; 0 disables a bucket." 432 272 346 16 $clrMuted 7.5))
+
+$script:chkCatchUp = New-Check "Catch up missed backups after boot (Task Scheduler StartWhenAvailable + startup catch-up for missed schedules)" 12 300 760 $true
+$pnlSched.Controls.Add($script:chkCatchUp)
+$script:chkACPower = New-Check "Run only on AC power (skip on battery)" 12 324 370 $false
+$pnlSched.Controls.Add($script:chkACPower)
+$script:chkRequireNetwork = New-Check "Run only when a network connection is available" 400 324 380 $false
+$pnlSched.Controls.Add($script:chkRequireNetwork)
+
+$script:chkBandwidth = New-Check "Limit transfer bandwidth to" 12 348 190 $false
+$pnlSched.Controls.Add($script:chkBandwidth)
+$script:numBandwidth = New-Object System.Windows.Forms.NumericUpDown
+$script:numBandwidth.Location    = New-Object System.Drawing.Point(204, 344)
+$script:numBandwidth.Size        = New-Object System.Drawing.Size(72, 24)
+$script:numBandwidth.Minimum     = 0
+$script:numBandwidth.Maximum     = 1048576
+$script:numBandwidth.Value       = 1024
+$script:numBandwidth.Increment   = 64
+$script:numBandwidth.BackColor   = $clrInput
+$script:numBandwidth.ForeColor   = $clrText
+$script:numBandwidth.BorderStyle = "FixedSingle"
+$pnlSched.Controls.Add($script:numBandwidth)
+$pnlSched.Controls.Add((New-Label "KB/s for vault mirror, secondary copy and offsite uploads (0 = unlimited)" 284 349 490 16 $clrMuted 7.5))
+$pnlSched.Controls.Add((New-Label "AC power and network conditions are applied when adding a schedule or with 'Apply Conditions'." 12 370 766 14 $clrMuted 7.5))
+
+$script:lblSchedWarnings = New-Label "" 12 388 766 36 $clrMuted 8
+$script:lblSchedWarnings.AutoEllipsis = $true
+$pnlSched.Controls.Add($script:lblSchedWarnings)
+
+$script:chkGfs.Add_CheckedChanged({ Update-AdvancedScheduleOptionsUI })
+$script:chkBandwidth.Add_CheckedChanged({ Update-AdvancedScheduleOptionsUI })
+Update-AdvancedScheduleOptionsUI
+
+# ADV-11: Notifications & Reporting panel ─────────────────────────────────────
+$script:NotificationTemplates = Get-DefaultNotificationTemplates
+$pnlNotify = New-Object System.Windows.Forms.Panel
+$pnlNotify.Location  = New-Object System.Drawing.Point(10, 1914)
+$pnlNotify.Size      = New-Object System.Drawing.Size(790, 240)
+$pnlNotify.BackColor = $clrPanel
+$scrollPanel.Controls.Add($pnlNotify)
+$pnlNotify.Controls.Add((New-Label "NOTIFICATIONS & REPORTING  (ADV-11)" 12 8 500 22 $clrAccent 10 Bold))
+$pnlNotify.Controls.Add((New-Label "Minimum alert severity:" 12 34 142 18))
+$script:cmbAlertSeverity = New-Object System.Windows.Forms.ComboBox
+$script:cmbAlertSeverity.Location      = New-Object System.Drawing.Point(158, 30)
+$script:cmbAlertSeverity.Size          = New-Object System.Drawing.Size(110, 24)
+$script:cmbAlertSeverity.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$script:cmbAlertSeverity.BackColor     = $clrInput
+$script:cmbAlertSeverity.ForeColor     = $clrText
+foreach ($sevOpt in @('Info', 'Warning', 'Critical')) { $script:cmbAlertSeverity.Items.Add($sevOpt) | Out-Null }
+$script:cmbAlertSeverity.SelectedIndex = 0
+$pnlNotify.Controls.Add($script:cmbAlertSeverity)
+$script:chkQuietHours = New-Check "Quiet hours" 282 30 104 $false
+$pnlNotify.Controls.Add($script:chkQuietHours)
+$pnlNotify.Controls.Add((New-Label "From" 390 34 32 16 $clrMuted 7.5))
+$script:txtQuietStart = New-Input '22:00' 424 29 54 22
+$pnlNotify.Controls.Add($script:txtQuietStart)
+$pnlNotify.Controls.Add((New-Label "To" 484 34 18 16 $clrMuted 7.5))
+$script:txtQuietEnd = New-Input '07:00' 504 29 54 22
+$pnlNotify.Controls.Add($script:txtQuietEnd)
+$pnlNotify.Controls.Add((New-Label "Critical alerts bypass quiet hours" 566 34 214 16 $clrMuted 7.5))
+
+$script:chkEmailAlerts = New-Check "Email alerts" 12 60 112 $false
+$pnlNotify.Controls.Add($script:chkEmailAlerts)
+$pnlNotify.Controls.Add((New-Label "SMTP" 128 64 38 16 $clrMuted 7.5))
+$script:txtSmtpServer = New-Input '' 166 59 170 22
+$pnlNotify.Controls.Add($script:txtSmtpServer)
+$pnlNotify.Controls.Add((New-Label "Port" 340 64 28 16 $clrMuted 7.5))
+$script:numSmtpPort = New-Object System.Windows.Forms.NumericUpDown
+$script:numSmtpPort.Location    = New-Object System.Drawing.Point(370, 59)
+$script:numSmtpPort.Size        = New-Object System.Drawing.Size(52, 24)
+$script:numSmtpPort.Minimum     = 1
+$script:numSmtpPort.Maximum     = 65535
+$script:numSmtpPort.Value       = 587
+$script:numSmtpPort.BackColor   = $clrInput
+$script:numSmtpPort.ForeColor   = $clrText
+$script:numSmtpPort.BorderStyle = "FixedSingle"
+$pnlNotify.Controls.Add($script:numSmtpPort)
+$pnlNotify.Controls.Add((New-Label "From" 428 64 34 16 $clrMuted 7.5))
+$script:txtEmailFrom = New-Input '' 462 59 140 22
+$pnlNotify.Controls.Add($script:txtEmailFrom)
+$pnlNotify.Controls.Add((New-Label "To" 606 64 16 16 $clrMuted 7.5))
+$script:txtEmailTo = New-Input '' 622 59 156 22
+$pnlNotify.Controls.Add($script:txtEmailTo)
+
+$pnlNotify.Controls.Add((New-Label "SMTP password" 12 92 96 16 $clrMuted 7.5))
+$script:txtSmtpPassword = New-Input '' 110 87 130 22 $true
+$pnlNotify.Controls.Add($script:txtSmtpPassword)
+$pnlNotify.Controls.Add((New-Label "SMTP user" 248 92 60 16 $clrMuted 7.5))
+$script:txtSmtpUser = New-Input '' 312 87 140 22
+$pnlNotify.Controls.Add($script:txtSmtpUser)
+$script:chkSmtpSsl = New-Check "Use SSL/TLS" 460 88 110 $true
+$pnlNotify.Controls.Add($script:chkSmtpSsl)
+$pnlNotify.Controls.Add((New-Label "Password stored in DPAPI-encrypted config" 572 86 208 28 $clrMuted 7.5))
+
+$script:chkDeadMan = New-Check "Dead-man's-switch" 12 116 138 $false
+$pnlNotify.Controls.Add($script:chkDeadMan)
+$pnlNotify.Controls.Add((New-Label "Alert if no successful backup for" 154 120 190 16 $clrMuted 7.5))
+$script:numDeadManDays = New-Object System.Windows.Forms.NumericUpDown
+$script:numDeadManDays.Location    = New-Object System.Drawing.Point(346, 115)
+$script:numDeadManDays.Size        = New-Object System.Drawing.Size(52, 24)
+$script:numDeadManDays.Minimum     = 1
+$script:numDeadManDays.Maximum     = 365
+$script:numDeadManDays.Value       = 3
+$script:numDeadManDays.BackColor   = $clrInput
+$script:numDeadManDays.ForeColor   = $clrText
+$script:numDeadManDays.BorderStyle = "FixedSingle"
+$pnlNotify.Controls.Add($script:numDeadManDays)
+$pnlNotify.Controls.Add((New-Label "day(s)" 402 120 40 16 $clrMuted 7.5))
+$script:btnNotifyTemplates = New-Btn "Notification Templates..." 456 113 158 26 $clrBorder $clrText
+$pnlNotify.Controls.Add($script:btnNotifyTemplates)
+$script:btnEmailTest = New-Btn "Send Test Email" 622 113 156 26 $clrBorder $clrText
+$pnlNotify.Controls.Add($script:btnEmailTest)
+
+$script:chkReportTrend = New-Check "Include trend summary in reports" 12 146 240 $true
+$pnlNotify.Controls.Add($script:chkReportTrend)
+$pnlNotify.Controls.Add((New-Label "Report format:" 262 150 85 16 $clrMuted 7.5))
+$script:cmbReportFormat = New-Object System.Windows.Forms.ComboBox
+$script:cmbReportFormat.Location      = New-Object System.Drawing.Point(350, 145)
+$script:cmbReportFormat.Size          = New-Object System.Drawing.Size(130, 24)
+$script:cmbReportFormat.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+$script:cmbReportFormat.BackColor     = $clrInput
+$script:cmbReportFormat.ForeColor     = $clrText
+foreach ($fmtOpt in @('HTML', 'PDF', 'HTML + PDF')) { $script:cmbReportFormat.Items.Add($fmtOpt) | Out-Null }
+$script:cmbReportFormat.SelectedIndex = 0
+$pnlNotify.Controls.Add($script:cmbReportFormat)
+$script:lblNotifyInfo = New-Label "Templates support {Severity} {Title} {Message} {Timestamp} {Profile} {Vault}. Dead-man's-switch alerts are Critical and bypass quiet hours." 12 176 766 30 $clrMuted 7.5
+$pnlNotify.Controls.Add($script:lblNotifyInfo)
+$pnlNotify.Controls.Add((New-Label "Reports are written to the selected folder; PDF export has no external dependencies." 12 208 766 16 $clrMuted 7.5))
+
+$script:chkQuietHours.Add_CheckedChanged({ Update-NotifyPanelState })
+$script:chkEmailAlerts.Add_CheckedChanged({ Update-NotifyPanelState })
+$script:chkDeadMan.Add_CheckedChanged({ Update-NotifyPanelState })
+Update-NotifyPanelState
+
+$script:btnNotifyTemplates.Add_Click({
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = "Notification Templates (ADV-11)"
+    $dlg.Size            = New-Object System.Drawing.Size(720, 640)
+    $dlg.StartPosition   = "CenterScreen"
+    $dlg.BackColor       = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $dlg.ForeColor       = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox     = $false
+    $dlg.MinimizeBox     = $false
+    $dlg.TopMost         = $true
+    $mkLbl = {
+        param($text, $x, $y)
+        $l = New-Object System.Windows.Forms.Label
+        $l.Text = $text
+        $l.Location = New-Object System.Drawing.Point($x, $y)
+        $l.Size = New-Object System.Drawing.Size(660, 16)
+        $l.ForeColor = [System.Drawing.Color]::FromArgb(110, 120, 155)
+        $l.Font = New-Object System.Drawing.Font("Segoe UI", 8)
+        $dlg.Controls.Add($l)
+    }
+    $mkBox = {
+        param($text, $x, $y, $w, $h)
+        $t = New-Object System.Windows.Forms.TextBox
+        $t.Text = [string]$text
+        $t.Location = New-Object System.Drawing.Point($x, $y)
+        $t.Size = New-Object System.Drawing.Size($w, $h)
+        $t.Multiline = $true
+        $t.ScrollBars = "Vertical"
+        $t.BackColor = [System.Drawing.Color]::FromArgb(30, 35, 55)
+        $t.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+        $t.Font = New-Object System.Drawing.Font("Consolas", 8.5)
+        $dlg.Controls.Add($t)
+        return $t
+    }
+    & $mkLbl "Email subject template:" 12 8
+    $txtTplSubject = & $mkBox $script:NotificationTemplates['EmailSubject'] 12 26 680 24
+    & $mkLbl "Email body template:" 12 56
+    $txtTplBody = & $mkBox $script:NotificationTemplates['EmailBody'] 12 74 680 118
+    & $mkLbl "Slack template:" 12 198
+    $txtTplSlack = & $mkBox $script:NotificationTemplates['Slack'] 12 216 680 66
+    & $mkLbl "Teams template:" 12 288
+    $txtTplTeams = & $mkBox $script:NotificationTemplates['Teams'] 12 306 680 66
+    & $mkLbl "Discord template:" 12 378
+    $txtTplDiscord = & $mkBox $script:NotificationTemplates['Discord'] 12 396 680 66
+    $btnTplDefaults = New-Btn "Restore Defaults" 12 478 140 28 $clrBorder $clrText
+    $dlg.Controls.Add($btnTplDefaults)
+    $btnTplDefaults.Add_Click({
+        $def = Get-DefaultNotificationTemplates
+        $txtTplSubject.Text = [string]$def.EmailSubject
+        $txtTplBody.Text    = [string]$def.EmailBody
+        $txtTplSlack.Text   = [string]$def.Slack
+        $txtTplTeams.Text   = [string]$def.Teams
+        $txtTplDiscord.Text = [string]$def.Discord
+    })
+    $btnTplCancel = New-Object System.Windows.Forms.Button
+    $btnTplCancel.Text = "Cancel"
+    $btnTplCancel.Location = New-Object System.Drawing.Point(494, 478)
+    $btnTplCancel.Size = New-Object System.Drawing.Size(94, 28)
+    $btnTplCancel.BackColor = [System.Drawing.Color]::FromArgb(45, 52, 80)
+    $btnTplCancel.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $btnTplCancel.FlatStyle = "Flat"
+    $btnTplCancel.FlatAppearance.BorderSize = 0
+    $btnTplCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnTplCancel
+    $dlg.Controls.Add($btnTplCancel)
+    $btnTplSave = New-Object System.Windows.Forms.Button
+    $btnTplSave.Text = "Save Templates"
+    $btnTplSave.Location = New-Object System.Drawing.Point(596, 478)
+    $btnTplSave.Size = New-Object System.Drawing.Size(96, 28)
+    $btnTplSave.BackColor = [System.Drawing.Color]::FromArgb(0, 200, 160)
+    $btnTplSave.ForeColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $btnTplSave.FlatStyle = "Flat"
+    $btnTplSave.FlatAppearance.BorderSize = 0
+    $btnTplSave.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.AcceptButton = $btnTplSave
+    $dlg.Controls.Add($btnTplSave)
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $script:NotificationTemplates = @{
+        EmailSubject = $txtTplSubject.Text
+        EmailBody    = $txtTplBody.Text
+        Slack        = $txtTplSlack.Text
+        Teams        = $txtTplTeams.Text
+        Discord      = $txtTplDiscord.Text
+    }
+    try { Save-Config } catch { }
+})
+
+$script:btnEmailTest.Add_Click({
+    try {
+        $testSettings = Get-VaultSettingsFromUI
+        $testCfg = Get-NotificationSettings -Config $testSettings
+        if ([string]::IsNullOrWhiteSpace([string]$testCfg.EmailTo) -or [string]::IsNullOrWhiteSpace([string]$testCfg.EmailSmtpServer)) {
+            Show-MessageBox ("Enter SMTP server and recipient email address first.") "Test Email" | Out-Null
+            return
+        }
+        $testCfg['EmailEnabled'] = $true
+        $res = Send-SecureVaultAlert -Config $testCfg -Severity "Info" -Title "SecureVault test email" -Message "This is a test notification from SecureVault Backup Tool." -Force -NoWebhook
+        if ($res.EmailSent) {
+            Show-MessageBox ("Test email sent to " + [string]$testCfg.EmailTo + ".") "Test Email" | Out-Null
+        } else {
+            Show-MessageBox ("Test email failed - check the activity log and SMTP settings.`n`n" + [string]$res.Reason) "Test Email" ([System.Windows.Forms.MessageBoxButtons]::OK) ([System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+        }
+    } catch {
+        Write-Log "Test email error: $_" "ERR"
+        Show-MessageBox ("Test email error:`n" + $_.Exception.Message) "Test Email" | Out-Null
+    }
+})
 
 # ── Add Schedule button → dialog ──────────────────────────────────────────────
 $btnAddSched.Add_Click({
@@ -13213,12 +15521,19 @@ $btnAddSched.Add_Click({
     $mm = [int]$timeStr.Split(':')[1]
     $timeStr = ('{0:D2}:{1:D2}' -f $hh, $mm)
     $days = @(1,2,3,7)[$cmbInt.SelectedIndex]
+    $catchUp = if ($script:chkCatchUp) { [bool]$script:chkCatchUp.Checked } else { $true }
+    $acOnly = if ($script:chkACPower) { [bool]$script:chkACPower.Checked } else { $false }
+    $requireNet = if ($script:chkRequireNetwork) { [bool]$script:chkRequireNetwork.Checked } else { $false }
     Save-Config
     try {
-        Register-BackupTask -IntervalDays $days -RunTime $timeStr
+        Register-BackupTask -IntervalDays $days -RunTime $timeStr -CatchUp $catchUp -ACOnly $acOnly -RequireNetwork $requireNet
         Update-ScheduleList
+        $schedWarnText = ""
+        if ($script:lblSchedWarnings -and $script:lblSchedWarnings.Text -notmatch '^No schedule conflicts') {
+            $schedWarnText = "`n`nSchedule warnings:`n$($script:lblSchedWarnings.Text)"
+        }
         Show-MessageBox (
-            "Schedule added!`n`nInterval: $($cmbInt.SelectedItem)  at $timeStr`n`nThe vault will open silently, back up, then lock — no action needed.",
+            "Schedule added!`n`nInterval: $($cmbInt.SelectedItem)  at $timeStr`nConditions: catch-up=$(if($catchUp){'on'}else{'off'}), AC-only=$(if($acOnly){'on'}else{'off'}), network-required=$(if($requireNet){'on'}else{'off'})$schedWarnText`n`nThe vault will open silently, back up, then lock - no action needed.",
             "Schedule Added") | Out-Null
     } catch {
         $errMsg = $_.Exception.Message
@@ -13266,9 +15581,46 @@ $btnRunNow.Add_Click({
 # ── Refresh ────────────────────────────────────────────────────────────────────
 $btnRefreshSched.Add_Click({ Update-ScheduleList })
 
+# ADV-10: apply catch-up / AC-power / network conditions to existing schedules
+$btnApplySched.Add_Click({
+    $tasks = @(Get-AllBackupTasks)
+    if ($tasks.Count -eq 0) {
+        Show-MessageBox ("No schedules configured.") "Apply Conditions" | Out-Null
+        return
+    }
+    $catchUp = if ($script:chkCatchUp) { [bool]$script:chkCatchUp.Checked } else { $true }
+    $acOnly = if ($script:chkACPower) { [bool]$script:chkACPower.Checked } else { $false }
+    $requireNet = if ($script:chkRequireNetwork) { [bool]$script:chkRequireNetwork.Checked } else { $false }
+    $okCount = 0
+    $failed = New-Object System.Collections.Generic.List[string]
+    foreach ($t in $tasks) {
+        try {
+            Update-BackupTaskConditions -TaskName $t.TaskName -CatchUp $catchUp -ACOnly $acOnly -RequireNetwork $requireNet
+            $okCount++
+        } catch {
+            $failed.Add("$($t.TaskName): $($_.Exception.Message)") | Out-Null
+        }
+    }
+    try { Save-Config } catch { }
+    Update-ScheduleList
+    if ($failed.Count -gt 0) {
+        Show-MessageBox (
+            "Applied conditions to $okCount schedule(s).`n`nFailed:`n - " + ($failed.ToArray() -join "`n - "),
+            "Apply Conditions",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Warning) | Out-Null
+    } else {
+        Show-MessageBox (
+            "Applied catch-up, AC-power and network conditions to $okCount schedule(s).",
+            "Apply Conditions",
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Information) | Out-Null
+    }
+})
+
 # ─── Section 6: Pre/Post Scripts ─────────────────────────────────────────────
 $pnlScripts = New-Object System.Windows.Forms.Panel
-$pnlScripts.Location  = New-Object System.Drawing.Point(10, 1698)
+$pnlScripts.Location  = New-Object System.Drawing.Point(10, 2164)
 $pnlScripts.Size      = New-Object System.Drawing.Size(790, 80)
 $pnlScripts.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlScripts)
@@ -13291,7 +15643,7 @@ $btnBrowsePost.Add_Click({ $d=New-Object System.Windows.Forms.OpenFileDialog;$d.
 
 # ─── Section 7: 3-2-1 Backup Status ──────────────────────────────────────────
 $pnl321 = New-Object System.Windows.Forms.Panel
-$pnl321.Location  = New-Object System.Drawing.Point(10, 1788)
+$pnl321.Location  = New-Object System.Drawing.Point(10, 2254)
 $pnl321.Size      = New-Object System.Drawing.Size(790, 110)
 $pnl321.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnl321)
@@ -13335,7 +15687,7 @@ $script:txtSecondary.Add_TextChanged({ Update-321Status })
 
 # ─── Section 8: Tamper-Evident Audit Log (ADV-07) ────────────────────────────
 $pnlAudit = New-Object System.Windows.Forms.Panel
-$pnlAudit.Location  = New-Object System.Drawing.Point(10, 1908)
+$pnlAudit.Location  = New-Object System.Drawing.Point(10, 2374)
 $pnlAudit.Size      = New-Object System.Drawing.Size(790, 108)
 $pnlAudit.BackColor = $clrPanel
 $scrollPanel.Controls.Add($pnlAudit)
@@ -13406,7 +15758,7 @@ $btnExportAudit.Add_Click({
 
 # ─── Section 9: Action Buttons ────────────────────────────────────────────────
 $pnlActions = New-Object System.Windows.Forms.Panel
-$pnlActions.Location  = New-Object System.Drawing.Point(10, 2024)
+$pnlActions.Location  = New-Object System.Drawing.Point(10, 2490)
 $pnlActions.Size      = New-Object System.Drawing.Size(790, 50)
 $pnlActions.BackColor = $clrBg
 $scrollPanel.Controls.Add($pnlActions)
@@ -13427,7 +15779,7 @@ $pnlActions.Controls.Add($btnExportKey)
 $pnlActions.Controls.Add($btnRestore)
 
 # Second row: Report + Secure Delete + Integrity tools
-$btnReport   = New-Btn "HTML Report"    10 42 150 30 $clrBorder $clrText
+$btnReport   = New-Btn "HTML/PDF Report" 10 42 150 30 $clrBorder $clrText
 $btnSecDel   = New-Btn "Secure Delete" 168 42 150 30 $clrBorder $clrAccent2
 $btnVerify   = New-Btn "Verify Vault"  326 42 130 30 $clrBorder $clrAccent
 $btnDrill    = New-Btn "Restore Drill" 464 42 130 30 $clrBorder $clrAccent
@@ -13439,12 +15791,12 @@ $pnlActions.Controls.Add($btnDrill)
 $pnlActions.Controls.Add($btnRepair)
 
 # ─── Section 10: Progress Bar ─────────────────────────────────────────────────
-$script:lblProgress = New-Label "Backing up..." 10 2112 400 18 $clrAccent 8
+$script:lblProgress = New-Label "Backing up..." 10 2578 400 18 $clrAccent 8
 $script:lblProgress.Visible = $false
 $scrollPanel.Controls.Add($script:lblProgress)
 
 $script:ProgressBar = New-Object System.Windows.Forms.ProgressBar
-$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 2134)
+$script:ProgressBar.Location  = New-Object System.Drawing.Point(10, 2600)
 $script:ProgressBar.Size      = New-Object System.Drawing.Size(786, 16)
 $script:ProgressBar.Style     = "Continuous"
 $script:ProgressBar.ForeColor = $clrAccent
@@ -13453,10 +15805,10 @@ $script:ProgressBar.Visible   = $false
 $scrollPanel.Controls.Add($script:ProgressBar)
 
 # ─── Section 11: Activity Log ─────────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 2162 200 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  ACTIVITY LOG" 10 2628 200 18 $clrMuted 8 Bold))
 
 $script:LogBox = New-Object System.Windows.Forms.RichTextBox
-$script:LogBox.Location    = New-Object System.Drawing.Point(10, 2182)
+$script:LogBox.Location    = New-Object System.Drawing.Point(10, 2648)
 $script:LogBox.Size        = New-Object System.Drawing.Size(786, 110)
 $script:LogBox.BackColor   = [System.Drawing.Color]::FromArgb(10, 12, 20)
 $script:LogBox.ForeColor   = $clrAccent
@@ -13467,10 +15819,10 @@ $script:LogBox.ScrollBars  = "Vertical"
 $scrollPanel.Controls.Add($script:LogBox)
 
 # ─── Section 12: Backup History ───────────────────────────────────────────────
-$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 2304 400 18 $clrMuted 8 Bold))
+$scrollPanel.Controls.Add((New-Label "  BACKUP HISTORY  (last 25 runs)" 10 2770 400 18 $clrMuted 8 Bold))
 
 $script:lvHistory = New-Object System.Windows.Forms.ListView
-$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 2324)
+$script:lvHistory.Location      = New-Object System.Drawing.Point(10, 2790)
 $script:lvHistory.Size          = New-Object System.Drawing.Size(786, 160)
 $script:lvHistory.BackColor     = $clrInput
 $script:lvHistory.ForeColor     = $clrText
@@ -13614,7 +15966,7 @@ $statusBar.Items.Add($lblStatusDev) | Out-Null
 $form.Controls.Add($statusBar)
 
 # Subtle card outlines for a cleaner, structured layout
-foreach ($cardPanel in @($pnlHealth, $pnlVault, $pnlEnc, $pnlSrc, $pnlProtect, $pnlOffsite, $pnlSched, $pnlScripts, $pnl321, $pnlAudit)) {
+foreach ($cardPanel in @($pnlHealth, $pnlVault, $pnlEnc, $pnlSrc, $pnlProtect, $pnlOffsite, $pnlSched, $pnlNotify, $pnlScripts, $pnl321, $pnlAudit)) {
     Add-CardBorder $cardPanel
 }
 
@@ -13943,11 +16295,20 @@ $btnOpenBack.Add_Click({
             try { & $preScript 2>&1 | ForEach-Object { Write-Log $_ } } catch { Write-Log "Pre-script error: $_" "WARN" }
         }
 
+        $gfsEnabledUi = if ($script:chkGfs) { [bool]$script:chkGfs.Checked } else { $false }
+        $gfsDailyUi = if ($script:numGfsDaily) { [int]$script:numGfsDaily.Value } else { 7 }
+        $gfsWeeklyUi = if ($script:numGfsWeekly) { [int]$script:numGfsWeekly.Value } else { 4 }
+        $gfsMonthlyUi = if ($script:numGfsMonthly) { [int]$script:numGfsMonthly.Value } else { 12 }
+        $gfsYearlyUi = if ($script:numGfsYearly) { [int]$script:numGfsYearly.Value } else { 3 }
+        $bandwidthLimitUi = if (Get-Command Get-BandwidthLimitFromUI -ErrorAction SilentlyContinue) { [int](Get-BandwidthLimitFromUI) } else { 0 }
         $dest = Start-VaultBackup -SourcePaths $sources -VaultDrive $letter `
                     -KeepCount ([int]$script:numKeep.Value) `
                     -Incremental $script:chkIncremental.Checked `
                     -ExcludePatterns $excludes `
-                    -SourceExcludePatterns $sourceExcludes
+                    -SourceExcludePatterns $sourceExcludes `
+                    -GfsEnabled $gfsEnabledUi -GfsDaily $gfsDailyUi -GfsWeekly $gfsWeeklyUi `
+                    -GfsMonthly $gfsMonthlyUi -GfsYearly $gfsYearlyUi `
+                    -BandwidthLimitKBps $bandwidthLimitUi
 
         # Run post-backup script
         $postScript = $script:txtPostScript.Text.Trim()
@@ -14029,12 +16390,14 @@ $btnLock.Add_Click({
         $offsiteOpts = $null
         try { $offsiteOpts = Get-OffsiteOptionsFromCurrentContext } catch { $offsiteOpts = $null }
 
+        $bandwidthLimitLock = if (Get-Command Get-BandwidthLimitFromUI -ErrorAction SilentlyContinue) { [int](Get-BandwidthLimitFromUI) } else { 0 }
         $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $driveLetter `
                     -ApplyReadOnly ([bool]$script:chkReadOnly.Checked) `
                     -ApplyVSS ([bool]$script:chkVSS.Checked) `
                     -SecondaryPath $secPath `
                     -ApplyWorm ([bool]$script:chkWorm.Checked) `
-                    -OffsiteOptions $offsiteOpts
+                    -OffsiteOptions $offsiteOpts `
+                    -BandwidthLimitKBps $bandwidthLimitLock
 
         try { Update-OffsiteUiFromEvent } catch { }
         $warnings = @($lockRes.Warnings)
@@ -14199,12 +16562,79 @@ $btnRestore.Add_Click({
 
 # ─── HTML REPORT ─────────────────────────────────────────────────────────────
 $btnReport.Add_Click({
-    $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
-    $dlg.Description = "Select folder to save the HTML report"
-    if ($dlg.ShowDialog() -eq "OK") {
-        New-BackupReport -SaveTo $dlg.SelectedPath
+    $cfgNow = $null
+    try { $cfgNow = Get-NotificationSettings -Config (Get-VaultSettingsFromUI) } catch { $cfgNow = $null }
+    $dlg = New-Object System.Windows.Forms.Form
+    $dlg.Text            = "Export Backup Report"
+    $dlg.Size            = New-Object System.Drawing.Size(390, 210)
+    $dlg.StartPosition   = "CenterScreen"
+    $dlg.BackColor       = [System.Drawing.Color]::FromArgb(25, 29, 45)
+    $dlg.ForeColor       = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $dlg.FormBorderStyle = "FixedDialog"
+    $dlg.MaximizeBox     = $false
+    $dlg.MinimizeBox     = $false
+    $dlg.TopMost         = $true
+    $lblFmt = New-Object System.Windows.Forms.Label
+    $lblFmt.Text = "Report format:"
+    $lblFmt.Location = New-Object System.Drawing.Point(18, 22)
+    $lblFmt.Size = New-Object System.Drawing.Size(100, 18)
+    $dlg.Controls.Add($lblFmt)
+    $cmbFmt = New-Object System.Windows.Forms.ComboBox
+    $cmbFmt.Location = New-Object System.Drawing.Point(126, 18)
+    $cmbFmt.Size = New-Object System.Drawing.Size(150, 24)
+    $cmbFmt.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cmbFmt.BackColor = [System.Drawing.Color]::FromArgb(30, 35, 55)
+    $cmbFmt.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $cmbFmt.Items.Add("HTML") | Out-Null
+    $cmbFmt.Items.Add("PDF") | Out-Null
+    $cmbFmt.Items.Add("HTML + PDF") | Out-Null
+    $fmtIdx = 0
+    if ($cfgNow -and $cfgNow.ReportFormat -eq "PDF") { $fmtIdx = 1 }
+    elseif ($cfgNow -and $cfgNow.ReportFormat -eq "Both") { $fmtIdx = 2 }
+    $cmbFmt.SelectedIndex = $fmtIdx
+    $dlg.Controls.Add($cmbFmt)
+    $chkTrend = New-Object System.Windows.Forms.CheckBox
+    $chkTrend.Text = "Include backup trend summary (size, duration, changed files, warnings)"
+    $chkTrend.Location = New-Object System.Drawing.Point(18, 58)
+    $chkTrend.Size = New-Object System.Drawing.Size(350, 22)
+    $chkTrend.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $chkTrend.Checked = if ($cfgNow) { [bool]$cfgNow.ReportIncludeTrendSummary } else { $true }
+    $dlg.Controls.Add($chkTrend)
+    $lblInfo = New-Object System.Windows.Forms.Label
+    $lblInfo.Text = "PDF export is built in and requires no external tools."
+    $lblInfo.Location = New-Object System.Drawing.Point(18, 86)
+    $lblInfo.Size = New-Object System.Drawing.Size(350, 18)
+    $lblInfo.ForeColor = [System.Drawing.Color]::FromArgb(110, 120, 155)
+    $dlg.Controls.Add($lblInfo)
+    $btnRepCancel = New-Object System.Windows.Forms.Button
+    $btnRepCancel.Text = "Cancel"
+    $btnRepCancel.Location = New-Object System.Drawing.Point(186, 126)
+    $btnRepCancel.Size = New-Object System.Drawing.Size(84, 28)
+    $btnRepCancel.BackColor = [System.Drawing.Color]::FromArgb(45, 52, 80)
+    $btnRepCancel.ForeColor = [System.Drawing.Color]::FromArgb(220, 225, 240)
+    $btnRepCancel.FlatStyle = "Flat"; $btnRepCancel.FlatAppearance.BorderSize = 0
+    $btnRepCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+    $dlg.CancelButton = $btnRepCancel
+    $dlg.Controls.Add($btnRepCancel)
+    $btnRepOk = New-Object System.Windows.Forms.Button
+    $btnRepOk.Text = "Choose Folder..."
+    $btnRepOk.Location = New-Object System.Drawing.Point(276, 126)
+    $btnRepOk.Size = New-Object System.Drawing.Size(98, 28)
+    $btnRepOk.BackColor = [System.Drawing.Color]::FromArgb(0, 200, 160)
+    $btnRepOk.ForeColor = [System.Drawing.Color]::FromArgb(15, 17, 26)
+    $btnRepOk.FlatStyle = "Flat"; $btnRepOk.FlatAppearance.BorderSize = 0
+    $btnRepOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $dlg.AcceptButton = $btnRepOk
+    $dlg.Controls.Add($btnRepOk)
+    if ($dlg.ShowDialog() -ne [System.Windows.Forms.DialogResult]::OK) { return }
+    $fmtChoice = switch ($cmbFmt.SelectedIndex) { 1 { "PDF" } 2 { "Both" } default { "HTML" } }
+    $includeTrend = [bool]$chkTrend.Checked
+    $fdlg = New-Object System.Windows.Forms.FolderBrowserDialog
+    $fdlg.Description = "Select folder to save the report"
+    if ($fdlg.ShowDialog() -eq "OK") {
+        $files = @(New-BackupReport -SaveTo $fdlg.SelectedPath -Format $fmtChoice -IncludeTrend $includeTrend)
         Show-MessageBox (
-            "Report generated and opened in your browser.", "Report Ready") | Out-Null
+            "Report generated:`n" + ($files -join "`n"), "Report Ready") | Out-Null
     }
 })
 
@@ -14504,6 +16934,10 @@ Update-321Status
 Update-AuditStatus
 Update-HistoryList
 Update-Dashboard
+if (-not $AutoBackup) {
+    try { $null = Invoke-StartupMissedBackupCatchUp } catch { Write-Log "Startup missed-backup check failed: $_" "WARN" }
+    try { $null = Invoke-StartupDeadManSwitchCheck } catch { Write-Log "Startup dead-man's-switch check failed: $_" "WARN" }
+}
 Register-UsbWatcher
 if (-not $AutoBackup) {
     Restart-RansomwareMonitor
@@ -14639,6 +17073,34 @@ if ($AutoBackup) {
         }
         $verifyFailed = $false
         $dest = ""
+        # ADV-10: GFS retention and bandwidth throttling from saved config
+        $gfsEnabled = $false
+        $gfsDaily = 7
+        $gfsWeekly = 4
+        $gfsMonthly = 12
+        $gfsYearly = 3
+        if (($cfg.PSObject.Properties.Match('GfsEnabled')).Count -gt 0) { $gfsEnabled = [bool]$cfg.GfsEnabled }
+        if (($cfg.PSObject.Properties.Match('GfsDaily')).Count -gt 0 -and "$($cfg.GfsDaily)" -match '^\d+$') { $gfsDaily = [Math]::Min([Math]::Max([int]$cfg.GfsDaily, 0), 365) }
+        if (($cfg.PSObject.Properties.Match('GfsWeekly')).Count -gt 0 -and "$($cfg.GfsWeekly)" -match '^\d+$') { $gfsWeekly = [Math]::Min([Math]::Max([int]$cfg.GfsWeekly, 0), 104) }
+        if (($cfg.PSObject.Properties.Match('GfsMonthly')).Count -gt 0 -and "$($cfg.GfsMonthly)" -match '^\d+$') { $gfsMonthly = [Math]::Min([Math]::Max([int]$cfg.GfsMonthly, 0), 120) }
+        if (($cfg.PSObject.Properties.Match('GfsYearly')).Count -gt 0 -and "$($cfg.GfsYearly)" -match '^\d+$') { $gfsYearly = [Math]::Min([Math]::Max([int]$cfg.GfsYearly, 0), 50) }
+        $bandwidthLimit = Get-BandwidthLimitFromConfig $cfg
+
+        # ADV-10: honor AC-power and network conditions even for manual/catch-up starts
+        $runOnAcOnly = $false
+        $requireNetwork = $false
+        if (($cfg.PSObject.Properties.Match('RunOnACPowerOnly')).Count -gt 0) { $runOnAcOnly = [bool]$cfg.RunOnACPowerOnly }
+        if (($cfg.PSObject.Properties.Match('RequireNetwork')).Count -gt 0) { $requireNetwork = [bool]$cfg.RequireNetwork }
+        if ($runOnAcOnly -or $requireNetwork) {
+            $condCheck = Test-RuntimeBackupConditions -RequireACPower $runOnAcOnly -RequireNetwork $requireNetwork
+            if (-not $condCheck.Met) {
+                Write-Log "AUTO-BACKUP SKIPPED - $($condCheck.Reason)." "WARN"
+                if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
+                    try { Write-AuditEvent -Event "Backup" -Result "WARN" -Details ("Auto-backup skipped: " + $condCheck.Reason) | Out-Null } catch { }
+                }
+                exit 0
+            }
+        }
 
         Write-Log "Vault: $vhdPath  Drive: ${letter}:  Sources: $($sources.Count)"
 
@@ -14656,7 +17118,7 @@ if ($AutoBackup) {
             foreach ($ci in $canaryIssues) { Write-Log "CANARY ALERT: $ci" "ERR" }
             Write-Log "AUTO-BACKUP ABORTED — canary alert before vault open (vault stays closed)." "ERR"
             Write-EventNotification "SecureVault AUTO-BACKUP ABORTED:`n$($canaryIssues -join '; ')" "Error"
-            Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup ABORTED: canary alert (vault not opened)"
+            $null = Send-SecureVaultAlert -Config $cfg -Severity "Critical" -Title "Auto-backup aborted (canary alert)" -Message ("SecureVault auto-backup ABORTED: canary alert (vault not opened): " + ($canaryIssues -join '; '))
             exit 2
         }
         if ($sources.Count -gt 0) {
@@ -14673,7 +17135,7 @@ if ($AutoBackup) {
                 Write-Log $srcChangeAlert "ERR"
                 Write-Log "AUTO-BACKUP ABORTED — source change alert before vault open (vault stays closed)." "ERR"
                 Write-EventNotification "SecureVault AUTO-BACKUP ABORTED — source change alert:`n$srcChangeAlert" "Error"
-                Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup ABORTED: source change alert (vault not opened)"
+                $null = Send-SecureVaultAlert -Config $cfg -Severity "Critical" -Title "Auto-backup aborted (source change alert)" -Message "SecureVault auto-backup ABORTED: source change alert (vault not opened): $srcChangeAlert"
                 exit 4
             }
         }
@@ -14729,6 +17191,7 @@ if ($AutoBackup) {
                 }
                 Write-Log "AUTO-BACKUP ABORTED — VHD integrity check FAILED. Hash mismatch detected; vault may have been tampered with." "ERR"
                 Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: VHD hash mismatch — possible tampering detected." "Error"
+                $null = Send-SecureVaultAlert -Config $cfg -Severity "Critical" -Title "Auto-backup aborted (VHD integrity check failed)" -Message "SecureVault auto-backup ABORTED: VHD hash mismatch - possible tampering detected."
                 exit 10
             }
             # Mount-VaultVHD is idempotent and accepts a locked BitLocker volume
@@ -14786,6 +17249,7 @@ if ($AutoBackup) {
             }
             Write-Log "AUTO-BACKUP ABORTED — insufficient space in vault." "ERR"
             Write-EventNotification "SecureVault AUTO-BACKUP ABORTED: insufficient vault space." "Error"
+            $null = Send-SecureVaultAlert -Config $cfg -Severity "Critical" -Title "Auto-backup aborted (insufficient space)" -Message "SecureVault auto-backup ABORTED: insufficient vault space."
             try { $null = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter -ApplyWorm ([bool]$cfg.ChkWorm) } catch { Write-Log "Auto-backup abort lock failed: $_" "WARN" }
             exit 3
         }
@@ -14800,7 +17264,10 @@ if ($AutoBackup) {
             }
             $dest = Start-VaultBackup -SourcePaths $sources -VaultDrive $letter -KeepCount $keepCount `
                         -Incremental $incremental -ExcludePatterns $excludes `
-                        -SourceExcludePatterns $sourceExcludes
+                        -SourceExcludePatterns $sourceExcludes `
+                        -GfsEnabled $gfsEnabled -GfsDaily $gfsDaily -GfsWeekly $gfsWeekly `
+                        -GfsMonthly $gfsMonthly -GfsYearly $gfsYearly `
+                        -BandwidthLimitKBps $bandwidthLimit
             Write-Log "Backup complete — $dest" "OK"
             Protect-CanaryFiles -SourcePaths $sources
             # Save source baseline after a successful backup for the next pre-open change check
@@ -14825,7 +17292,7 @@ if ($AutoBackup) {
                 $vMsg = "Vault integrity verification FAILED: $($vRes.Message)"
                 Write-Log $vMsg "ERR"
                 Write-EventNotification "SecureVault AUTO-BACKUP integrity alert: $vMsg" "Error"
-                Send-WebhookAlert -Url $webhookUrl -Message "SecureVault integrity verification FAILED: $($vRes.Message)"
+                $null = Send-SecureVaultAlert -Config $cfg -Severity "Critical" -Title "Integrity verification failed" -Message "SecureVault integrity verification FAILED: $($vRes.Message)"
             }
         }
 
@@ -14843,7 +17310,8 @@ if ($AutoBackup) {
                     -ApplyVSS ([bool]$cfg.ChkVSS) `
                     -SecondaryPath $secondaryToUpdate `
                     -ApplyWorm ([bool]$cfg.ChkWorm) `
-                    -OffsiteOptions $offsiteToUpdate
+                    -OffsiteOptions $offsiteToUpdate `
+                    -BandwidthLimitKBps $bandwidthLimit
         $lockWarnings = @($lockRes.Warnings)
         foreach ($lw in $lockWarnings) { Write-Log "PROTECTION WARNING: $lw" "WARN" }
 
@@ -14857,7 +17325,15 @@ if ($AutoBackup) {
         if ($verifyFailed) { $eventMsg += "`nIntegrity verification FAILED — see log." }
         if ($lockWarnings.Count -gt 0) { $eventMsg += "`nProtection warnings: " + ($lockWarnings -join '; ') }
         Write-EventNotification $eventMsg $(if ($verifyFailed) { "Warning" } else { "Information" })
-        Send-WebhookAlert -Url $webhookUrl -Message $(if ($verifyFailed) { "SecureVault auto-backup completed but integrity verification FAILED" } else { "SecureVault auto-backup completed: $dest" })
+        $completionSeverity = if ($verifyFailed -or $lockWarnings.Count -gt 0) { "Warning" } else { "Info" }
+        $completionMsg = if ($verifyFailed) { "SecureVault auto-backup completed but integrity verification FAILED" } elseif ($lockWarnings.Count -gt 0) { "SecureVault auto-backup completed with protection warnings: " + ($lockWarnings -join '; ') } else { "SecureVault auto-backup completed: $dest" }
+        $null = Send-SecureVaultAlert -Config $cfg -Severity $completionSeverity -Title "Auto-backup completed" -Message $completionMsg
+        try {
+            $notifySettings = Get-NotificationSettings -Config $cfg
+            if ([bool]$notifySettings.DeadManSwitchEnabled) {
+                $null = Invoke-DeadMansSwitchCheck -ThresholdDays ([int]$notifySettings.DeadManSwitchDays) -Enabled $true -Config $cfg
+            }
+        } catch { Write-Log "Dead-man's-switch check failed: $_" "WARN" }
     } catch {
         $autoErr = $_.Exception.Message
         $monitorPause = [bool]$script:MonitorBackupPaused
@@ -14878,7 +17354,7 @@ if ($AutoBackup) {
         }
         try {
             if ($cfg -and $letter -and $vhdPath -and ((Test-Path -LiteralPath "${letter}:\") -or ((Test-VaultDiskAttached -VhdPath $vhdPath) -eq $true))) {
-                $null = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter -ApplyReadOnly ([bool]$cfg.ChkReadOnly) -ApplyWorm ([bool]$cfg.ChkWorm)
+                $null = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $letter -ApplyReadOnly ([bool]$cfg.ChkReadOnly) -ApplyWorm ([bool]$cfg.ChkWorm) -BandwidthLimitKBps $bandwidthLimit
             }
         } catch {
             Write-Log "Could not lock/dismount vault after auto-backup error: $_" "WARN"
@@ -14887,7 +17363,15 @@ if ($AutoBackup) {
             Add-BackupHistory -Status "ERR" -Dest "" -FileCount 0 -Duration "0s"
         }
         Write-EventNotification "SecureVault AUTO-BACKUP FAILED: $autoErr" "Error"
-        Send-WebhookAlert -Url $webhookUrl -Message "SecureVault auto-backup FAILED: $autoErr"
+        $null = Send-SecureVaultAlert -Config $cfg -Severity "Critical" -Title "Auto-backup failed" -Message "SecureVault auto-backup FAILED: $autoErr"
+        try {
+            if ($cfg) {
+                $notifySettings = Get-NotificationSettings -Config $cfg
+                if ([bool]$notifySettings.DeadManSwitchEnabled) {
+                    $null = Invoke-DeadMansSwitchCheck -ThresholdDays ([int]$notifySettings.DeadManSwitchDays) -Enabled $true -Config $cfg
+                }
+            }
+        } catch { Write-Log "Dead-man's-switch check failed: $_" "WARN" }
         if ($monitorPause) { exit 5 }
         exit 1
     }
@@ -15056,12 +17540,14 @@ $form.Add_FormClosing({
         $offsiteOpts = $null
         try { $offsiteOpts = Get-OffsiteOptionsFromCurrentContext } catch { $offsiteOpts = $null }
         try {
+            $bandwidthLimitClose = if (Get-Command Get-BandwidthLimitFromUI -ErrorAction SilentlyContinue) { [int](Get-BandwidthLimitFromUI) } else { 0 }
             $lockRes = Lock-VaultVHD -VhdPath $vhdPath -DriveLetter $script:VaultMountLetter `
                         -ApplyReadOnly ([bool]$script:chkReadOnly.Checked) `
                         -ApplyVSS ([bool]$script:chkVSS.Checked) `
                         -SecondaryPath $secPath `
                         -ApplyWorm ([bool]$script:chkWorm.Checked) `
-                        -OffsiteOptions $offsiteOpts
+                        -OffsiteOptions $offsiteOpts `
+                        -BandwidthLimitKBps $bandwidthLimitClose
             foreach ($w in @($lockRes.Warnings)) { Write-Log "Auto-lock on close warning: $w" "WARN" }
             Write-Log "Vault auto-locked on program close." "OK"
         } catch {

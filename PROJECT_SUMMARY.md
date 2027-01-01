@@ -3,7 +3,7 @@
 **Brand:** Complex To Easy  
 **Developer:** Aarif Rashid
 
-_Last updated: 2026-12-31 (signed installer and update flow, least-privilege GUI with narrow privileged helper, offline Resize Vault feature, documentation sync for all completed ADV enhancements)_
+_Last updated: 2027-01-01 (advanced scheduling and retention: GFS snapshots, missed-backup catch-up, AC/network conditions, bandwidth throttling, schedule warnings; signed installer and update flow, least-privilege GUI with narrow privileged helper, offline Resize Vault feature, documentation sync for all completed ADV enhancements)_
 
 ## What it is
 
@@ -16,7 +16,7 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~720 KB, ~14,627 lines, parses clean)
+├── SecureVaultBackup.ps1          # Main application (~796 KB, ~16,213 lines, parses clean)
 ├── Launch_SecureVault.bat         # Least-privilege launcher (--elevated starts GUI as Admin)
 ├── SecureVault.Helper.ps1         # Narrow allowlisted privileged helper (ADV-09)
 ├── Build-Installer.ps1            # Builds signed/unsigned self-extracting installer + .sha256
@@ -151,6 +151,24 @@ D:\Projects\SecureVaultForBackupfiles\
     The UI updates the vault's stored SizeMB and dashboard; the existing helper
     `Diskpart` validator permits `expand vdisk maximum=<n>` (1..2097152),
     `extend` and `extend filesystem` without adding a new helper operation.
+16. **Advanced scheduling & retention (ADV-10)** - **Grandfather-Father-Son (GFS)
+    retention** is disabled by default; when enabled it keeps the union of the newest
+    `KeepCount` snapshots and the latest snapshot in each daily/weekly (Monday-start)/
+    monthly/yearly bucket, preserves and reports unrecognized snapshot folders, and is
+    configurable per vault (`GfsEnabled`, `GfsDaily` 7, `GfsWeekly` 4, `GfsMonthly` 12,
+    `GfsYearly` 3). **Missed-backup detection and catch-up** uses Task Scheduler
+    `StartWhenAvailable` plus a GUI-startup check (`Get-MissedBackupReport`,
+    `Invoke-MissedBackupCatchUp`, `Invoke-StartupMissedBackupCatchUp`) with 15-minute
+    grace, `CreatedAt`/`StartDate` gating for new schedules and `schedule_catchup.json`
+    dedupe state. **AC-power / network conditions** (`RunOnACPowerOnly`, `RequireNetwork`)
+    are applied when adding schedules or via **Apply Conditions**
+    (`Update-BackupTaskConditions`), encoded in Task Scheduler settings, and rechecked in
+    AutoBackup at runtime (skip with WARN audit + exit 0). **Bandwidth throttling**
+    (`BandwidthLimitKBps`) applies Robocopy `/IPG` for the mirror plus throttled
+    stream/file copies for snapshots, single files, secondary copies, rotated-folder
+    offsite copies and S3/Azure HTTP uploads. The schedule UI shows **conflict/overlap**
+    (30-minute window, 14-day horizon) and **missed-backup** warnings, which are also
+    surfaced in the Protection Health Schedule layer/flag.
 
 ### Feature areas (from functions in the script)
 
@@ -171,15 +189,16 @@ D:\Projects\SecureVaultForBackupfiles\
 | Tamper-evident audit log (ADV-07) | `Get-AuditLogPathValue`, `Get-AuditHeadPathValue`, `Get-AuditStringHash`, `ConvertTo-AuditLogDetails`, `ConvertFrom-AuditJson`, `Get-AuditEntryField`, `Get-AuditEntryHash`, `Format-AuditLogTime`, `Add-AuditLogEntry`, `Write-AuditEvent`, `Update-AuditStatus`, `Get-AuditLogEntries`, `Test-AuditLog`, `Get-AuditLogSummary`, `Export-AuditLog`; append-only SHA-256 hash chain (`GENESIS` start, `PrevHash`/`Hash`) plus head anchor `.head.json`, pre-append verification guard, redaction of URL query strings and key=value secrets, CSV/JSON/JSONL export, UI panel and report summary; summary counts include `Resize` events alongside Create/Open/Backup/Lock/Restore/Alert/Verify/Repair |
 | Protection health (ADV-08) | `Get-HealthProperty`, `ConvertTo-HealthDate`, `Format-HealthDateValue`, `New-HealthLayer`, `Get-HealthTaskRecords`, `Get-HealthLastLockInfo`, `Get-ProtectionHealthReport`, `Update-HealthDashboard`, `Show-HealthDashboard`, `Set-VaultRecoveryKeyState`; computes live vault/encryption state, backup/verification/drill timeline, recovery-key/read-only/VSS/WORM/CFA/secondary/offsite/schedule layers, flags, tray tooltip/menu text and HTML report rows |
 | Installer, updates & privilege separation (ADV-09) | `Get-AppVersionInfo`, `Get-ReleaseNotes`, `Get-ReleaseNotesText`, `ConvertTo-AppVersionParts`, `Compare-AppVersion`, `Get-UpdateManifestCanonicalText`, `Test-UpdateUrlSafe`, `Test-UpdateManifestSignature`, `Test-UpdateManifest`, `Invoke-UpdateHttpGet`, `Invoke-UpdateFileDownload`, `Check-ForUpdates`, `Invoke-SignedUpdateDownload`, `Start-UpdateInstaller`, `Get-AboutText`, `Show-AboutDialog`, `Get-PrivilegeHelperPath`, `Test-PrivilegeHelperAvailable`, `Test-UsePrivilegeHelper`, `Get-HelperAllowedOperations`, `Invoke-HelperProcess`, `Invoke-PrivilegedHelper`; version/release notes/About dialog, pinned-RSA-signed update manifest verification with loopback HTTP allowance, verified installer download (size/SHA-256/Authenticode/signer thumbprint), `SecureVault.Helper.ps1` request/response bridge with 18 allowlisted operations, validated paths/drive letters/diskpart scripts/passwords never echoed, and per-vault/helper-aware smartcard and health queries |
-| Automation | `Register-BackupTask`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
+| Automation | `Register-BackupTask`, `Update-BackupTaskConditions`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Update-ScheduleList`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
+| Advanced scheduling & retention (ADV-10) | `Get-VersionSnapshotTimestamp`, `Get-VersionSnapshotRetention`, `Get-GfsRetentionSummary`, `Get-RobocopyIpgMilliseconds`, `Copy-StreamWithThrottle`, `Copy-FileWithThrottle`, `Get-BandwidthLimitFromConfig`, `Get-BandwidthLimitFromUI`, `Update-AdvancedScheduleOptionsUI`, `Test-RuntimeBackupConditions`, `Get-ScheduleOverlapWarnings`, `Get-MissedBackupReport`, `Invoke-MissedBackupCatchUp`, `Invoke-StartupMissedBackupCatchUp`; GFS snapshot pruning, missed-run detection/catch-up state, runtime AC/network checks, bandwidth-limited mirror/secondary/offsite copies and UI/health schedule warnings; helper `ScheduleRegister` supports `UpdateExisting` + condition settings |
 | Alerts / notifications | `Write-EventNotification`, `Show-BalloonTip`, `Send-WebhookAlert`, `Send-EmailAlert`, tray icon |
 | UI | WinForms GUI with top Protection Health card (overall/live/timeline/flags and layer ListView with exact reasons, Refresh), dashboard, offsite copies panel, 3-2-1 status panel (including offsite provider/status/policy), tamper-evident audit log panel (status line with tooltip, Verify Audit Log, Export Audit Log), schedule list, history list, settings, log, and tray health summary/quick actions |
 | Built-in user guide | `Show-ReadmeDialog`, `ConvertFrom-ReadmeMarkdown`, `Add-ReadmeBlocks`; header **User Guide** button reads `README.md` next to the script and renders headings/bullets/tables/quotes/inline formatting with section jump, find, top and Notepad |
-| Config / secrets | Config + history + hash + profiles + offsite status stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false), `AutoLockMinutes` (default 0=off), `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt` and offsite settings (`OffsiteProvider` default Off, `OffsiteRetentionDays` default 30, `OffsiteKeepCopies` default 5, Folder/S3/Azure endpoint/target fields, S3 access/secret keys and Object Lock mode, Azure SAS URL); S3 secret key and Azure SAS query are never written to status/log/report output |
+| Config / secrets | Config + history + hash + profiles + offsite status stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false), `AutoLockMinutes` (default 0=off), `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt` and offsite settings (`OffsiteProvider` default Off, `OffsiteRetentionDays` default 30, `OffsiteKeepCopies` default 5, Folder/S3/Azure endpoint/target fields, S3 access/secret keys and Object Lock mode, Azure SAS URL); S3 secret key and Azure SAS query are never written to status/log/report output; advanced scheduling keys `GfsEnabled` (default false), `GfsDaily` 7, `GfsWeekly` 4, `GfsMonthly` 12, `GfsYearly` 3, `CatchUpMissedBackups` true, `RunOnACPowerOnly` false, `RequireNetwork` false, `BandwidthLimitKBps` 0 |
 
 ### Stored data locations (`%APPDATA%\SecureVaultTool\`)
 
-- `config.json` — Default profile settings (DPAPI-encrypted): `Vaults` array (per-vault name, id, path, mount letter, sources, excludes, protection layers, monitor and authentication settings), `SelectedVault`/`SelectedVaultId`, top-level selected-vault fields, and monitor/authentication fields (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`, `PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt`, `OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`)
+- `config.json` — Default profile settings (DPAPI-encrypted): `Vaults` array (per-vault name, id, path, mount letter, sources, excludes, protection layers, monitor and authentication settings), `SelectedVault`/`SelectedVaultId`, top-level selected-vault fields, and monitor/authentication fields (`MonitorEnabled`, `MonitorDefenderScan`, `MonitorProcessPolicy`, `MonitorAllowedProcesses`, `MonitorBurstThreshold`, `MonitorBurstWindowSeconds`, `PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt`, `OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`, advanced scheduling/retention `GfsEnabled`, `GfsDaily`, `GfsWeekly`, `GfsMonthly`, `GfsYearly`, `CatchUpMissedBackups`, `RunOnACPowerOnly`, `RequireNetwork`, `BandwidthLimitKBps`)
 - `config_<profile>.json` — settings for each named profile, same vault-list format (DPAPI-encrypted); legacy single-vault and older configs load with safe defaults
 - `vaultpwd.dat` / `vaultpwd_<profile>.dat` — optional DPAPI-protected saved vault password for the primary vault per profile
 - `vaultpwd_<profile>_<vaultId>.dat` — saved password for non-primary vaults (or `vaultpwd_<vaultId>.dat` for Default)
@@ -190,10 +209,11 @@ D:\Projects\SecureVaultForBackupfiles\
 - `offsite_status.json` / `offsite_status_<profile>.json` / `offsite_status_<profile>_<vaultId>.json` — per-vault offsite status (next/last copy number, last success/error, target/object name, retain-until, copy history; newline-delimited JSON written atomically; Azure SAS query strings stripped)
 - `audit_log.jsonl` / `audit_log_<profile>.jsonl` / `audit_log_<profile>_<vaultId>.jsonl` — per-vault append-only audit log (JSON Lines: `Seq`, `Timestamp`, `Event`, `Result`, `Profile`, `VaultId`, `VaultName`, `Actor`, `Machine`, `Details`, `PrevHash`, `Hash`); legacy one-vault configs use `audit_log.jsonl` and migrate both audit files to the profile-scoped primary names on first save
 - `audit_log*.head.json` — audit head anchor (`Count`, `LastSeq`, `LastHash`, `UpdatedAt`) used to detect tail truncation, tail deletion or a missing/corrupt anchor
+- `schedule_catchup.json` ? missed-backup catch-up dedupe state mapping each task name to the last expected run timestamp triggered (delete to reset)
 - `%LOCALAPPDATA%\SecureVaultTool\helper\` - privileged helper request/response JSON files (`req_<32hex>.json`, `resp_<32hex>.json`) with matching ids, removed after each request
 - `%LOCALAPPDATA%\SecureVaultTool\updates\` - verified installer downloads and temporary `.part` files (failed downloads are removed)
 - Installed application files: `%LOCALAPPDATA%\SecureVaultBackup` for a per-user install or `%ProgramFiles%\SecureVaultBackup` for `-AllUsers` (requires Administrator); `install-manifest.json` records installed version/files, and Start Menu/Desktop shortcuts launch with `-PrivilegeSeparation`
-- Scheduled tasks: `SecureVaultAutoBackup_<n>` — each task stores its profile in the description and passes `-AutoBackup -ProfileName "<profile>"` so it loads that profile's config and saved password
+- Scheduled tasks: `SecureVaultAutoBackup_<n>` — each task stores its profile in the description and passes `-AutoBackup -ProfileName "<profile>"` so it loads that profile's config and saved password. Schedules registered or updated with **Apply Conditions** also set `StartWhenAvailable` (catch-up), AC-only battery settings and `RunOnlyIfNetworkAvailable` according to the vault's ADV-10 conditions
 
 Vault-internal metadata (excluded from manifests, scans and restore trees):
 
@@ -227,6 +247,10 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   the PROTECTION HEALTH card sits first at the top of the scroll area (overall status,
   live vault/encryption line, timeline, flags, 13-layer ListView with exact failure
   reasons and Refresh), shifting all existing sections down by 310 px;
+  the Scheduled Auto-Backup panel is expanded to include ADV-10 GFS retention
+  checkbox/counts, catch-up, AC-only, require-network and bandwidth controls, an
+  Apply Conditions button and a schedule warnings label (missed backups/conflicts/
+  overlaps), shifting lower sections so progress/log/history stay non-overlapping;
   lower sections are shifted to keep progress/log/history non-overlapping; two-row
   action bar (including Verify Vault, Restore Drill and Repair Vault); activity
   log; 25-run backup history; status bar with brand and developer credit. The restore
@@ -250,8 +274,10 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
 - `README.md` has been rewritten to cover both the basic workflow and the advanced
   features (scheduling, WORM mode, canary files, continuous ransomware monitoring,
   webhook alerts, immutable offsite copies, tamper-evident audit log, protection health
-  dashboard, signed installer/update flow, least-privilege helper, 3-2-1 tracking,
-  pre/post scripts, profiles, integrity checks, exclude rules).
+  dashboard, advanced scheduling & retention (GFS retention, missed-backup catch-up,
+  AC/network conditions, bandwidth throttling, schedule warnings), signed
+  installer/update flow, least-privilege helper, 3-2-1 tracking, pre/post scripts,
+  profiles, integrity checks, exclude rules).
 - Exclude rules are source-relative: bare names/wildcards match any file or folder at
   any depth; rules containing `\` target a path under each source root. Adding or
   changing a rule cleans stale matching items from `Backup_Current` on the next backup.
@@ -534,12 +560,38 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   typing, invalid-size Continue keeps the dialog open, Cancel returns null). Live
   diskpart/BitLocker resize execution still needs an elevated Windows run, because
   this session is non-admin; the real vault was not touched.
+- Advanced Scheduling & Retention (ADV-10): `Get-VersionSnapshotRetention` parses snapshot
+  names `vYYYYMMDD_HHMMSS`, unions the newest `KeepCount` (1..20) with the latest
+  daily/weekly (Monday-start)/monthly/yearly buckets (negative counts clamped to 0, 0
+  disables a bucket), always keeps and reports unrecognized folder names, and is called
+  by `Start-VaultBackup` Step 5 with per-vault `GfsEnabled`/`GfsDaily`/`GfsWeekly`/
+  `GfsMonthly`/`GfsYearly` settings. `Get-BandwidthLimitFromConfig`/
+  `Get-BandwidthLimitFromUI` normalize `BandwidthLimitKBps` (0..1,048,576);
+  `Get-RobocopyIpgMilliseconds` derives Robocopy `/IPG` (64 KB packet approximation,
+  1..60,000 ms); `Copy-StreamWithThrottle`/`Copy-FileWithThrottle` throttle snapshots,
+  single-file copies, secondary/rotated-folder copies and S3/Azure uploads (preserving
+  timestamps and read-only source attributes; clearing read-only destinations before
+  overwrite). `Test-RuntimeBackupConditions` checks AC/battery and network availability;
+  AutoBackup enforces `RunOnACPowerOnly`/`RequireNetwork` even for manual/catch-up starts,
+  logging `Auto-backup skipped: ...`, recording a `WARN` audit event and exiting 0.
+  `Register-BackupTask`, `New-ScheduledTaskConditionSettings` and
+  `Update-BackupTaskConditions` map catch-up/AC/network options to Task Scheduler
+  settings, and the helper `ScheduleRegister` operation supports `UpdateExisting` plus
+  condition fields. `Get-MissedBackupReport` (15-minute grace, `NextRunTime`/`StartDate`
+  anchoring, `CreatedAt`/trigger `StartDate` suppression for new schedules) and
+  `Invoke-MissedBackupCatchUp`/`Invoke-StartupMissedBackupCatchUp` (GUI startup only,
+  current-profile/per-vault filtering and runtime conditions, `schedule_catchup.json`
+  dedupe state, PowerShell 7 date coercion handling) implement missed-run detection and
+  catch-up. `Get-ScheduleOverlapWarnings` reports same-vault same-time Conflicts and
+  within-30-minute Overlaps over a 14-day horizon; warnings appear in the schedule panel,
+  Add Schedule result and Protection Health Schedule layer/flag. ADV-10 harness: 66/66
+  checks in PowerShell 5.1 and pwsh plus parse/BOM/CRLF checks.
 - README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
   `SecureVault_Documentation.docx` describe the current lock/create, resize, restore,
   integrity, continuous-monitoring, multiple-vault, stronger-authentication,
   immutable-offsite-copy, tamper-evident-audit-log, protection-health-dashboard,
-  signed-installer/update-releasenotes, least-privilege-helper and built-in user-guide
-  behavior.
+  advanced-scheduling-retention, signed-installer/update-releasenotes,
+  least-privilege-helper and built-in user-guide behavior.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and

@@ -58,6 +58,25 @@ function Get-HelperProp {
     return $Default
 }
 
+function New-HelperScheduledTaskSettings {
+    param(
+        [bool]$CatchUp = $true,
+        [bool]$ACOnly = $false,
+        [bool]$RequireNetwork = $false
+    )
+    $params = @{
+        ExecutionTimeLimit = (New-TimeSpan -Hours 2)
+        MultipleInstances  = 'IgnoreNew'
+    }
+    if ($CatchUp) { $params['StartWhenAvailable'] = $true }
+    if (-not $ACOnly) {
+        $params['AllowStartIfOnBatteries'] = $true
+        $params['DontStopIfGoingOnBatteries'] = $true
+    }
+    if ($RequireNetwork) { $params['RunOnlyIfNetworkAvailable'] = $true }
+    return New-ScheduledTaskSettingsSet @params
+}
+
 function Test-HelperIsAdministrator {
     try {
         $id = [System.Security.Principal.WindowsIdentity]::GetCurrent()
@@ -881,8 +900,24 @@ function Invoke-HelperOperation {
             $intervalDays = [int](Get-HelperProp $Arguments "IntervalDays" 1)
             $runTime = [string](Get-HelperProp $Arguments "RunTime" "20:00")
             $description = [string](Get-HelperProp $Arguments "Description" "")
+            $updateExisting = [bool](Get-HelperProp $Arguments "UpdateExisting" $false)
+            $catchUp = [bool](Get-HelperProp $Arguments "CatchUp" $true)
+            $acOnly = [bool](Get-HelperProp $Arguments "ACOnly" $false)
+            $requireNetwork = [bool](Get-HelperProp $Arguments "RequireNetwork" $false)
             if ($taskName -notmatch "^[A-Za-z0-9_]+_\d+$") {
                 return [PSCustomObject]@{ Success = $false; Data = $null; Error = "Invalid scheduled task name." }
+            }
+            if ($updateExisting) {
+                try {
+                    $settings = New-HelperScheduledTaskSettings -CatchUp $catchUp -ACOnly $acOnly -RequireNetwork $requireNetwork
+                    Set-ScheduledTask -TaskName $taskName -Settings $settings -ErrorAction Stop | Out-Null
+                    return [PSCustomObject]@{ Success = $true; Data = [PSCustomObject]@{
+                        TaskName = $taskName
+                        Message = "Schedule '$taskName' conditions updated."
+                    }; Error = "" }
+                } catch {
+                    return [PSCustomObject]@{ Success = $false; Data = $null; Error = "Update schedule failed: $_" }
+                }
             }
             if (-not (Test-HelperPath -Path $scriptPath -RequiredExtension ".ps1")) {
                 return [PSCustomObject]@{ Success = $false; Data = $null; Error = "Invalid script path for scheduled task." }
@@ -915,7 +950,7 @@ function Invoke-HelperOperation {
                 }
                 $action = New-ScheduledTaskAction -Execute "powershell.exe" -Argument $argText
                 $trigger = New-ScheduledTaskTrigger -Daily -DaysInterval $intervalDays -At $runTime
-                $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Hours 2) -MultipleInstances IgnoreNew
+                $settings = New-HelperScheduledTaskSettings -CatchUp $catchUp -ACOnly $acOnly -RequireNetwork $requireNetwork
                 $principal = New-ScheduledTaskPrincipal -UserId ([System.Security.Principal.WindowsIdentity]::GetCurrent().Name) -LogonType Interactive -RunLevel Highest
                 Register-ScheduledTask -TaskName $taskName -Action $action -Trigger $trigger -Settings $settings -Description $description -Principal $principal -Force | Out-Null
                 return [PSCustomObject]@{ Success = $true; Data = [PSCustomObject]@{
