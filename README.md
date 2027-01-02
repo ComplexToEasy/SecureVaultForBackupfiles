@@ -97,7 +97,7 @@ checks the backup sources: it verifies the hidden canary files (for sources cove
 a previous backup) and compares current source sizes/timestamps against the baseline
 saved after the last successful backup. New files and newly added source folders are
 treated as normal additions and do not count toward the change alert; only modifications
-or deletions of previously backed-up files count. If a canary is missing/tampered or at
+or deletions of previously backed-up files count; moved/renamed files that keep the same size and timestamp are paired and counted as moved instead of changed. If a canary is missing/tampered or at
 least 40% of previously backed-up files (minimum 5 files) were modified or deleted, you
 get an alert and can abort while the vault is still closed. If the checks pass, the vault is mounted (unlocked if needed),
 every source is copied in with Robocopy into a timestamped folder (e.g.
@@ -141,7 +141,9 @@ vault), the lock stops with an error and the vault remains mounted.
 | **Verify Recovery Key** | Checks that the open vault has a readable `RecoveryPassword` protector with a valid 48-digit recovery key; offers to add one if missing (Protection Layers) |
 | **Smartcard / YubiKey...** | Opens the certificate protector dialog to add or remove a BitLocker `PublicKey` (PIV smartcard / YubiKey) protector while the vault is open |
 | **Windows Hello / TPM** | Optional unlock gate (checkbox + **Check Windows Hello**) using Windows Hello verification and the saved DPAPI password where supported |
-| **HTML Report** | Generates a backup report with history and per-vault status for the current profile |
+| **HTML/PDF Report** | Opens the report dialog: choose **HTML**, **PDF** or **HTML + PDF**, include or omit the backup trend summary, then pick a destination folder. The report covers history, trend summary, protection layers, audit log, protection health and per-vault status |
+| **Notification Templates...** | Edits the email subject/body and Slack/Teams/Discord message templates (tokens `{Severity}` `{Title}` `{Message}` `{Timestamp}` `{Profile}` `{Vault}` etc.); **Restore Defaults** resets them |
+| **Send Test Email** | Sends a test email using the SMTP server, port, SSL, from/to and credential fields in the Notifications & Reporting panel |
 | **Copy Locked Vault Now** | Offsite panel: immediately copies the locked vault to the configured rotated USB/folder, S3-compatible Object Lock bucket or Azure immutable container |
 | **User Guide** | Opens the built-in README reader from the top-right header: formatted view of this guide with Jump to section, Find / Find Next (Enter/F3), Top and Open in Notepad |
 | **Secure Delete** | Securely removes files |
@@ -275,16 +277,17 @@ Additional options:
 
 - **WORM mode** — deny-delete on backup folders, so past backups cannot be deleted even by ransomware with admin rights. Re-applied automatically before lock and suspended only while the vault is open for backup/restore.
 - **Canary files** — hidden `_canary_securevault.txt` sentinel files planted in each source folder after a successful backup and verified **before the vault is opened**; a missing or tampered canary alerts you to possible ransomware.
-- **Pre-open source change check** — after each successful backup SecureVault saves a size/timestamp baseline of the source files (`source_baseline.json`, per profile, with `_<vaultId>` appended for non-primary vaults). Before mounting the vault it compares the current files; if 40% or more of previously backed-up files were modified or deleted (and at least 5 files), it warns you while the vault is still closed. New files and newly added source folders are additions and do not trigger the alert. Excluded files and sources removed from the configuration are ignored, and the baseline is refreshed after the next successful backup.
+- **Pre-open source change check** — after each successful backup SecureVault saves a size/timestamp baseline of the source files (`source_baseline.json`, per profile, with `_<vaultId>` appended for non-primary vaults). Before mounting the vault it compares the current files; if 40% or more of previously backed-up files were modified or deleted (and at least 5 files), it warns you while the vault is still closed (Click YES to ABORT the backup now (recommended), Click NO to continue anyway (RISKY)). New files and newly added source folders are additions and do not trigger the alert; moved/renamed files that keep the same size and `LastWriteTimeUtc` are paired and counted as moves, not changes. Excluded files and sources removed from the configuration are ignored, and the baseline is refreshed after the next successful backup.
 - **Continuous ransomware monitoring** — live canary watch, mass file change/rename/delete burst detection, optional allowed-process policy and optional Defender quick scan while SecureVault is running (see **Continuous Ransomware Monitoring (ADV-03)** below).
-- **VHD integrity hash** — a baseline hash of the locked `.vhd`; if it doesn't match before opening, SecureVault warns you before proceeding.
-- **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of previously backed-up files were modified or deleted. Newly added files (including newly added source folders) are counted as additions and do not trigger a warning.
+- **VHD integrity hash** — a baseline hash of the locked `.vhd`; if it doesn't match before opening, SecureVault warns you before proceeding (Click YES to CONTINUE anyway (RISKY) / Click NO to ABORT and keep the vault closed).
+- **Backup anomaly check** — after copying, compares the vault manifest with the previous run and flags if more than 40% of previously backed-up files were modified or deleted. Newly added files (including newly added source folders) are counted as additions and do not trigger a warning; missing previous-manifest hashes that reappear under a new path with the same SHA-256 hash are paired as moves, not changes.
 - **Network isolation warning** — alerts you if a network connection is active when opening the vault.
 - **3-2-1 status panel** — tracks whether you have 3 copies, on 2 media, with 1 off-site/secondary.
 - **Tamper-evident audit log (ADV-07)** - append-only JSONL log with a SHA-256 hash chain and head anchor recording create, open, backup, lock, restore, alert and verify events (see **Tamper-Evident Audit Log (ADV-07)** below).
 - **Protection health dashboard (ADV-08)** - live vault/encryption state, last backup/verification/restore drill, per-layer status with exact failure reasons, stale-backup/missing-recovery-key/failed-schedule flags, and tray tooltip/menu quick actions (see **Protection Health Dashboard (ADV-08)** below).
 
 - **Advanced scheduling & retention (ADV-10)** - GFS snapshot retention (keep last N plus daily/weekly/monthly/yearly), missed-backup detection and catch-up after boot, AC-power/network task conditions, bandwidth throttling for mirror/secondary/offsite copies, and schedule conflict/overlap/missed-run warnings in the UI and health layer (see **Scheduled Auto-Backup** below).
+- **Notifications & reporting (ADV-11)** - configurable email/Slack/Teams/Discord templates, minimum alert severity and quiet hours (Critical bypasses quiet hours), SMTP email alerts, dead-man's-switch when no successful backup arrives within N days, backup trend summaries, and HTML/PDF report export (see **Notifications & Reporting (ADV-11)** below).
 
 ---
 
@@ -583,14 +586,17 @@ While SecureVault is open, a built-in monitor watches every configured source fo
 and rechecks the hidden canary files continuously (default every 2 seconds, and
 immediately when a canary change event is seen). A background `FileSystemWatcher`
 feeds a thread-safe event buffer; the monitor raises a **Burst** alert when at least
-**20 distinct** non-excluded files change/create/delete/rename within **10 seconds**.
-Global and per-source exclude rules are honored, repeated events for the same file
-count once, and excluded temporary/log files do not trigger false alarms.
+**20 distinct** non-excluded files change, are deleted or are renamed within **10 seconds**.
+`Created` events (new files, copied files and newly added folders) are recorded in the
+event breakdown but deliberately do not count toward the burst threshold, so adding a
+new folder or copying files into a source is not treated as ransomware. Global and
+per-source exclude rules are honored, repeated events for the same file count once, and
+excluded temporary/log files do not trigger false alarms.
 
 Enable or tune it in the **Protection Layers** panel:
 
 - **Enable continuous monitoring** (on by default) — live canary watch + mass file
-  change/rename/delete burst detection. The status line shows the number of watched
+  change/delete/rename burst detection (`Created` events are not counted). The status line shows the number of watched
   sources and which optional policies are active.
 - **Trigger Windows Defender quick scan on detection** (off by default) — starts
   `Start-MpScan -ScanType QuickScan` in a hidden background PowerShell process when
@@ -607,8 +613,8 @@ On any alert (canary tampered/missing, burst, watcher error/buffer overflow, or
 process-policy violation) SecureVault:
 
 - logs a red **RANSOMWARE MONITOR ALERT** line and updates the status bar;
-- records an `ALERT` entry in Backup History (with alert kind and details) and in the HTML report;
-- writes to the Windows Application Event Log and sends the configured webhook alert;
+- records an `ALERT` entry in Backup History (with alert kind and details) and in the HTML/PDF report;
+- writes to the Windows Application Event Log and sends the configured webhook/email alert through the severity and quiet-hours dispatcher;
 - shows a tray balloon and, in interactive GUI mode, a warning dialog;
 - optionally starts a Windows Defender quick scan.
 
@@ -644,15 +650,105 @@ The **Scheduled Auto-Backup** section registers a Windows Task Scheduler task
 - When continuous monitoring is enabled, scheduled runs also start the ransomware monitor with the selected vault's saved settings. If it alerts during the run, the backup pauses at the next checkpoint, the vault is locked, and auto-backup exits with code **5** (see **Continuous Ransomware Monitoring (ADV-03)** above). Only the selected vault's history, hash, saved password and baseline are updated.
 - **Run Now** executes a schedule immediately; **Refresh** reloads the list.
 - **Keep last N backup copies** — older copies inside the vault are pruned automatically (1-20; default 5). With **ADV-10 GFS retention** enabled, pruning keeps the union of the newest N snapshots and the latest snapshot in each configured GFS bucket.
-- **Verify after backup (SHA-256)** — optional (default off). When enabled, each scheduled run performs a full vault verification after the backup: every file in `Backup_Current` is compared with the SHA-256 manifest and the manifest hash chain is checked. The result is recorded in history/report (`VERIFY` or `VERIFY-FAIL`). On failure SecureVault raises Event Log and webhook alerts, skips overwriting the secondary copy so the last good copy stays available for repair, locks the vault, and exits with code **6**.
+- **Verify after backup (SHA-256)** — optional (default off). When enabled, each scheduled run performs a full vault verification after the backup: every file in `Backup_Current` is compared with the SHA-256 manifest and the manifest hash chain is checked. The result is recorded in history/report (`VERIFY` or `VERIFY-FAIL`). On failure SecureVault raises Event Log and webhook/email alerts (through the severity/quiet-hours dispatcher), skips overwriting the secondary copy so the last good copy stays available for repair, locks the vault, and exits with code **6**.
 - Add your backup sources before creating a schedule.
-- **Alert webhook URL** — optional Slack/Teams/Discord webhook that receives notifications.
+- **Alert webhook URL** — optional Slack/Teams/Discord/generic webhook that receives notifications through the severity and quiet-hours dispatcher (channel type auto-detected from the URL; see **Notifications & Reporting (ADV-11)** below).
 - Logs from scheduled runs are written to `AutoBackup_*.log` in the log folder.
 - **Grandfather-Father-Son (GFS) retention (ADV-10)** - off by default. Enable **Grandfather-Father-Son (GFS) snapshot retention** and set **Daily** (default 7, 0-365), **Weekly** (default 4, 0-104), **Monthly** (default 12, 0-120) and **Yearly** (default 3, 0-50). Retention keeps the union of the newest **Keep last N** snapshots and the latest snapshot in each configured daily, weekly (Monday-start), monthly and yearly bucket. Snapshot folders use the `vYYYYMMDD_HHMMSS` name; a bucket count of `0` disables that bucket, keep-last N is always preserved, and unrecognized snapshot folder names are always kept and reported in the retention summary. Settings are per vault (`GfsEnabled`, `GfsDaily`, `GfsWeekly`, `GfsMonthly`, `GfsYearly`).
 - **Missed-backup detection and catch-up after boot (ADV-10)** - enabled by default (`CatchUpMissedBackups`). New tasks are registered with Task Scheduler `StartWhenAvailable`, and GUI startup runs a missed-backup check that compares enabled schedules with the expected run time (anchored from `NextRunTime`, trigger `StartDate` or clock time, with a 15-minute grace period and Task Scheduler missed-run counts). A schedule created recently is not flagged for runs that predate its creation/trigger start. Catch-up triggers only schedules for the current profile whose vault has catch-up enabled and whose runtime AC/network conditions are met; the last triggered run per task is remembered in `schedule_catchup.json` so the same missed run is not triggered twice (delete that file to reset dedupe state). AutoBackup/SilentMode does not run the GUI startup catch-up.
 - **AC-power and network condition options (ADV-10)** - choose **Run only on AC power (skip on battery)** (`RunOnACPowerOnly`) and/or **Run only when a network connection is available** (`RequireNetwork`). Adding a schedule applies them to the new task; **Apply Conditions** updates all existing SecureVault schedules. AC-only tasks do not allow starting on batteries (`AllowStartIfOnBatteries`/`DontStopIfGoingOnBatteries` left at default); network tasks use Task Scheduler `RunOnlyIfNetworkAvailable`. AutoBackup also rechecks these conditions at runtime for any scheduled/manual/catch-up launch, logs `Auto-backup skipped: ...`, records a `WARN` audit event and exits 0 when the condition is not met.
 - **Bandwidth throttling (ADV-10)** - enable **Limit transfer bandwidth to** and set KB/s (0 = unlimited, up to 1,048,576) to persist `BandwidthLimitKBps`. Throttling applies to the vault mirror and snapshots/single-file copies (Robocopy `/IPG:<ms>` derived from 64 KB packets; throttled stream/file copies preserve timestamps and read-only source attributes), secondary copies, rotated-folder offsite copies and S3/Azure HTTP uploads.
 - **Schedule conflict/overlap and missed-run warnings (ADV-10)** - the schedule panel shows missed-backup warnings and conflict/overlap warnings for enabled schedules across the next 14 days with a 30-minute overlap window: the same vault at the same time is a **Conflict**; schedules on the same vault within the window, or other tasks within the window, are **Overlap**. Warnings also appear after adding a schedule and in the Protection Health Schedule layer/flag. The advanced options are saved per vault with defaults GFS off, catch-up on, AC-only off, network off and bandwidth 0.
+
+---
+
+## Notifications & Reporting (ADV-11)
+
+The **Notifications & Reporting (ADV-11)** panel collects alert templates, delivery
+settings, the minimum alert severity, quiet hours, the dead-man's-switch, and report
+export defaults. All settings are stored per profile/vault in the DPAPI-encrypted
+profile config; older configs load with the defaults below.
+
+### Panel controls and defaults
+
+| Control / field | Config key | Default | Behavior |
+|---|---|---|---|
+| Minimum alert severity | `AlertMinSeverity` | `Info` | `Info`, `Warning` or `Critical`. Alerts below the minimum are suppressed (logged) before any webhook or email is attempted |
+| Quiet hours + From / To | `QuietHoursEnabled`, `QuietHoursStart`, `QuietHoursEnd` | off, `22:00`-`07:00` | Suppresses non-Critical webhook/email deliveries in the window (overnight ranges such as 22:00-07:00 are supported; equal start/end disables the window). **Critical alerts bypass quiet hours** |
+| Email alerts, SMTP, Port, From, To, SMTP password, SMTP user, Use SSL/TLS | `EmailEnabled`, `EmailSmtpServer`, `EmailSmtpPort`, `EmailFrom`, `EmailTo`, `EmailPassword`, `EmailUsername`, `EmailUseSsl` | off, port `587`, SSL on | Sends alerts through `System.Net.Mail.SmtpClient`; `EmailTo` accepts multiple recipients separated by commas or semicolons; the SMTP password is stored only in the DPAPI-encrypted config |
+| Dead-man's-switch + days | `DeadManSwitchEnabled`, `DeadManSwitchDays` | off, `3` (1-365) | Raises a **Critical** alert when no successful backup has been recorded within the threshold |
+| Notification Templates... | `EmailSubjectTemplate`, `EmailBodyTemplate`, `SlackTemplate`, `TeamsTemplate`, `DiscordTemplate` | built-in templates | Opens the Templates dialog; **Restore Defaults** resets the templates |
+| Send Test Email | - | - | Sends a test message using the current SMTP fields (requires Email alerts or the SMTP fields filled in) |
+| Include trend summary in reports / Report format | `ReportIncludeTrendSummary`, `ReportFormat` | on, `HTML` | Defaults for report export (`HTML`, `PDF` or `HTML + PDF` / `Both`) |
+
+Alert delivery from backup completion, failures, ransomware-monitor alerts, scheduled
+runs and the dead-man's-switch goes through the central `Send-SecureVaultAlert`
+dispatcher: it applies the minimum severity and quiet-hours policy (Critical bypasses
+quiet hours), then sends to the configured webhook and/or email channel.
+
+### Templates and tokens
+
+Templates are plain text and support these tokens, replaced before sending:
+
+`{Severity}` `{Title}` `{Message}` `{Timestamp}` (`yyyy-MM-dd HH:mm:ss`)
+`{Date}` (`yyyy-MM-dd`) `{Time}` (`HH:mm:ss`) `{Profile}` `{Vault}` and `{Tool}`.
+
+Default templates:
+
+- Email subject: `[SecureVault] {Severity}: {Title}`
+- Email body: severity, event, profile, vault, time, message and signature block
+- Slack: `*{Severity}* {Title}` + newline + `{Message}`
+- Teams: `**{Severity}** {Title}` + blank line + `{Message}`
+- Discord: `**{Severity}** {Title}` + newline + `{Message}`
+
+### Webhook channels
+
+The webhook URL is configured in **Scheduled Auto-Backup** (`WebhookUrl`) and the channel
+is detected from the URL: `hooks.slack.com` -> **Slack**, `discord.com` /
+`discordapp.com` -> **Discord**, Teams/Outlook/Office/Logic Apps webhook hosts ->
+**Teams**, anything else -> **Generic**. The JSON payload is channel-specific:
+
+- Slack: `{ "text": "<rendered Slack template>" }`
+- Discord: `{ "content": "<rendered Discord template>", "username": "SecureVault" }`
+- Teams: a `MessageCard` with `summary`, `title`, `text` and a severity `themeColor`
+  (green generic, amber Warning, red Critical)
+- Generic: `{ "text": "...", "content": "...", "title": "...", "severity": "..." }`
+
+### Dead-man's-switch
+
+When enabled, SecureVault checks the backup history for the latest successful (`OK`)
+backup at GUI startup, on a 15-minute timer while the GUI runs, and after every
+scheduled auto-backup success or failure. If no successful backup exists or the latest
+success is at least `DeadManSwitchDays` old, it raises a **Critical** alert (log, Event
+Log, audit `Alert`, `ALERT` history row, tray balloon, webhook/email through the
+dispatcher, which bypasses quiet hours). The alert is deduplicated per vault in
+`deadman_alert*.json` (next to the vault's history file) using the last-successful
+backup timestamp as the alert key; when a newer successful backup arrives the state
+file is removed and the switch re-arms.
+
+### Backup trend summary and reports
+
+`Get-BackupTrendSummary` aggregates the last 25 history records: total runs, successful
+backups, warnings/errors, average and latest duration, average and latest changed-file
+count, average and latest backup size in MB (when size data is recorded) and the
+history date window.
+
+The **HTML/PDF Report** action (or `New-BackupReport -Format HTML|PDF|Both -IncludeTrend
+$true|$false`) writes to a destination folder:
+
+- **HTML** - styled report with the optional **Backup Trend Summary (ADV-11)** table,
+  last 25 runs with Details, latest verification/drill/monitor summaries, protection
+  layers, offsite status, audit log verification/counts/paths, protection health
+  summary and 13-layer table, and per-vault status.
+- **PDF** - a minimal dependency-free multi-page PDF (`New-SimplePdf`; Helvetica text,
+  ASCII-safe rendering of non-ASCII characters) containing the generated time, vault
+  and profile summary, trend summary, last 25 runs and protection/health sections.
+- **Both / HTML + PDF** - writes both files with the same timestamped base name.
+
+The report dialog opens when you click **HTML/PDF Report**: choose the format, tick or
+clear **Include backup trend summary**, pick a folder and export. HTML output (HTML or
+HTML + PDF) also opens in the default browser after export; PDF files are written to
+the selected folder only. The dialog shows the exported file paths when finished.
 
 ---
 
@@ -719,7 +815,7 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 
 | File | Contents |
 |---|---|
-| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings, monitor settings, per-vault authentication/recovery-key tracking (`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt`) and offsite copy settings (`OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`) and advanced scheduling/retention settings (`GfsEnabled`, `GfsDaily`, `GfsWeekly`, `GfsMonthly`, `GfsYearly`, `CatchUpMissedBackups`, `RunOnACPowerOnly`, `RequireNetwork`, `BandwidthLimitKBps`) |
+| `config.json` | Default profile settings (DPAPI-encrypted), including `Vaults`, `SelectedVault`, `SelectedVaultId`, selected-vault settings, monitor settings, per-vault authentication/recovery-key tracking (`PasswordChangedAt`, `PasswordRotationDays`, `UseWindowsHelloUnlock`, `AutoLockMinutes`, `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt`) and offsite copy settings (`OffsiteProvider`, `OffsiteLocalPath`, `OffsiteRetentionDays`, `OffsiteKeepCopies`, `OffsiteS3Endpoint`, `OffsiteS3Region`, `OffsiteS3Bucket`, `OffsiteS3Prefix`, `OffsiteS3AccessKey`, `OffsiteS3SecretKey`, `OffsiteS3ObjectLockMode`, `OffsiteAzureContainerUrl`, `OffsiteAzurePrefix`), advanced scheduling/retention settings (`GfsEnabled`, `GfsDaily`, `GfsWeekly`, `GfsMonthly`, `GfsYearly`, `CatchUpMissedBackups`, `RunOnACPowerOnly`, `RequireNetwork`, `BandwidthLimitKBps`) and notification/reporting settings (`AlertMinSeverity`, `QuietHoursEnabled`, `QuietHoursStart`, `QuietHoursEnd`, `EmailEnabled`, `EmailSmtpServer`, `EmailSmtpPort`, `EmailUseSsl`, `EmailFrom`, `EmailTo`, `EmailUsername`, `EmailPassword`, `EmailSubjectTemplate`, `EmailBodyTemplate`, `SlackTemplate`, `TeamsTemplate`, `DiscordTemplate`, `DeadManSwitchEnabled`, `DeadManSwitchDays`, `ReportFormat`, `ReportIncludeTrendSummary`, `WebhookUrl`) |
 | `config_<profile>.json` | Per-profile settings for named profiles, same format (DPAPI-encrypted) |
 | `vaultpwd.dat` / `vaultpwd_<profile>.dat` | Optional saved password for the primary vault of the Default/named profile (Windows DPAPI) |
 | `vaultpwd_<profile>_<vaultId>.dat` | Optional saved password for a non-primary vault (Windows DPAPI) |
@@ -736,6 +832,7 @@ Everything lives in `%APPDATA%\SecureVaultTool\`:
 | `audit_log_<profile>_<vaultId>.jsonl` | Audit log for non-primary vaults (or `audit_log_<vaultId>.jsonl` for Default) |
 | `audit_log*.head.json` | Audit head anchor (latest count/sequence/hash/timestamp) that detects tail truncation or deletion |
 | `schedule_catchup.json` | Missed-backup catch-up dedupe state: task name mapped to the last expected run timestamp triggered (delete to reset) |
+| `deadman_alert*.json` | Per-vault dead-man's-switch dedupe state (`LastAlertAt`, `LastAlertFor`); created when a dead-man's-switch alert is raised and removed when backups are healthy again |
 
 Inside the vault, SecureVault stores `_backup_sources.json` (original source path metadata), `_backup_manifest_sha256.json` (SHA-256 of every backed-up file), per-snapshot `_manifest_before.json` / `_manifest_after.json`, and `Backup_Integrity\manifest_chain.json` (hash-chained manifest history). These metadata files are excluded from manifests, integrity scans and restore trees.
 
@@ -757,6 +854,35 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 7. Configure **Immutable Offsite Copies (ADV-06)** so every lock also writes a retained, locked offsite copy.
 8. Periodically click **Verify Audit Log** and **Export Audit Log**, and keep an exported copy off the machine so audit tampering/deletion can be compared independently.
 9. Check the **PROTECTION HEALTH** panel (or tray **Layer details**) regularly and resolve any `AT RISK`/`ATTENTION` flag, especially stale backups and missing recovery keys.
+10. Enable the **dead-man's-switch** and configure webhook/email alerts so you are notified if backups stop arriving; use quiet hours for non-Critical alerts and leave Critical alerts unmuted.
+11. Export an **HTML/PDF Report** with the trend summary periodically as an offline record of backup health, sizes, durations and warning counts.
+
+---
+
+## Automated Tests, CI & Release Checks (ADV-12)
+
+The repository includes a repeatable cross-version Pester suite, a release smoke test and a GitHub Actions CI workflow. The tests load the functions from `SecureVaultBackup.ps1` and `SecureVault.Helper.ps1` through the PowerShell AST into an isolated module, stub disk/BitLocker/VSS/CFA/WORM/Task Scheduler operations, redirect `%APPDATA%`/`%LOCALAPPDATA%` to a temporary sandbox and never mount or modify a real vault.
+
+- `Tests\TestHarness.ps1` - shared AST loader, `Assert-*` helpers (Pester 3.4 and 5.x compatible), function/cmdlet stubs, temp directories and isolated app-data sandbox.
+- `Tests\VaultLifecycle.Tests.ps1` - `New-VaultVHD` validation/creation/label/cleanup, `Mount-VaultVHD`, `Dismount-VaultVHD` and `Lock-VaultVHD` failure and warning paths.
+- `Tests\ProtectionRestore.Tests.ps1` - CFA allowlist, read-only retry/helper paths, WORM deny-delete ACLs, restore path/traversal safety, manifest comparison, restore drill and vault repair candidates.
+- `Tests\ConfigProfile.Tests.ps1` - profile storage scoping/migration, vault list normalization, DPAPI config save/load and legacy plain JSON migration.
+- `Tests\Schedule.Tests.ps1` - runtime AC/network conditions, quiet-time validation, schedule conflict/overlap warnings, missed-run detection and catch-up dedupe/WhatIf, task registration/update/removal/status.
+- `Tests\HelperProtocol.Tests.ps1` - fixed 18-operation helper allowlist/version, strict path/drive/diskpart validation, atomic JSON responses and request validation.
+- `Tests\Run-Tests.ps1` - runs the suite with Pester 3.4+ on Windows PowerShell 5.1 or Pester 5.x on PowerShell 7 and exits non-zero on failures or zero tests.
+- `Tests\Invoke-SmokeTest.ps1` - release smoke test: required files/version/allowlist checks, parse checks, BOM/CRLF conventions, documentation package structure/content, Pester suite and a temporary unsigned installer build with SHA-256 sidecar verification.
+- `.github/workflows/ci.yml` - CI: parse/encoding checks and Pester tests on PowerShell 5.1 and PowerShell 7, Word documentation generation, smoke checks and artifact upload.
+- `RELEASE_CHECKLIST.md` - source, CI, signing, install/uninstall, disposable-vault and external-service (SMTP/webhook/S3/Azure/hardware) release checklist.
+
+Run the automated checks from the repository root:
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Tests\Run-Tests.ps1
+pwsh -NoProfile -ExecutionPolicy Bypass -File Tests\Run-Tests.ps1
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File Tests\Invoke-SmokeTest.ps1
+```
+
+The tests and smoke test are non-destructive: they do not open a real vault, change Defender/CFA/WORM/read-only state, prompt for UAC or touch recovery-key files. Live signed-installer/update, SMTP, webhook, S3/Azure and hardware-dependent checks remain manual steps in `RELEASE_CHECKLIST.md`.
 
 ---
 
@@ -786,7 +912,7 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | Backup copied 0 files / new folders missing in least-privilege mode | Fixed: Robocopy mirroring uses `/COPY:DAT` instead of `/COPYALL`, which needed the Manage Auditing privilege and failed with exit 16 in a non-elevated GUI. If a Robocopy exit code >=8 warning still appears, check source permissions and free space |
 | "Canary Alert" before backup | A canary file in a source is missing or altered. Check the source for ransomware before continuing; aborting keeps the vault closed |
 | "Ransomware Monitor Alert" | The continuous monitor found a tampered/missing canary, a mass file activity burst, a watcher overflow/error, or an unauthorized process using the open vault. Review the sources immediately; an active backup stops at the next checkpoint. Lock the vault when safe and investigate before continuing |
-| Scheduled backup exited with code 5 | The ransomware monitor paused the scheduled run and the vault was locked. Check the `AutoBackup_*.log`, the `ALERT` history entry, Event Log and webhook for the detected kind (Canary, Burst, ProcessPolicy or MonitorError) |
+| Scheduled backup exited with code 5 | The ransomware monitor paused the scheduled run and the vault was locked. Check the `AutoBackup_*.log`, the `ALERT` history entry, Event Log and webhook/email alerts for the detected kind (Canary, Burst, ProcessPolicy or MonitorError) |
 | Scheduled backup aborted with missing vault | The task was pinned to a vault that no longer exists in the profile (or the profile has no primary vault for a legacy task). Recreate the schedule from the desired vault; check the `AutoBackup_*.log` and the **Vault** column in the schedule list (removed vaults show **Unknown vault**) |
 | Cannot switch, add, rename or remove a vault | Lock the vault first and wait for any backup or lock operation to finish. Vault changes are blocked while a vault is open |
 | Scheduled backup didn't run | Check the `AutoBackup_*.log` files and the `SecureVaultAutoBackup` entry in Task Scheduler |
@@ -798,8 +924,13 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 | Verify Vault reports FAILED | A file in `Backup_Current` is missing/modified/extra, or the manifest chain is broken. Review the listed files; if the `.vhd` itself is damaged, lock the vault and use **Repair Vault** from the secondary copy or a VSS snapshot |
 | Restore says "no stored original path" | The restore point has no `_backup_sources.json` metadata (older backup) or the path is unsafe/unmapped. Restore to a folder instead |
 | "Restore Conflict" prompt | Choose Yes to overwrite, No to skip, Cancel to abort — or preselect a policy in *If file exists* (Overwrite all / Skip existing / Keep both) |
-| Scheduled verify failed (exit 6) | Check the `AutoBackup_*.log`, Event Log and webhook alert. The vault is still locked and the existing secondary copy was intentionally left unchanged for repair |
+| Scheduled verify failed (exit 6) | Check the `AutoBackup_*.log`, Event Log and webhook/email alerts. The vault is still locked and the existing secondary copy was intentionally left unchanged for repair |
 | Backup is too large (e.g. project folders) | Add `node_modules`, `.bin`, `dist`, etc. to **Exclude rules** (global) or to a selected source's own rules; the next backup removes them from `Backup_Current` and size suggestions account for them |
+| Adding a new folder or copying files triggers a ransomware burst alert | Fixed: `Test-MonitorBurstAnomaly` ignores `Created` events, so new files/folders do not count toward the 20-file/10-second burst (Changed/Deleted/Renamed still do). Moved/renamed files that keep the same size+timestamp or SHA-256 hash are paired as moves by the source/manifest anomaly checks. If an alert still appears, review the listed changed/deleted patterns in the log |
+| Dead-man's-switch alert does not repeat every check | Expected: the alert is deduplicated per vault in `deadman_alert*.json` using the last successful backup timestamp (`LastAlertFor`). When a new successful backup is recorded the state file is removed and the switch re-arms; delete the file to force a re-check |
+| Quiet hours suppress an alert | Quiet hours suppress `Info` and `Warning` webhook/email deliveries between the configured From/To times. `Critical` alerts (and dead-man's-switch) bypass quiet hours. Check `AlertMinSeverity` and the From/To fields; equal times disable the window |
+| Webhook/email alerts are not delivered | Make sure a webhook URL or Email alerts + SMTP server/From/To are configured, the minimum severity allows the alert, and the log does not report `Alert suppressed`; webhook delivery uses a 15-second timeout and email uses the configured port/SSL/credentials. Test with **Send Test Email** and check the activity log |
+| Report dialog / PDF export | **HTML/PDF Report** opens the export dialog (format, include trend, destination folder). PDF export uses the built-in dependency-free writer; non-ASCII characters are rendered as `?`. Ensure the destination folder is writable |
 | Windows Hello checkbox turns itself off / says unavailable | Run **Check Windows Hello** — this PC/user needs a PIN, fingerprint or face device configured. The password prompt always remains available, and Windows Hello unlock also needs a saved DPAPI password for the vault |
 | Smartcard / YubiKey protector cannot be added | Open and unlock the vault first, run SecureVault as Administrator, and make sure a current user certificate with a private key is present in `CurrentUser\My`. Remove only `PublicKey` protectors; the last password protector is never removed |
 | "Password rotation due" reminder | Change the vault password from **Protection Layers → Change Password** to reset the age, or set **Rotate password every** to `0` to turn reminders off |
@@ -845,8 +976,11 @@ the vault in the **Vault** column (see **Scheduled Auto-Backup** above).
 - `SecureVault.Helper.ps1` - narrow allowlisted privileged helper (ADV-09)
 - `Build-Installer.ps1` / `Install-SecureVault.ps1` / `Uninstall_SecureVault.ps1` / `InstallerStub.cs` - installer build, install and uninstall (ADV-09)
 - `New-SignedUpdateManifest.ps1` - RSA-signed update manifest generator (ADV-09)
+- `RELEASE_CHECKLIST.md` - release verification and sign-off checklist (ADV-12)
+- `.github/workflows/ci.yml` - GitHub Actions parse, test and documentation CI workflow (ADV-12)
+- `Tests\` - Pester harness, test suites, runner and release smoke test (ADV-12)
 
-To regenerate the Word documentation, run `build_doc.ps1`; it writes
+To regenerate the Word documentation, run `build_doc.ps1`; it writes `SecureVault_Documentation.docx` next to itself. Run `Tests\Invoke-SmokeTest.ps1` afterwards to verify the documentation package, encoding conventions, parse checks, tests and an unsigned test installer build.
 `SecureVault_Documentation.docx` next to itself.
 
 ---

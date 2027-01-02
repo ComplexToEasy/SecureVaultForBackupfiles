@@ -153,7 +153,7 @@ function Test-HelperPath {
     param([string]$Path, [string]$RequiredExtension = "")
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
     if ($Path.Length -gt 300) { return $false }
-    if ($Path -match '["\r\n]') { return $false }
+    if ($Path -match '["<>|?*\r\n]') { return $false }
     if ($Path -notmatch '^(?:[A-Za-z]:\\|\\\\[^\\]+\\[^\\]+)') { return $false }
     if ($Path -notmatch '\S') { return $false }
     if ($RequiredExtension -and ($Path -notmatch ([regex]::Escape($RequiredExtension) + "$"))) { return $false }
@@ -167,7 +167,7 @@ function Test-HelperPath {
 function Test-HelperMessagePath {
     param([string]$Path, [string]$Prefix, [string]$SessionId = "")
     if ([string]::IsNullOrWhiteSpace($Path)) { return $false }
-    if ($Path -match '["\r\n]') { return $false }
+    if ($Path -match '["<>|?*\r\n]') { return $false }
     if ($Prefix -ne "req" -and $Prefix -ne "resp") { return $false }
     if (-not [string]::IsNullOrWhiteSpace($SessionId) -and $SessionId -notmatch '^[0-9a-fA-F]{32}$') { return $false }
     try {

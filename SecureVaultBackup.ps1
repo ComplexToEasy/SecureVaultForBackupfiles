@@ -4592,7 +4592,9 @@ function Get-VaultStatusInfo {
     $paths = Get-VaultStoragePaths -ProfileName $ProfileName -VaultId $id -Legacy:$legacyFor
     $hist = @()
     try {
-        if (Test-Path -LiteralPath $paths.History) {
+        if (Get-Command Read-BackupHistoryFile -ErrorAction SilentlyContinue) {
+            $hist = @(Read-BackupHistoryFile -Path ([string]$paths.History))
+        } elseif (Test-Path -LiteralPath $paths.History) {
             $rawHist = Get-Content -LiteralPath $paths.History -Raw -Encoding UTF8
             if (-not [string]::IsNullOrWhiteSpace($rawHist)) {
                 $parsedHist = $rawHist | ConvertFrom-Json
@@ -6996,6 +6998,53 @@ function Test-VaultSpace {
 }
 
 # ─── BACKUP HISTORY ───────────────────────────────────────────────────────────
+# Older builds could save a nested {"value":[...]} array inside the history
+# JSON (Windows PowerShell 5.1 ConvertFrom-Json pipeline quirk). Flatten those
+# legacy entries in place and ignore malformed rows so history, trends,
+# dead-man's-switch and the dashboard all read the same clean list.
+function Add-HistoryEntryItems {
+    param([object]$Item, [System.Collections.Generic.List[object]]$List)
+    if ($null -eq $Item -or $null -eq $List) { return }
+    if ($Item -is [System.Collections.IList] -and $Item -isnot [string]) {
+        foreach ($child in @($Item)) { Add-HistoryEntryItems -Item $child -List $List }
+        return
+    }
+    if ($Item -is [string]) { return }
+    $props = $Item.PSObject.Properties
+    if ($null -eq $props) { return }
+    $hasEntryField = ($props.Match('Date').Count -gt 0) -or ($props.Match('Status').Count -gt 0) -or ($props.Match('Dest').Count -gt 0)
+    if (-not $hasEntryField -and $props.Match('value').Count -gt 0) {
+        Add-HistoryEntryItems -Item $props['value'].Value -List $List
+        return
+    }
+    if ($hasEntryField) { $List.Add($Item) }
+}
+
+function ConvertTo-HistoryEntryList {
+    param([object]$Parsed)
+    $list = New-Object System.Collections.Generic.List[object]
+    Add-HistoryEntryItems -Item $Parsed -List $list
+    return $list.ToArray()
+}
+
+function Read-BackupHistoryFile {
+    param([string]$Path)
+    $result = @()
+    try {
+        if (-not [string]::IsNullOrWhiteSpace($Path) -and (Test-Path -LiteralPath $Path)) {
+            $raw = Get-Content -LiteralPath $Path -Raw -Encoding UTF8
+            if (-not [string]::IsNullOrWhiteSpace($raw)) {
+                # Assign before wrapping: in Windows PowerShell 5.1, ConvertFrom-Json
+                # emits a JSON array as one object, so @(... | ConvertFrom-Json) would
+                # nest the existing entries instead of flattening them.
+                $parsed = $raw | ConvertFrom-Json -ErrorAction SilentlyContinue
+                if ($null -ne $parsed) { $result = @(ConvertTo-HistoryEntryList -Parsed $parsed) }
+            }
+        }
+    } catch { $result = @() }
+    return $result
+}
+
 function Add-BackupHistory {
     param([string]$Status, [string]$Dest, [int]$FileCount, [string]$Duration, [string]$Details = "", [double]$SizeMB = 0)
     try {
@@ -7012,28 +7061,50 @@ function Add-BackupHistory {
         }
         $entry = [PSCustomObject]$entryProps
         $history = @()
-        if (Test-Path $script:HistoryPath) {
-            # Assign before wrapping: in Windows PowerShell 5.1, ConvertFrom-Json
-            # emits a JSON array as one object, so @(... | ConvertFrom-Json) would
-            # nest the existing entries instead of flattening them.
+        if (Get-Command Read-BackupHistoryFile -ErrorAction SilentlyContinue) {
+            $history = @(Read-BackupHistoryFile -Path $script:HistoryPath)
+        } elseif (Test-Path $script:HistoryPath) {
             $parsedHistory = Get-Content $script:HistoryPath -Raw -Encoding UTF8 |
                              ConvertFrom-Json -ErrorAction SilentlyContinue
-            if ($null -ne $parsedHistory) { $history = @($parsedHistory) }
+            if ($null -ne $parsedHistory) {
+                foreach ($h in @($parsedHistory)) {
+                    if ($null -eq $h) { continue }
+                    $hp = $h.PSObject.Properties
+                    if ($hp.Match('Date').Count -gt 0 -or $hp.Match('Status').Count -gt 0) {
+                        $history += $h
+                    } elseif ($hp.Match('value').Count -gt 0) {
+                        foreach ($v in @($hp['value'].Value)) { if ($null -ne $v) { $history += $v } }
+                    }
+                }
+            }
         }
         $history = @($entry) + $history
         if ($history.Count -gt 25) { $history = $history[0..24] }
         $cfgDir = Split-Path $script:HistoryPath
         if (-not (Test-Path $cfgDir)) { New-Item -ItemType Directory -Path $cfgDir -Force | Out-Null }
-        $history | ConvertTo-Json -Depth 3 | Set-Content $script:HistoryPath -Encoding UTF8
+        $history | ConvertTo-Json -Depth 3 | Set-Content -LiteralPath $script:HistoryPath -Encoding UTF8
     } catch { }
 }
 
 function Get-BackupHistory {
     try {
+        if (Get-Command Read-BackupHistoryFile -ErrorAction SilentlyContinue) {
+            return @(Read-BackupHistoryFile -Path $script:HistoryPath)
+        }
         if (-not (Test-Path $script:HistoryPath)) { return }
         $parsedHistory = Get-Content $script:HistoryPath -Raw -Encoding UTF8 | ConvertFrom-Json
         if ($null -eq $parsedHistory) { return }
-        return @($parsedHistory)
+        $result = @()
+        foreach ($h in @($parsedHistory)) {
+            if ($null -eq $h) { continue }
+            $hp = $h.PSObject.Properties
+            if ($hp.Match('Date').Count -gt 0 -or $hp.Match('Status').Count -gt 0) {
+                $result += $h
+            } elseif ($hp.Match('value').Count -gt 0) {
+                foreach ($v in @($hp['value'].Value)) { if ($null -ne $v) { $result += $v } }
+            }
+        }
+        return $result
     } catch { return }
 }
 
@@ -7128,24 +7199,52 @@ function Test-BackupAnomaly {
         $latestFiles = @($latest.PSObject.Properties.Name)
         $prevFiles   = @($prev.PSObject.Properties.Name)
         # Newly added files/folders (including a source folder added to the vault
-        # configuration) are normal additions. Ransomware is detected by changes to
+        # configuration) are normal additions. Moving/renaming baselined files
+        # keeps their SHA-256 hash, so match additions to missing previous paths
+        # by hash and treat those as moves. Ransomware is detected by changes to
         # or deletions of files that existed in the previous backup, so the
         # denominator is the previously backed-up file count only.
         $total = [Math]::Max($prevFiles.Count, 1)
 
+        $prevProps = @{}
+        foreach ($p in $prev.PSObject.Properties) { $prevProps[$p.Name] = [string]$p.Value }
+        $latestProps = @{}
+        foreach ($p in $latest.PSObject.Properties) { $latestProps[$p.Name] = [string]$p.Value }
+
         $changed = 0
+        $removedHashes = New-Object System.Collections.Generic.List[string]
         foreach ($f in $prevFiles) {
-            $lv = $latest.PSObject.Properties[$f]
-            if (-not $lv -or $lv.Value -ne $prev.PSObject.Properties[$f].Value) { $changed++ }
+            if ($latestProps.ContainsKey($f)) {
+                if ($latestProps[$f] -ne $prevProps[$f]) { $changed++ }
+            } else {
+                $removedHashes.Add($prevProps[$f])
+            }
         }
-        $newFiles = @($latestFiles | Where-Object { $null -eq $prev.PSObject.Properties[$_] })
-        $added = $newFiles.Count
+        $addedHashCounts = @{}
+        $added = 0
+        foreach ($f in $latestFiles) {
+            if (-not $prevProps.ContainsKey($f)) {
+                $added++
+                $h = $latestProps[$f]
+                if (-not $addedHashCounts.ContainsKey($h)) { $addedHashCounts[$h] = 0 }
+                $addedHashCounts[$h]++
+            }
+        }
+        $moved = 0
+        foreach ($h in $removedHashes) {
+            if ($h -and $addedHashCounts.ContainsKey($h) -and $addedHashCounts[$h] -gt 0) {
+                $addedHashCounts[$h]--
+                $moved++
+            } else {
+                $changed++
+            }
+        }
 
         $pct = [Math]::Round(($changed / $total) * 100, 1)
         if ($pct -ge $ThresholdPct) {
             return "⚠ $changed of $total previously backed-up files ($pct%) changed since last backup - possible ransomware activity!"
         }
-        Write-Log "Anomaly check: $changed/$total previously backed-up files changed ($pct%), $added new file(s) - normal." "OK"
+        Write-Log "Anomaly check: $changed/$total previously backed-up files changed ($pct%), $added new/moved file(s) ($moved moved) - normal." "OK"
         return $null
     } catch {
         Write-Log "Anomaly detection error: $_" "WARN"
@@ -8484,23 +8583,46 @@ function Test-SourceChangeAnomaly {
         }
 
         # Additions are not treated as tampering: adding a new folder to the vault
-        # (or new files inside an existing source) is normal. Modifications and
-        # deletions of previously baselined files are still measured against the
-        # previous baseline count, so in-place encryption and renames are caught.
+        # (or new files inside an existing source) is normal. Moving/renaming
+        # baselined files into a new folder keeps the same size+timestamp value,
+        # so those are recognized as moves too. Modifications and deletions of
+        # previously baselined files are still measured against the previous
+        # baseline count, so in-place encryption and rename+encrypt are caught.
         $total = [Math]::Max($oldTracked.Count, 1)
         $changed = 0
         $added = 0
+        $moved = 0
         $samples = New-Object System.Collections.Generic.List[string]
+        $addedSigCounts = @{}
+        $removedCandidates = New-Object System.Collections.Generic.List[object]
         foreach ($k in $keys) {
             $ov = if ($old.ContainsKey($k)) { [string]$old[$k] } else { $null }
             $nv = if ($new.ContainsKey($k)) { [string]$new[$k] } else { $null }
             if ($null -eq $ov) {
-                if ($null -ne $nv) { $added++ }
+                if ($null -ne $nv) {
+                    $added++
+                    if (-not $addedSigCounts.ContainsKey($nv)) { $addedSigCounts[$nv] = 0 }
+                    $addedSigCounts[$nv]++
+                }
+                continue
+            }
+            if ($null -eq $nv) {
+                $removedCandidates.Add([PSCustomObject]@{ Key = $k; Sig = $ov })
                 continue
             }
             if ($ov -ne $nv) {
                 $changed++
                 if ($samples.Count -lt 5) { $samples.Add($k) }
+            }
+        }
+        foreach ($rc in $removedCandidates) {
+            $sig = [string]$rc.Sig
+            if ($sig -and $addedSigCounts.ContainsKey($sig) -and $addedSigCounts[$sig] -gt 0) {
+                $addedSigCounts[$sig]--
+                $moved++
+            } else {
+                $changed++
+                if ($samples.Count -lt 5) { $samples.Add([string]$rc.Key) }
             }
         }
         $pct = [Math]::Round(($changed / $total) * 100, 1)
@@ -8509,7 +8631,7 @@ function Test-SourceChangeAnomaly {
             if ($samples.Count -gt 0) { $msg += "`nExamples: " + ($samples -join ', ') }
             return $msg
         }
-        Write-Log "Pre-open source change check: $changed/$total previously backed-up files changed ($pct%), $added new file(s) - normal." "OK"
+        Write-Log "Pre-open source change check: $changed/$total previously backed-up files changed ($pct%), $added new/moved file(s) ($moved moved) - normal." "OK"
         return $null
     } catch {
         Write-Log "Source change check error: $_" "WARN"
@@ -8625,6 +8747,10 @@ function Test-MonitorBurstAnomaly {
         if (-not $counts.ContainsKey($change)) { $counts[$change] = 0 }
         $counts[$change]++
         $eventCount++
+        # Created events are new files/folders (for example copying a new folder
+        # into a source or adding a source folder). Additions are normal and must
+        # not be mistaken for ransomware; only changes/renames/deletions count.
+        if ($change -ieq 'Created') { continue }
 
         $full = ''
         $fullProp = $e.PSObject.Properties['FullPath']
@@ -16349,7 +16475,7 @@ $btnOpenBack.Add_Click({
             $msg = "RANSOMWARE ALERT — canary file anomaly detected:`n`n" +
                    ($canaryIssues -join "`n") +
                    "`n`n⚠ This may indicate ransomware activity in your backup sources." +
-                   "`n`nAbort backup to protect the vault, or continue anyway (RISKY)?"
+                   "`n`nClick YES to ABORT the backup now (recommended). Click NO to continue anyway (RISKY)."
             $ca = Show-MessageBox ($msg, "Canary Alert",
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Stop)
@@ -16373,7 +16499,7 @@ $btnOpenBack.Add_Click({
             }
             Write-Log $srcChangeAlert "WARN"
             $sa = Show-MessageBox (
-                "$srcChangeAlert`n`nThe vault has NOT been opened.`n`nAbort backup to protect the vault, or continue anyway (RISKY)?",
+                "$srcChangeAlert`n`nThe vault has NOT been opened.`n`nClick YES to ABORT the backup now (recommended). Click NO to continue anyway (RISKY).",
                 "Source Change Alert",
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Stop)
@@ -16406,7 +16532,7 @@ $btnOpenBack.Add_Click({
                 if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
                     try { Write-AuditEvent -Event "Alert" -Result "ALERT" -Details "Offline VHD hash mismatch before opening vault for backup: $vhdPath" | Out-Null } catch { }
                 }
-                $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
+                $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nClick YES to CONTINUE anyway (RISKY). Click NO to ABORT and keep the vault closed." "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
                 if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
                     if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
                         try { Write-AuditEvent -Event "Backup" -Result "ABORT" -Details "Backup aborted by user: offline VHD hash mismatch for $vhdPath" | Out-Null } catch { }
@@ -16455,7 +16581,7 @@ $btnOpenBack.Add_Click({
         # Space check (respects global + per-source exclude rules)
         if (-not (Test-VaultSpace -DriveLetter $letter -SourcePaths $sources -ExcludePatterns $excludes -SourceExcludePatterns $sourceExcludes)) {
             $sp = Show-MessageBox (
-                "Not enough free space in the vault for this backup.`n`nContinue anyway or abort?",
+                "Not enough free space in the vault for this backup.`n`nClick YES to continue anyway. Click NO to abort.",
                 "Insufficient Space",
                 [System.Windows.Forms.MessageBoxButtons]::YesNo,
                 [System.Windows.Forms.MessageBoxIcon]::Warning)
@@ -16643,7 +16769,7 @@ $btnOpenOnly.Add_Click({
                 if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
                     try { Write-AuditEvent -Event "Alert" -Result "ALERT" -Details "Offline VHD hash mismatch before opening vault: $vhdPath" | Out-Null } catch { }
                 }
-                $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nProceed anyway (RISKY) or abort?" "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
+                $ans = Show-MessageBox "VHD INTEGRITY ALERT: The vault file hash does not match the stored baseline.`n`nThe vault may have been tampered with while offline.`n`nClick YES to CONTINUE anyway (RISKY). Click NO to ABORT and keep the vault closed." "Integrity Violation" ([System.Windows.Forms.MessageBoxButtons]::YesNo) ([System.Windows.Forms.MessageBoxIcon]::Stop)
                 if ($ans -ne [System.Windows.Forms.DialogResult]::Yes) {
                     if (Get-Command Write-AuditEvent -ErrorAction SilentlyContinue) {
                         try { Write-AuditEvent -Event "Open" -Result "ABORT" -Details "Vault open aborted by user: offline VHD hash mismatch for $vhdPath" | Out-Null } catch { }

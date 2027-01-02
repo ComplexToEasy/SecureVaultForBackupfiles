@@ -3,7 +3,7 @@
 **Brand:** Complex To Easy  
 **Developer:** Aarif Rashid
 
-_Last updated: 2027-01-01 (advanced scheduling and retention: GFS snapshots, missed-backup catch-up, AC/network conditions, bandwidth throttling, schedule warnings; signed installer and update flow, least-privilege GUI with narrow privileged helper reused as one elevated session per GUI run, offline Resize Vault feature, documentation sync for all completed ADV enhancements; new-folder ransomware false-positive fix, least-privilege Robocopy /COPY:DAT mirroring and single-UAC helper session)_
+_Last updated: 2027-01-02 (notifications and reporting: configurable email/Slack/Teams/Discord templates, severity and quiet hours, SMTP email alerts, dead-man's-switch, backup trend summaries, HTML/PDF report export, `$pnlNotify` panel, ADV-11 harness and documentation sync; automated test suite and CI (ADV-12): cross-version Pester harness/suites, runner, smoke test, release checklist and GitHub Actions parse/test/doc workflow; move-aware anomaly/burst handling so new folders and renamed files do not trigger false ransomware alerts, explicit abort/continue prompt wording, and legacy backup-history normalization; advanced scheduling and retention: GFS snapshots, missed-backup catch-up, AC/network conditions, bandwidth throttling, schedule warnings; signed installer and update flow, least-privilege GUI with narrow privileged helper reused as one elevated session per GUI run, offline Resize Vault feature, documentation sync for all completed ADV enhancements; new-folder ransomware false-positive fix, least-privilege Robocopy /COPY:DAT mirroring and single-UAC helper session)_
 
 ## What it is
 
@@ -16,7 +16,7 @@ the machine has no drive letter or file path to attack.
 
 ```
 D:\Projects\SecureVaultForBackupfiles\
-├── SecureVaultBackup.ps1          # Main application (~796 KB, ~16,213 lines, parses clean)
+├── SecureVaultBackup.ps1          # Main application (~885 KB, ~17,895 lines, parses clean)
 ├── Launch_SecureVault.bat         # Least-privilege launcher (--elevated starts GUI as Admin)
 ├── SecureVault.Helper.ps1         # Narrow allowlisted privileged helper (ADV-09)
 ├── Build-Installer.ps1            # Builds signed/unsigned self-extracting installer + .sha256
@@ -29,6 +29,9 @@ D:\Projects\SecureVaultForBackupfiles\
 ├── build_doc.ps1                  # Generator script for the .docx (Office Open XML)
 ├── PROJECT_SUMMARY.md             # This file
 ├── TODO.md                        # Advanced enhancement roadmap and progress tracker
+├── Tests\                         # Pester harness, suites, runner and release smoke test (ADV-12)
+├── .github\workflows\ci.yml       # CI parse/test/doc-generation workflow (ADV-12)
+├── RELEASE_CHECKLIST.md           # Release verification and sign-off checklist (ADV-12)
 └── _archive\
     └── pre-cleanup-2026-12-24.zip # Snapshot of 33 old/corrupt/scratch files removed on cleanup
 ```
@@ -95,7 +98,9 @@ D:\Projects\SecureVaultForBackupfiles\
    exclude rules), optionally runs an allowed-process policy while the vault is open,
    and raises history/Event Log/webhook/balloon alerts plus an optional Defender quick
    scan. Active backups pause at checkpoints; AutoBackup applies the same checkpoints
-   and exits with code 5 after locking the vault.
+   and exits with code 5 after locking the vault. `Created` events for new files/copied
+   files/new folders are ignored for burst counting; changed/deleted/renamed bursts
+   still alert.
 10. **Built-in User Guide (README reader)** — the header **User Guide** button opens a
     dark, resizable, read-only reader for `README.md` with markdown headings, bullets,
     tables, quotes and inline formatting rendered, a **Jump to section** list, **Find /
@@ -171,6 +176,32 @@ D:\Projects\SecureVaultForBackupfiles\
     offsite copies and S3/Azure HTTP uploads. The schedule UI shows **conflict/overlap**
     (30-minute window, 14-day horizon) and **missed-backup** warnings, which are also
     surfaced in the Protection Health Schedule layer/flag.
+17. **Notifications & reporting (ADV-11)** - the **Notifications & Reporting** panel
+    (`$pnlNotify`) configures minimum alert severity (`AlertMinSeverity`, default
+    Info), quiet hours (`QuietHoursEnabled` off, `QuietHoursStart` 22:00,
+    `QuietHoursEnd` 07:00; overnight ranges supported; Critical bypasses quiet hours),
+    SMTP email alerts (`EmailEnabled` off, `EmailSmtpServer`, `EmailSmtpPort` 587,
+    `EmailUseSsl` true, `EmailFrom`, `EmailTo` multiple recipients, `EmailUsername`,
+    `EmailPassword` in the DPAPI config), the dead-man's-switch (`DeadManSwitchEnabled`
+    off, `DeadManSwitchDays` 3, 1-365), report defaults (`ReportFormat` HTML,
+    `ReportIncludeTrendSummary` true) and **Notification Templates...**/**Send Test
+    Email** actions. Built-in configurable templates cover email subject/body,
+    Slack, Teams and Discord with `{Severity}` `{Title}` `{Message}` `{Timestamp}`
+    `{Date}` `{Time}` `{Profile}` `{Vault}` `{Tool}` tokens. The webhook channel is
+    detected from the URL (Slack/Discord/Teams/Generic) and sent channel-specific JSON
+    (`text` for Slack, `content`+`username` for Discord, Teams `MessageCard` with
+    severity theme colour, generic text/content/title/severity). The central
+    `Send-SecureVaultAlert` dispatcher enforces severity and quiet hours, then delivers
+    to webhook and/or SMTP email (`System.Net.Mail.SmtpClient`). The dead-man's-switch
+    checks for no successful backup history at GUI startup, on a 15-minute timer and
+    after auto-backup success/failure, raises a Critical log/Event Log/audit/history/
+    balloon/webhook/email alert and deduplicates per vault in `deadman_alert*.json`
+    (compact `yyyyMMddHHmmss` alert key; state removed when healthy). `Get-BackupTrendSummary`
+    aggregates the last 25 history records (successful backups, warnings/errors,
+    average/latest duration, changed files and size MB, history window), and
+    `New-BackupReport -Format HTML|PDF|Both -IncludeTrend` writes styled HTML and/or a
+    dependency-free multi-page PDF (`New-SimplePdf`) from the **HTML/PDF Report**
+    export dialog.
 
 ### Feature areas (from functions in the script)
 
@@ -180,23 +211,23 @@ D:\Projects\SecureVaultForBackupfiles\
 | Encryption | `Enable-VaultBitLocker`, `Unlock-VaultBitLocker`, `Export-RecoveryKey`, `Change-VaultPassword`, `Test-PasswordStrength` |
 | Stronger auth (ADV-05) | `Invoke-BitLockerPasswordChange`, `Test-VaultRecoveryKey`, `Wait-WinRtOperation`, `Test-WindowsHelloSupport`, `Request-WindowsHelloVerification`, `Test-VaultWindowsHelloConfigured`, `Invoke-ManageBde`, `Get-VaultCertificateKind`, `Get-VaultSmartcardCertificates`, `Get-VaultSmartcardProtectors`, `Add-VaultSmartcardProtector`, `Remove-VaultSmartcardProtector`, `Update-SmartcardProtectorList`, `Update-SmartcardCertificateList`, `Show-SmartcardDialog`, `Get-PasswordAgeInfo`, `Set-VaultPasswordChangedAt`, `Update-PasswordAgeStatus`, `Show-PasswordRotationReminder`, `Get-VaultAutoLockMinutes`, `Start-AutoLockTimer`, `Stop-AutoLockTimer`, `Invoke-VaultAutoLock` |
 | Multiple vaults (ADV-04) | `Get-DefaultVaultSettings`, `Get-VaultSettingsFromUI`, `ConvertTo-VaultEntryHashtable`, `Get-NormalizedVaultList`, `Find-VaultEntry`, `Get-VaultEntryField`, `Get-SelectedVaultEntry`, `Sync-CurrentVaultEntry`, `Apply-VaultSettingsToUI`, `Update-VaultSelector`, `Add-ProfileVaultEntry`, `Rename-ProfileVault`, `Remove-ProfileVault`, `Update-VaultStoragePaths`, `ConvertTo-ScopedVaultStorage` |
-| Backup engine | `Start-VaultBackup`, `Add-BackupHistory`, `Get-BackupHistory`, `New-BackupReport`; writes `_backup_sources.json` and appends to the manifest chain |
+| Backup engine | `Start-VaultBackup`, `Add-HistoryEntryItems`, `ConvertTo-HistoryEntryList`, `Read-BackupHistoryFile`, `Add-BackupHistory`, `Get-BackupHistory`, `New-BackupReport`, `Get-BackupTrendSummary`; writes `_backup_sources.json` and appends to the manifest chain; legacy nested `{"value":[...]}` history rows are flattened and malformed rows filtered for history/dashboard/status reads |
 | Restore 2.0 | `Show-RestoreDialog`, `Get-BackupSourceName`, `Get-BackupSourceMap`, `Resolve-OriginalRestorePath`, `Get-NonConflictingPath`, `Test-RestoredFile`, `Get-BackupFiles`, `Test-IsVaultMetadataName`, `Get-BackupPointManifest`, `Compare-BackupPoints` |
 | Integrity & repair | `Get-StringSha256`, `Get-ManifestChainPath`, `Add-ManifestChainEntry`, `Test-ManifestChain`, `Test-FolderIntegrity`, `Test-VaultIntegrity`, `Invoke-VaultVerification`, `Invoke-RestoreDrillFiles`, `Start-RestoreDrill`, `Test-VhdFileSignature`, `Get-VaultRepairCandidates`, `Restore-VaultFromCandidate` |
 | Exclude rules | `ConvertTo-ExcludeRules` parses rule text (newline/space/comma separated, quoted paths, rejects absolute/`..`); `ConvertTo-SourceExcludeMap` / `Get-EffectiveExcludeRules` combine global rules with optional per-source rules (stored as `SourceExcludes` in the profile config); `Test-PathExcluded` matches file/folder names at any depth (`*.log`, `node_modules`, `.bin`) or source-relative paths (`src\generated`); `Get-SourceSizeBytes` powers `Test-VaultSpace` and `Get-VaultSizeSuggestion`; `Remove-ExcludedFromDestination` cleans stale mirror entries; effective rules also apply to Robocopy `/XF` `/XD`, snapshot pre-copy, and single-file sources |
 | Defense layers | `Set-VaultReadOnly`, `Grant-CFAHostAccess`, `Enable-ShadowCopy`, `Enable-CFA` (Controlled Folder Access), `Test-WormDenyAce`, `Set-WormMode`, `Set-VaultWormProtection`, `Copy-VaultToSecondary` |
 | Integrity / canary | `Save-VhdHash`, `Test-VhdHash`, `Test-BackupAnomaly`, `Test-VaultHealth`, `Protect-CanaryFiles`, `Test-CanaryFiles`, `Get-SourceBaselinePath`, `Get-SourceStateMap`, `Save-SourceBaseline`, `Test-SourceChangeAnomaly` |
-| Ransomware monitor (ADV-03) | `Initialize-MonitorEventType` (C# `FileSystemWatcher` event buffer), `Start-RansomwareMonitor`, `Restart-RansomwareMonitor`, `Stop-RansomwareMonitor`, `Invoke-RansomwareMonitorTick`, `Test-MonitorBurstAnomaly`, `Find-UnauthorizedVaultProcesses`, `Start-DefenderQuickScan`, `Invoke-RansomwareAlert`, `Test-MonitorBackupPausePoint`, `Update-RansomwareMonitorOptions`, `Update-MonitorStatusLabel`; watches canaries continuously, detects mass file change/rename/delete bursts (default 20 distinct files / 10 s, excludes honored), optional allowed-process policy while vault is open and optional Defender quick scan, records `ALERT` history entries, pauses active backups (AutoBackup exit code 5) |
+| Ransomware monitor (ADV-03) | `Initialize-MonitorEventType` (C# `FileSystemWatcher` event buffer), `Start-RansomwareMonitor`, `Restart-RansomwareMonitor`, `Stop-RansomwareMonitor`, `Invoke-RansomwareMonitorTick`, `Test-MonitorBurstAnomaly`, `Find-UnauthorizedVaultProcesses`, `Start-DefenderQuickScan`, `Invoke-RansomwareAlert`, `Test-MonitorBackupPausePoint`, `Update-RansomwareMonitorOptions`, `Update-MonitorStatusLabel`; watches canaries continuously, detects mass file change/delete/rename bursts (default 20 distinct files / 10 s, excludes honored; `Created` events for new files/folders are ignored so adding a folder is not ransomware), optional allowed-process policy while vault is open and optional Defender quick scan, records `ALERT` history entries, pauses active backups (AutoBackup exit code 5) |
 | Offsite immutable copies (ADV-06) | `Get-OffsiteOptionsFromSettings`, `Test-OffsiteOptions`, `Get-OffsiteRetentionPolicyText`, `Get-OffsiteStatusPath`, `Get-OffsiteStatus`, `Update-OffsiteStatus`, `Get-OffsiteStatusSummary`, `Get-OffsiteLocalCopies`, `Copy-VaultToOffsiteFolder`, `Get-OffsiteS3SignatureHeaders` (AWS SigV4), `Invoke-OffsiteHttpPut`, `Invoke-OffsiteS3Upload` (Object Lock), `Invoke-OffsiteAzureUpload` (immutable blob), `Invoke-OffsiteCopy`, `Get-OffsiteConfigFieldsFromUI`, `Update-OffsiteUIState`, `Update-OffsiteUIFromEvent`; S3/Azure uploads stream from the locked `.vhd` with secret/SAS data kept out of logs, status and displayed targets |
 | Tamper-evident audit log (ADV-07) | `Get-AuditLogPathValue`, `Get-AuditHeadPathValue`, `Get-AuditStringHash`, `ConvertTo-AuditLogDetails`, `ConvertFrom-AuditJson`, `Get-AuditEntryField`, `Get-AuditEntryHash`, `Format-AuditLogTime`, `Add-AuditLogEntry`, `Write-AuditEvent`, `Update-AuditStatus`, `Get-AuditLogEntries`, `Test-AuditLog`, `Get-AuditLogSummary`, `Export-AuditLog`; append-only SHA-256 hash chain (`GENESIS` start, `PrevHash`/`Hash`) plus head anchor `.head.json`, pre-append verification guard, redaction of URL query strings and key=value secrets, CSV/JSON/JSONL export, UI panel and report summary; summary counts include `Resize` events alongside Create/Open/Backup/Lock/Restore/Alert/Verify/Repair |
 | Protection health (ADV-08) | `Get-HealthProperty`, `ConvertTo-HealthDate`, `Format-HealthDateValue`, `New-HealthLayer`, `Get-HealthTaskRecords`, `Get-HealthLastLockInfo`, `Get-ProtectionHealthReport`, `Update-HealthDashboard`, `Show-HealthDashboard`, `Set-VaultRecoveryKeyState`; computes live vault/encryption state, backup/verification/drill timeline, recovery-key/read-only/VSS/WORM/CFA/secondary/offsite/schedule layers, flags, tray tooltip/menu text and HTML report rows |
 | Installer, updates & privilege separation (ADV-09) | `Get-AppVersionInfo`, `Get-ReleaseNotes`, `Get-ReleaseNotesText`, `ConvertTo-AppVersionParts`, `Compare-AppVersion`, `Get-UpdateManifestCanonicalText`, `Test-UpdateUrlSafe`, `Test-UpdateManifestSignature`, `Test-UpdateManifest`, `Invoke-UpdateHttpGet`, `Invoke-UpdateFileDownload`, `Check-ForUpdates`, `Invoke-SignedUpdateDownload`, `Start-UpdateInstaller`, `Get-AboutText`, `Show-AboutDialog`, `Get-PrivilegeHelperPath`, `Test-PrivilegeHelperAvailable`, `Test-UsePrivilegeHelper`, `Get-HelperAllowedOperations`, `Invoke-HelperProcess`, `Invoke-PrivilegedHelper`; version/release notes/About dialog, pinned-RSA-signed update manifest verification with loopback HTTP allowance, verified installer download (size/SHA-256/Authenticode/signer thumbprint), `SecureVault.Helper.ps1` request/response bridge with 18 allowlisted operations, validated paths/drive letters/diskpart scripts/passwords never echoed, and per-vault/helper-aware smartcard and health queries |
 | Automation | `Register-BackupTask`, `Update-BackupTaskConditions`, `Remove-BackupTask`, `Get-BackupTaskStatus`, `Update-ScheduleList`, `Register-UsbWatcher`, `Get-Profiles`, `Save-Profile` |
 | Advanced scheduling & retention (ADV-10) | `Get-VersionSnapshotTimestamp`, `Get-VersionSnapshotRetention`, `Get-GfsRetentionSummary`, `Get-RobocopyIpgMilliseconds`, `Copy-StreamWithThrottle`, `Copy-FileWithThrottle`, `Get-BandwidthLimitFromConfig`, `Get-BandwidthLimitFromUI`, `Update-AdvancedScheduleOptionsUI`, `Test-RuntimeBackupConditions`, `Get-ScheduleOverlapWarnings`, `Get-MissedBackupReport`, `Invoke-MissedBackupCatchUp`, `Invoke-StartupMissedBackupCatchUp`; GFS snapshot pruning, missed-run detection/catch-up state, runtime AC/network checks, bandwidth-limited mirror/secondary/offsite copies and UI/health schedule warnings; helper `ScheduleRegister` supports `UpdateExisting` + condition settings |
-| Alerts / notifications | `Write-EventNotification`, `Show-BalloonTip`, `Send-WebhookAlert`, `Send-EmailAlert`, tray icon |
+| Alerts / notifications (ADV-11) | `Write-EventNotification`, `Show-BalloonTip`, `Send-WebhookAlert`, `Send-EmailAlert`, tray icon; `Get-DefaultNotificationTemplates`, `Normalize-AlertSeverity`, `Get-AlertSeverityRank`, `Test-QuietTimeValue`, `Test-QuietHours`, `Get-NotificationSettings`, `Expand-NotificationTemplate`, `New-NotificationTokens`, `Get-WebhookChannel`, `New-WebhookPayload`, `Send-SecureVaultAlert`, `Get-BackupTrendSummary`, `Get-DeadManSwitchStatePath`, `Test-DeadMansSwitch`, `Invoke-DeadMansSwitchCheck`, `Invoke-StartupDeadManSwitchCheck`, `Update-NotifyPanelState`; templates/tokens, channel-specific payloads, severity and quiet-hours policy (Critical bypass), SMTP email, dead-man's-switch dedupe state and trend summaries |
 | UI | WinForms GUI with top Protection Health card (overall/live/timeline/flags and layer ListView with exact reasons, Refresh), dashboard, offsite copies panel, 3-2-1 status panel (including offsite provider/status/policy), tamper-evident audit log panel (status line with tooltip, Verify Audit Log, Export Audit Log), schedule list, history list, settings, log, and tray health summary/quick actions |
 | Built-in user guide | `Show-ReadmeDialog`, `ConvertFrom-ReadmeMarkdown`, `Add-ReadmeBlocks`; header **User Guide** button reads `README.md` next to the script and renders headings/bullets/tables/quotes/inline formatting with section jump, find, top and Notepad |
-| Config / secrets | Config + history + hash + profiles + offsite status stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false), `AutoLockMinutes` (default 0=off), `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt` and offsite settings (`OffsiteProvider` default Off, `OffsiteRetentionDays` default 30, `OffsiteKeepCopies` default 5, Folder/S3/Azure endpoint/target fields, S3 access/secret keys and Object Lock mode, Azure SAS URL); S3 secret key and Azure SAS query are never written to status/log/report output; advanced scheduling keys `GfsEnabled` (default false), `GfsDaily` 7, `GfsWeekly` 4, `GfsMonthly` 12, `GfsYearly` 3, `CatchUpMissedBackups` true, `RunOnACPowerOnly` false, `RequireNetwork` false, `BandwidthLimitKBps` 0 |
+| Config / secrets | Config + history + hash + profiles + offsite status stored under `%APPDATA%\SecureVaultTool\`; saved vault password protected with Windows DPAPI; per-vault config includes `PasswordChangedAt`, `PasswordRotationDays` (default 90, 0=off), `UseWindowsHelloUnlock` (default false), `AutoLockMinutes` (default 0=off), `RecoveryKeyExportedAt`, `RecoveryKeyVerifiedAt` and offsite settings (`OffsiteProvider` default Off, `OffsiteRetentionDays` default 30, `OffsiteKeepCopies` default 5, Folder/S3/Azure endpoint/target fields, S3 access/secret keys and Object Lock mode, Azure SAS URL); S3 secret key and Azure SAS query are never written to status/log/report output; advanced scheduling keys `GfsEnabled` (default false), `GfsDaily` 7, `GfsWeekly` 4, `GfsMonthly` 12, `GfsYearly` 3, `CatchUpMissedBackups` true, `RunOnACPowerOnly` false, `RequireNetwork` false, `BandwidthLimitKBps` 0; notification/reporting keys `AlertMinSeverity` Info, `QuietHoursEnabled` false, `QuietHoursStart` 22:00, `QuietHoursEnd` 07:00, `EmailEnabled` false, `EmailSmtpPort` 587, `EmailUseSsl` true, SMTP server/from/to/username/password, `EmailSubjectTemplate`, `EmailBodyTemplate`, `SlackTemplate`, `TeamsTemplate`, `DiscordTemplate`, `DeadManSwitchEnabled` false, `DeadManSwitchDays` 3, `ReportFormat` HTML, `ReportIncludeTrendSummary` true, plus `WebhookUrl` |
 
 ### Stored data locations (`%APPDATA%\SecureVaultTool\`)
 
@@ -212,6 +243,7 @@ D:\Projects\SecureVaultForBackupfiles\
 - `audit_log.jsonl` / `audit_log_<profile>.jsonl` / `audit_log_<profile>_<vaultId>.jsonl` — per-vault append-only audit log (JSON Lines: `Seq`, `Timestamp`, `Event`, `Result`, `Profile`, `VaultId`, `VaultName`, `Actor`, `Machine`, `Details`, `PrevHash`, `Hash`); legacy one-vault configs use `audit_log.jsonl` and migrate both audit files to the profile-scoped primary names on first save
 - `audit_log*.head.json` — audit head anchor (`Count`, `LastSeq`, `LastHash`, `UpdatedAt`) used to detect tail truncation, tail deletion or a missing/corrupt anchor
 - `schedule_catchup.json` ? missed-backup catch-up dedupe state mapping each task name to the last expected run timestamp triggered (delete to reset)
+- `deadman_alert*.json` ? per-vault dead-man's-switch dedupe state (`LastAlertAt`, `LastAlertFor` compact last-successful-backup key); created on a Critical dead-man's-switch alert and removed when backups become healthy again
 - `%LOCALAPPDATA%\SecureVaultTool\helper\` - privileged helper request/response JSON files (`req_<32hex>.json`, `resp_<32hex>.json`) with matching ids, removed after each request
 - `%LOCALAPPDATA%\SecureVaultTool\updates\` - verified installer downloads and temporary `.part` files (failed downloads are removed)
 - Installed application files: `%LOCALAPPDATA%\SecureVaultBackup` for a per-user install or `%ProgramFiles%\SecureVaultBackup` for `-AllUsers` (requires Administrator); `install-manifest.json` records installed version/files, and Start Menu/Desktop shortcuts launch with `-PrivilegeSeparation`
@@ -253,9 +285,13 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   checkbox/counts, catch-up, AC-only, require-network and bandwidth controls, an
   Apply Conditions button and a schedule warnings label (missed backups/conflicts/
   overlaps), shifting lower sections so progress/log/history stay non-overlapping;
-  lower sections are shifted to keep progress/log/history non-overlapping; two-row
-  action bar (including Verify Vault, Restore Drill and Repair Vault); activity
-  log; 25-run backup history; status bar with brand and developer credit. The restore
+  the Notifications & Reporting panel (`$pnlNotify`) adds minimum severity, quiet-hours
+  From/To, email alerts/SMTP/port/from/to/password/user/SSL, dead-man's-switch days,
+  Notification Templates..., Send Test Email, report trend checkbox, report format
+  (HTML/PDF/HTML + PDF) and helper text; lower sections are shifted to keep
+  progress/log/history non-overlapping; two-row action bar (including Verify Vault,
+  Restore Drill and Repair Vault, HTML/PDF Report); activity log; 25-run backup
+  history; status bar with brand and developer credit. The restore
   dialog (1086×680) has restore-point selector, search box with match counts, tree,
   destination/browse, original-location checkbox, conflict policy combo, optional
   SHA-256 verification checkbox, Preview and Compare Points tabs, log and summary.
@@ -275,11 +311,13 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   UTF-8 BOM so Windows PowerShell 5.1 reads its Unicode text correctly.
 - `README.md` has been rewritten to cover both the basic workflow and the advanced
   features (scheduling, WORM mode, canary files, continuous ransomware monitoring,
-  webhook alerts, immutable offsite copies, tamper-evident audit log, protection health
-  dashboard, advanced scheduling & retention (GFS retention, missed-backup catch-up,
-  AC/network conditions, bandwidth throttling, schedule warnings), signed
-  installer/update flow, least-privilege helper, 3-2-1 tracking, pre/post scripts,
-  profiles, integrity checks, exclude rules).
+  webhook/email alerts, immutable offsite copies, tamper-evident audit log, protection
+  health dashboard, advanced scheduling & retention (GFS retention, missed-backup
+  catch-up, AC/network conditions, bandwidth throttling, schedule warnings),
+  notifications & reporting (ADV-11 templates, severity/quiet hours, SMTP email,
+  dead-man's-switch, trend summaries, HTML/PDF export), signed installer/update flow,
+  least-privilege helper, 3-2-1 tracking, pre/post scripts, profiles, integrity checks,
+  exclude rules).
 - Exclude rules are source-relative: bare names/wildcards match any file or folder at
   any depth; rules containing `\` target a path under each source root. Adding or
   changing a rule cleans stale matching items from `Backup_Current` on the next backup.
@@ -313,8 +351,10 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   no longer triggers a ransomware Source Change Alert or post-backup anomaly warning.
   `Test-SourceChangeAnomaly` and `Test-BackupAnomaly` now report changes only for
   previously baselined files (modifications/deletions, including rename detection), while
-  additions are logged separately; genuine in-place encryption or mass deletion/rename
-  still raises the alert. Robocopy mirroring now uses `/COPY:DAT` instead of `/COPYALL`,
+  additions are logged separately; moved/renamed files that keep the same size+timestamp
+  signature (source baseline) or SHA-256 hash (manifest) are paired and counted as moves
+  rather than changes, and `Test-MonitorBurstAnomaly` ignores `Created` events. Genuine
+  in-place encryption or mass deletion/rename still raises the alert. Robocopy mirroring now uses `/COPY:DAT` instead of `/COPYALL`,
   which requires the Manage Auditing privilege and failed with exit 16 (copying zero
   files) when the GUI ran with least privilege; Robocopy exit codes >=8 are logged as
   warnings. Regression harness covers the full pre-open check + backup copy flow with a
@@ -332,6 +372,24 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   and backward compatibility. UAC cancellation, helper death/restart, operation failure
   without restart, stale message cleanup and invalid `-BaseDir` rejection are covered by
   a dedicated 56/56 regression harness in PowerShell 5.1 and pwsh.
+- Backup-history normalization fix (2027-01-02): older builds could save a nested
+  `{"value":[...]}` row inside the history JSON (Windows PowerShell `ConvertFrom-Json`
+  pipeline quirk). `Add-HistoryEntryItems`, `ConvertTo-HistoryEntryList` and
+  `Read-BackupHistoryFile` flatten nested lists, drop malformed/blank rows, and are used
+  by `Get-BackupHistory`, `Add-BackupHistory`, `Get-VaultStatusInfo` and the dashboard so
+  the latest valid backup date is read consistently; the file is rewritten cleanly on
+  the next add. Real-state check: latest valid backup `2026-12-29 13:07:03` and the
+  legacy nested row at index 3 no longer produces a blank history/status entry.
+- Security prompt wording fix (2027-01-02): pre-open canary/source-change dialogs now
+  say Click YES to ABORT (recommended) / Click NO to continue (RISKY); VHD hash prompts
+  say Click YES to CONTINUE anyway (RISKY) / Click NO to ABORT and keep the vault closed;
+  insufficient-space says Click YES to continue / Click NO to abort. Behavior unchanged.
+- Move-aware anomaly/burst handling (2027-01-02): `Test-MonitorBurstAnomaly` ignores
+  `Created` events while still detecting `Changed`/`Deleted`/`Renamed` bursts;
+  `Test-SourceChangeAnomaly` and `Test-BackupAnomaly` pair removed entries with added
+  entries sharing the same `length|LastWriteTimeUtcTicks` signature or SHA-256 hash and
+  count them as moved, not changed; real modifications/deletions still alert. Jan 2
+  regression harness: 13/13 in PowerShell 5.1 and pwsh.
 - Restore Experience 2.0 (ADV-01): `Show-RestoreDialog` now supports file/folder search
   with match count, preview of common text/image types (with metadata and manifest hash),
   Compare Points tab (`Added`/`Removed`/`Changed`/`Unchanged`), conflicts
@@ -624,12 +682,70 @@ Vault-internal metadata (excluded from manifests, scans and restore trees):
   within-30-minute Overlaps over a 14-day horizon; warnings appear in the schedule panel,
   Add Schedule result and Protection Health Schedule layer/flag. ADV-10 harness: 66/66
   checks in PowerShell 5.1 and pwsh plus parse/BOM/CRLF checks.
+- Notifications & Reporting (ADV-11): `Get-DefaultNotificationTemplates` defines
+  configurable email subject/body, Slack, Teams and Discord templates;
+  `Normalize-AlertSeverity`/`Get-AlertSeverityRank` map Info/Warning/Critical,
+  `Test-QuietHours` supports same-day and overnight windows (equal start/end disables),
+  and `Get-NotificationSettings` normalizes per-profile config with defaults (Info,
+  quiet hours off 22:00-07:00, email off 587 SSL on, dead-man's-switch off 3 days,
+  ReportFormat HTML, trend summary on). `Expand-NotificationTemplate` and
+  `New-NotificationTokens` replace `{Severity}` `{Title}` `{Message}` `{Timestamp}`
+  `{Date}` `{Time}` `{Profile}` `{Vault}` `{Tool}`; `Get-WebhookChannel` auto-detects
+  Slack/Discord/Teams/Generic and `New-WebhookPayload` emits channel-specific JSON
+  (Slack `text`, Discord `content`+`username`, Teams `MessageCard` + severity theme
+  colour, generic text/content/title/severity). `Send-WebhookAlert` posts with a
+  15-second timeout; `Send-EmailAlert` uses `System.Net.Mail.SmtpClient` with multiple
+  comma/semicolon recipients, SSL, credentials and disposal; `Send-SecureVaultAlert`
+  enforces minimum severity and quiet hours (Critical bypasses) before delivering.
+  `Get-BackupTrendSummary` aggregates the last 25 history rows (successful count,
+  warnings/errors, avg/latest duration, changed files, size MB, history window).
+  `Test-DeadMansSwitch`/`Invoke-DeadMansSwitchCheck`/`Invoke-StartupDeadManSwitchCheck`
+  raise a Critical alert at startup, on a 15-minute timer and after auto-backup,
+  deduplicate per vault in `deadman_alert*.json` using a compact `yyyyMMddHHmmss`
+  key (PowerShell 7 compatible), log/audit/history/balloon/webhook/email and remove
+  state when healthy. `ConvertTo-PdfSafeText`/`New-SimplePdf` write a dependency-free
+  multi-page PDF; `New-BackupReport -Format HTML|PDF|Both -IncludeTrend` writes the
+  selected files and the **HTML/PDF Report** dialog exports them. `$pnlNotify` holds
+  the severity/quiet-hours/SMTP/dead-man's-switch/templates/test-email/trend/format
+  controls and config round-trip. ADV-11 harness: 181/181 checks in PowerShell 5.1 and
+  pwsh plus parse/BOM/CRLF checks. Live SMTP/webhook delivery still needs real
+  credentials/endpoints; local mock HTTP and mocked SMTP cover payload/validation.
+- Automated Test Suite & CI (ADV-12): `Tests\TestHarness.ps1` AST-loads the 317 main
+  and 16 helper functions into an isolated dynamic module (no GUI launch), provides
+  Pester 3.4/5.x-compatible `Assert-*` helpers, module-scoped function/cmdlet stubs and
+  isolated temp `APPDATA`/`LOCALAPPDATA` sandboxes, and cleans up temp directories.
+  Pester suites cover vault lifecycle/create/mount/dismount/lock failures and partial
+  cleanup; CFA allowlist, read-only retry/helper paths, WORM ACLs, restore
+  path/traversal/manifest comparison, restore drill and vault repair candidates;
+  profile storage migration, vault list normalization, DPAPI config save/load and
+  legacy plain-JSON migration; runtime conditions, quiet-time validation, schedule
+  conflict/overlap warnings, missed-run report/catch-up dedupe/WhatIf and task
+  register/update/remove/status; fixed 18-operation helper allowlist/version, strict
+  message/file path validation (Windows-invalid characters rejected), diskpart
+  validation, atomic JSON responses and request validation. `Tests\Run-Tests.ps1`
+  supports Pester 3.4+ (Windows PowerShell 5.1) and Pester 5.x (PowerShell 7) and exits
+  non-zero on failures or zero tests. `.github/workflows/ci.yml` runs parse/encoding
+  checks and Pester tests on both shells, regenerates `SecureVault_Documentation.docx`,
+  runs smoke checks and uploads documentation/unsigned test installer artifacts.
+  `Tests\Invoke-SmokeTest.ps1` checks required files/versions/18-operation allowlist,
+  parse, BOM/CRLF conventions (BOM+CRLF for `SecureVaultBackup.ps1`/`build_doc.ps1`,
+  no-BOM+CRLF for `SecureVault.Helper.ps1`/README/`PROJECT_SUMMARY.md`/`TODO.md`),
+  documentation ZIP/XML structure/markers, full Pester suite and a temporary unsigned
+  `Build-Installer.ps1 -SkipSign` build with SHA-256 sidecar verification.
+  `RELEASE_CHECKLIST.md` covers source/diff review, local/CI verification, signed
+  installer/update manifest, disposable-profile install/uninstall, disposable-vault
+  smoke and manual external-service/hardware checks. Test baseline: parse 0 errors;
+  85/85 Pester tests in Windows PowerShell 5.1 (Pester 3.4.0) and PowerShell 7.7.1
+  (Pester 5.7.1). Live signed-build/SMTP/webhook/S3/Azure/hardware validation still
+  requires external credentials/certificates/hardware and is tracked manually.
 - README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated
   `SecureVault_Documentation.docx` describe the current lock/create, resize, restore,
   integrity, continuous-monitoring, multiple-vault, stronger-authentication,
   immutable-offsite-copy, tamper-evident-audit-log, protection-health-dashboard,
-  advanced-scheduling-retention, signed-installer/update-releasenotes,
-  least-privilege-helper and built-in user-guide behavior.
+  advanced-scheduling-retention, notifications-reporting (ADV-11), automated-test-suite-ci (ADV-12) with release checklist/smoke test/CI workflow, move-aware
+  anomaly/burst handling, legacy history normalization, explicit abort/continue prompts,
+  signed-installer/update-releasenotes, least-privilege-helper and built-in user-guide
+  behavior.
 - Git repository initialized on branch `main` (baseline `995ceb7`, BitLocker
   recovery-key fix `59325e3`, UI polish + branding `472e630`).
 - `_archive\pre-cleanup-2026-12-24.zip` is a safety backup of removed scratch files and

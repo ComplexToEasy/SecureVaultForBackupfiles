@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Parse, test and documentation checks
+    runs-on: windows-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Static parse and encoding checks (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\Tests\Invoke-SmokeTest.ps1 -SkipTests -SkipDocBuild -PackageOutputDir dist -SkipPackage
+
+      - name: Static parse and encoding checks (PowerShell 7)
+        shell: pwsh
+        run: .\Tests\Invoke-SmokeTest.ps1 -SkipTests -SkipDocBuild -PackageOutputDir dist -SkipPackage
+
+      - name: Pester tests (Windows PowerShell 5.1)
+        shell: powershell
+        run: .\Tests\Run-Tests.ps1
+
+      - name: Pester tests (PowerShell 7)
+        shell: pwsh
+        run: |
+          $pester = Get-Module -ListAvailable Pester | Sort-Object Version -Descending | Select-Object -First 1
+          if ($null -eq $pester -or $pester.Version.Major -lt 5) {
+            Install-Module Pester -MinimumVersion 5.0.0 -Scope CurrentUser -Force -SkipPublisherCheck -AllowClobber
+          }
+          .\Tests\Run-Tests.ps1
+
+      - name: Generate documentation
+        shell: powershell
+        run: .\build_doc.ps1
+
+      - name: Smoke checks (documentation package and unsigned installer build)
+        shell: powershell
+        run: .\Tests\Invoke-SmokeTest.ps1 -SkipTests -SkipDocBuild -PackageOutputDir dist
+
+      - name: Upload documentation and unsigned test installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: securevault-ci-artifacts
+          if-no-files-found: error
+          path: |
+            SecureVault_Documentation.docx
+            dist/SecureVaultBackup-Setup-*.exe
+            dist/SecureVaultBackup-Setup-*.exe.sha256.txt

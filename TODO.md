@@ -6,10 +6,12 @@
 
 ## Current Position
 
-- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile, `ADV-05` Stronger Authentication, `ADV-06` Immutable Offsite Copies, `ADV-07` Tamper-Evident Audit Log `ADV-08` Protection Health Dashboard, `ADV-09` Signed Installer & Privilege Separation and `ADV-10` Advanced Scheduling & Retention complete; intervening user-requested offline Resize Vault feature complete; new-folder ransomware false-positive, least-privilege Robocopy `/COPY:DAT`, and single-UAC persistent helper session fixes complete (updated 2027-01-01).
-- **Roadmap progress:** 10 of 12 enhancements complete (`ADV-01` through `ADV-10`). The user-requested offline vault resize is an extra delivered feature and is not counted as a roadmap enhancement.
+- **Current baseline:** lock/create hardening and pre-open source checks complete; `ADV-01` Restore Experience 2.0, `ADV-02` Integrity Verification & Self-Healing, `ADV-03` Continuous Ransomware Monitoring, `ADV-04` Multiple Vaults per Profile, `ADV-05` Stronger Authentication, `ADV-06` Immutable Offsite Copies, `ADV-07` Tamper-Evident Audit Log, `ADV-08` Protection Health Dashboard, `ADV-09` Signed Installer & Privilege Separation, `ADV-10` Advanced Scheduling & Retention and `ADV-11` Notifications & Reporting complete, `ADV-12` Automated Test Suite & CI complete; intervening user-requested offline Resize Vault feature complete; new-folder ransomware false-positive, least-privilege Robocopy `/COPY:DAT`, single-UAC persistent helper session, move-aware anomaly/burst handling, explicit abort/continue prompts and legacy backup-history normalization fixes complete (updated 2027-01-02).
+- **Roadmap progress:** 12 of 12 enhancements complete (`ADV-01` through `ADV-12`). The user-requested offline vault resize is an extra delivered feature and is not counted as a roadmap enhancement.
 - **Latest test baseline:** parse 0 errors; single-UAC persistent helper harness 56/56 in PowerShell 5.1 and pwsh (one helper launch across repeated operations, one-shot backward compatibility, 18-operation allowlist, strict session message path/id validation, disallowed-operation rejection, session isolation, stop sentinel and parent-process-exit cleanup, invalid `-BaseDir` rejection, UAC cancel, helper crash recovery, operation failure without restart, admin one-shot path, cleanup and parse/BOM/CRLF checks); new-folder false-positive and least-privilege mirror regression harness 47/47 in PowerShell 5.1 and pwsh (new source folder/files ignored by pre-open source-change and post-backup anomaly checks, additions logged separately, removed sources ignored, modifications/deletions/renames still alert, exclusions honored, full pre-open + Start-VaultBackup flow copies newly added source folder into Backup_Current/manifest without anomaly warning using Robocopy /COPY:DAT, legacy /COPYALL wiring absent, parse/BOM/CRLF checks); ADV-10 advanced scheduling and retention harness 66/66 in PowerShell 5.1 and pwsh (GFS snapshot parsing/bucket selection and retention union, unrecognized snapshot preservation/reporting, negative/out-of-range count clamping, Robocopy `/IPG` derivation, throttled stream/file copies with metadata and read-only destination handling, throttled HTTP stream copy, runtime AC-power/network condition checks, schedule overlap/conflict horizon and disabled-task skip, missed-run anchoring/grace/created-date suppression/placeholder last-run wording, catch-up state persistence/dedupe/`-WhatIf`/disabled paths and PowerShell 7 date coercion, startup catch-up profile/vault/condition filtering, config defaults/round-trip/UI extraction and schedule condition helper wiring, helper `ScheduleRegister` update-existing/condition settings, schedule warnings UI/health integration and parse/BOM/CRLF checks); offline Resize Vault harness 102/102 in PowerShell 5.1 and pwsh (existing helper 18-operation allowlist, diskpart validator expand/extend/range/unknown-command rejection, resize validation/path/size/free-space/2 TB plan, mocked detached expand -> mount -> BitLocker unlock -> partition extend -> re-lock/detach sequence, attached/open-handle/in-use-letter blocks, READ-ONLY clear/restore and restore-warning paths, failure cleanup/fallback detach/hash refresh/audit FAIL, audit OK/WARN/FAIL, UI/static wiring, parse/BOM/CRLF checks) plus resize-dialog live smoke 11/11 in PowerShell 5.1 and pwsh (quick GB presets fill editable MB box, disabled presets at/below current size, custom typing, invalid Continue stays open, Cancel returns null); ADV-09 signed installer, signed update manifest/download verification and privilege-separation helper 575/575 in PowerShell 5.1 and pwsh (version/release notes/About text, RSA-SHA256 manifest sign/verify including tampered/wrong-key/invalid-field/URL-safety cases, update check/download gating on size/hash/Authenticode/thumbprint/version, helper protocol/allowlist/path/diskpart/read-only/WORM/schedule/password non-echo validation, wrapper request-response mapping, installer/build static wiring and parse checks, plus unsigned `Build-Installer.ps1 -SkipSign` build, signed `latest.json` generation and silent per-user install/uninstall smoke test with no leftovers); ADV-08 protection health dashboard 169/169 in PowerShell 5.1 and pwsh (live states, BitLocker states, layer statuses/exact failure reasons, recovery-key tracking, backup staleness/last failure, verification/drill history, schedules, flags, tray tooltip/menu/quick actions, HTML report encoding, layout/wiring/event coverage); ADV-07 tamper-evident audit log 290/290 in PowerShell 5.1 and pwsh (append/chain/sequence/PrevHash, per-vault/profile audit path scoping and legacy migration, head anchor, edit/reorder/middle-delete/tail-truncation/missing-head/corrupt-head/malformed/empty detection, refusal to append to an invalid log, summary counts/status/tooltip, CSV/JSON/JSONL exports including folder destinations and tampered-export warning, URL/query/secret redaction, Verify button handler, HTML report audit summary and HTML encoding, layout/wiring and event coverage); ADV-06 immutable offsite copies 239/239 in PowerShell 5.1 and pwsh (validation, AWS SigV4 known vector and independent signature recomputation, local HTTP S3 Object Lock and Azure immutable blob uploads with header/error checks, rotated folder copies with numbering/read-only/retention, status JSON persistence, lock-flow integration, UI/config extraction, 3-2-1 panel, HTML report and source wiring); built-in README reader 54/54 in PowerShell 5.1 and pwsh (parser/renderer tests plus live dialog smoke test); ADV-05 stronger authentication 42/42 in PowerShell 5.1 and pwsh (mocked BitLocker/manage-bde plus live Windows Hello availability probe); password-change in-place fix 30/30 mocked in PowerShell 5.1 plus live temporary-VHD BitLocker test (ChangePassphrase changed protector id, new password unlocked, old password rejected); ransomware monitor 31/31 (PS 5.1 + pwsh); mount/attach regression 20/20; restore/integrity 44/44; scheduled verify 18/18; restore UI/config smoke 5/5; exclude 33/33; source engine 22/22; source UI passed; schedule 7/7; profile all passed; pre-open checks 15/15, GUI wiring and AutoBackup abort passed. Real cloud endpoint credentials (S3-compatible Object Lock / Azure immutable container) and BitLocker/smartcard/Windows Hello hardware paths still need live validation against the user's own accounts and on an elevated machine with compatible hardware; a live signed installer/update run still needs a real code-signing certificate/PFX and trusted Authenticode status. Live diskpart/BitLocker resize execution also needs an elevated Windows test; this session is non-admin and the real vault was not touched.
-- **Recommended next:** `ADV-11` Notifications & Reporting.
+- **Latest test addendum (2027-01-02):** ADV-11 notifications/reporting harness 181/181 in PowerShell 5.1 and pwsh (configurable built-in email/Slack/Teams/Discord templates and token expansion, channel auto-detection and per-channel webhook JSON, central dispatcher severity threshold and quiet-hours suppression with Critical bypass, SMTP email validation/attachment-free send and test-email path, dead-man's-switch threshold/dedupe state/health reset/Critical alert history+audit, dependency-free multi-page PDF writer, trend summary aggregation, HTML/PDF/Both report export and report dialog wiring, `$pnlNotify` controls and config round-trip, parse/BOM/CRLF); Jan 2 regression harness 13/13 in PowerShell 5.1 and pwsh (legacy nested history flatten/normalize and clean rewrite on add, burst ignores `Created` while detecting `Changed`/`Deleted`/`Renamed`, source-baseline and manifest move pairing by signature/hash while real modifications/deletions still alert, explicit abort/continue dialog wording). Real state confirmed: latest valid backup `2026-12-29 13:07:03`; legacy malformed history row no longer breaks `Get-BackupHistory`/add/UI/status reads.
+- **ADV-12 verification (2027-01-02):** repeatable Pester suite `85/85` in Windows PowerShell 5.1 (Pester 3.4.0) and PowerShell 7.7.1 (Pester 5.7.1), covering vault lifecycle/create/mount/dismount/lock failure paths; CFA, read-only retry/helper, WORM ACL, restore path safety, manifest comparison, restore drill and vault repair; profile/storage scoping and migration, legacy DPAPI config migration; runtime conditions, schedule overlap/conflict, missed-run detection/catch-up, task registration/update/remove/status; helper allowlist/protocol/path/diskpart/atomic response validation; harness AST loading, stubs and isolated APPDATA sandbox. Added `.github/workflows/ci.yml` (parse checks, Pester tests on PS 5.1 and pwsh, documentation generation, smoke/package checks and artifact upload), `Tests/Invoke-SmokeTest.ps1`, `Tests/Run-Tests.ps1`, shared `Tests/TestHarness.ps1`, `RELEASE_CHECKLIST.md`; helper path validation rejects Windows-invalid filename characters; parse 0 errors and BOM/CRLF conventions preserved. Live external-service/certificate/hardware checks remain manual in the release checklist.
+- **Recommended next:** `ADV-12` Automated Test Suite & CI.
 
 ### Status Legend
 
@@ -49,6 +51,13 @@
 - [x] Fixed repeated Windows UAC prompts for Open/Close vault and other privileged actions: the least-privilege GUI now starts one elevated `SecureVault.Helper.ps1` in persistent session mode on the first privileged operation, reuses it across all calls, and stops it on GUI exit/parent-process exit (one-shot helper protocol kept for already-elevated runs and compatibility); added regression coverage in PowerShell 5.1 and pwsh
 
 ---
+
+## Bug Fixes (2027-01-02)
+
+- [x] Fixed residual new-folder false positives: `Test-MonitorBurstAnomaly` ignores `Created` events (additions, new folders, copied files) while still counting `Changed`/`Deleted`/`Renamed` bursts; `Test-SourceChangeAnomaly` and `Test-BackupAnomaly` pair removed baseline/manifest entries with added entries that share the same size+`LastWriteTimeUtc` signature or SHA-256 hash and count them as moved rather than changed, so genuine modifications/deletions still alert. Regression harness 13/13 in PowerShell 5.1 and pwsh.
+- [x] Clarified security prompt wording so Yes/No actions are unambiguous: pre-open canary/source-change prompts say click YES to ABORT (recommended) / NO to continue (risky); VHD hash prompts say YES to CONTINUE anyway (risky) / NO to ABORT and keep the vault closed; insufficient-space prompt says YES to continue / NO to abort. Behavior unchanged.
+- [x] Fixed legacy "Last Backup" history parsing: older nested `{"value":[...]}` rows (Windows PowerShell `ConvertFrom-Json` pipeline quirk) and malformed rows are flattened/filtered by `Add-HistoryEntryItems`/`ConvertTo-HistoryEntryList`/`Read-BackupHistoryFile` for `Get-BackupHistory`, `Add-BackupHistory` and `Get-VaultStatusInfo`; history is rewritten cleanly on the next add and the latest valid backup date is read correctly by the history list, dashboard and status.
+- [x] Verified history behavior against real state: latest valid backup is `2026-12-29 13:07:03`; `Get-BackupHistory`, `Add-BackupHistory`, `Get-VaultStatusInfo` and `Update-Dashboard` all read the clean list (no blank legacy row), and the real history file remains untouched until the next backup writes it cleanly.
 
 ## High Priority
 
@@ -302,27 +311,76 @@ schedule warnings in UI and health layer; AutoBackup runtime condition skip audi
 `SecureVaultBackup.ps1` (helper settings in `SecureVault.Helper.ps1`) and documented in
 README, `PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated `.docx`.
 
-### [ ] ADV-11 — Notifications & Reporting
+### [x] ADV-11 — Notifications & Reporting
 **Priority:** P2 · **Effort:** M · **Depends on:** event/alert pipeline
 
-- [ ] Add notification templates for email, Slack, Teams, and Discord
-- [ ] Add dead-man's-switch alert when backups stop arriving
-- [ ] Add HTML/PDF report export
-- [ ] Add backup trend summaries (size, duration, changed files, warnings)
-- [ ] Add configurable alert severity and quiet hours
+- [x] Add notification templates for email, Slack, Teams, and Discord
+- [x] Add dead-man's-switch alert when backups stop arriving
+- [x] Add HTML/PDF report export
+- [x] Add backup trend summaries (size, duration, changed files, warnings)
+- [x] Add configurable alert severity and quiet hours
+
+**Verification (2027-01-02):** ADV-11 harness 181/181 under PowerShell 5.1 and pwsh:
+configurable built-in templates (`EmailSubjectTemplate`, `EmailBodyTemplate`,
+`SlackTemplate`, `TeamsTemplate`, `DiscordTemplate`) with `{Severity}` `{Title}`
+`{Message}` `{Timestamp}` `{Date}` `{Time}` `{Profile}` `{Vault}` `{Tool}` tokens and a
+Templates dialog (save/restore defaults); webhook channel detection (Slack/Discord/Teams/
+Generic) with channel-specific JSON payloads (`text` for Slack, `content`+`username` for
+Discord, Teams `MessageCard` with severity theme colour, generic `text`/`content`/`title`/
+`severity`); central `Send-SecureVaultAlert` dispatcher enforcing minimum alert severity
+(`AlertMinSeverity` Info/Warning/Critical) and quiet hours (`QuietHoursEnabled`,
+`QuietHoursStart`/`End`, overnight ranges supported) with Critical bypassing quiet hours;
+SMTP email alert path (`EmailEnabled`, `EmailSmtpServer`, `EmailSmtpPort` 1-65535,
+`EmailUseSsl`, `EmailFrom`, `EmailTo` multiple recipients, `EmailUsername`,
+`EmailPassword` in DPAPI config) plus Send Test Email; `$pnlNotify` panel controls and
+config round-trip; dead-man's-switch (`DeadManSwitchEnabled`, `DeadManSwitchDays` 1-365)
+checked at GUI startup, on a 15-minute timer and after auto-backup success/failure, with
+persisted per-vault dedupe (`deadman_alert*.json`, compact `yyyyMMddHHmmss` alert key for
+PowerShell 7 date compatibility), Critical alert/log/audit/history/webhook/email delivery
+and state removal when backups become healthy again; backup trend summary
+(`Get-BackupTrendSummary`: successful backups, warning/error count, average/latest
+duration, changed-file count and size MB plus history window) shown in HTML/PDF reports;
+dependency-free multi-page minimal PDF writer (`New-SimplePdf`) and `New-BackupReport
+-Format HTML|PDF|Both -IncludeTrend`; HTML/PDF Report dialog; parse 0 errors; BOM/CRLF
+preserved. ADV-11 is implemented in `SecureVaultBackup.ps1` and documented in README,
+`PROJECT_SUMMARY.md`, `build_doc.ps1` and the regenerated `.docx`.
 
 ---
 
 ## Platform & Quality
 
-### [ ] ADV-12 — Automated Test Suite & CI
+### [x] ADV-12 — Automated Test Suite & CI
 **Priority:** P1 · **Effort:** M · **Depends on:** none
 
-- [ ] Convert existing scratch tests into repeatable Pester tests
-- [ ] Cover vault lifecycle, CFA, WORM, lock failures, and restore paths
-- [ ] Cover config/profile migration and schedule tasks
-- [ ] Run parse checks, tests, and doc generation in CI
-- [ ] Add release checklist and smoke-test script
+- [x] Convert existing scratch tests into repeatable Pester tests
+- [x] Cover vault lifecycle, CFA, WORM, lock failures, and restore paths
+- [x] Cover config/profile migration and schedule tasks
+- [x] Run parse checks, tests, and doc generation in CI
+- [x] Add release checklist and smoke-test script
+
+
+**Verification (2027-01-02):** ADV-12 Pester suite 85/85 under PowerShell 5.1
+(Pester 3.4.0) and PowerShell 7.7.1 (Pester 5.7.1): shared AST-loaded test harness
+(`Tests\TestHarness.ps1`) with isolated `APPDATA`/`LOCALAPPDATA` sandbox and
+module-scoped cmdlet/function stubs; vault create/mount/dismount/lock lifecycle
+and partial-cleanup/failure-warning paths; CFA allowlist, read-only retry/helper,
+WORM deny-delete ACLs, restore path/traversal safety, manifest comparison,
+restore drill and repair candidates; profile storage scoping/migration and legacy
+DPAPI/plain config migration; runtime AC/network conditions, quiet-time values,
+schedule overlap/conflict warnings, missed-run report/catch-up dedupe/WhatIf,
+task registration/update/removal/status; fixed 18-operation helper allowlist/
+version, strict path/drive/diskpart validation (including rejection of Windows-
+invalid filename characters), atomic JSON responses and request validation;
+`Tests\Run-Tests.ps1` cross-version Pester 3.4/5.x runner with non-zero exit on
+failure or zero tests; `.github/workflows/ci.yml` parse checks and Pester tests on
+PowerShell 5.1 and pwsh, doc generation, smoke checks and artifact upload;
+`Tests\Invoke-SmokeTest.ps1` required-file/version/parse/BOM-CRLF/docx/package
+checks (unsigned installer built in a temp folder and SHA-256 sidecar verified);
+`RELEASE_CHECKLIST.md` release, signing, install/uninstall, disposable-vault and
+manual external-service checklist. Parse 0 errors; encoding conventions preserved.
+ADV-12 is implemented in `Tests/`, `.github/workflows/ci.yml` and
+`RELEASE_CHECKLIST.md`, and documented in README, `PROJECT_SUMMARY.md`,
+`build_doc.ps1` and the regenerated `.docx`.
 
 ---
 
